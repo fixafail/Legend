@@ -9939,6 +9939,18 @@ mod table_word_tests {
     }
 
     #[test]
+    fn heap_view_clips_to_the_fed_buffer_even_for_large_render_target_pools() {
+        use super::heap_view_offset;
+        let base = 0x2154_0000u64;
+        let end = base + larp_shader::emit::CONSTANTS_REACH;
+        let range = Some((base, end));
+        assert_eq!(heap_view_offset(range, end - 16, 16), Some(0x07ff_efff));
+        for (addr, size) in [(end - 16, 17), (end, 16), (base + 0x937d_0000, 16), (base + 0xa000_0000, 16)] {
+            assert_eq!(heap_view_offset(range, addr, size), None);
+        }
+    }
+
+    #[test]
     fn heap_view_offset_checks_bounds_alignment_and_overflow() {
         use super::heap_view_offset;
         let range = Some((0x1000u64, 0x2000u64));

@@ -684,6 +684,36 @@ const WC_HEAP: u64 = 0xF000_0000;
 /// (2 GiB): the title turns the count into bytes in 32 bits.
 const ALIAS_PAGES: u32 = 0x8000;
 
+// The UHD Ultra set asked for 0x937d pages. These are physical page IDs
+// for render targets (XMemAllocatePhysicalPages), never offsets into the
+// inline constants view of the fed graphics heap. The title passes the
+// byte count in ECX, so the count must fit after shifting by 16 bits.
+fn render_target_pages(series_x: bool, output: Option<(u32, u32)>, dedicated: u64) -> u32 {
+    // DXGI reports 16,050 MiB on the 16 GB RTX 4080.
+    if series_x && output == Some((3840, 2160)) && dedicated >= 16_000_000_000 {
+        0xa000
+    } else {
+        ALIAS_PAGES
+    }
+}
+
+#[test]
+fn uhd_alias_pages_fit_the_title_byte_count_and_keep_small_cards_unchanged() {
+    let uhd = Some((3840, 2160));
+    for vram in [0, 8 << 30, 12 << 30, 14 << 30, 15_999_999_999] {
+        assert_eq!(render_target_pages(true, uhd, vram), 0x8000);
+    }
+    for vram in [16_000_000_000, 16050 << 20, 24 << 30] {
+        let pages = render_target_pages(true, uhd, vram);
+        assert!(pages >= 0x937d);
+        assert_eq!(pages.checked_mul(65536), Some(2560 << 20));
+        assert_eq!(render_target_pages(false, uhd, vram), 0x8000);
+        for size in [None, Some((2560, 1440)), Some((3840, 1600))] {
+            assert_eq!(render_target_pages(true, size, vram), 0x8000);
+        }
+    }
+}
+
 /// `xmem_extheap_alloc_vfn` and `xmem_extheap_free_vfn` as they were.
 static WC_HEAP_ALLOC: AtomicUsize = AtomicUsize::new(0);
 static WC_HEAP_FREE: AtomicUsize = AtomicUsize::new(0);
@@ -783,8 +813,18 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         "hook: write-combined heap of {WC_HEAP:#x} bytes in {heap} of {} rows of the title's sizes",
         c.wc_heap.len()
     );
+}
 
-    let table = match larp_loader::near_data(base + c.alias_page_table, ALIAS_PAGES as usize * 8) {
+/// Install after upscaler preparation, while the title is still stopped.
+/// An unknown device keeps the original limit without probing a second GPU.
+pub fn alias_capacity(blake3_hex: &str, base: usize, series_x: bool) {
+    let Some(c) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.capacities.as_ref()) else {
+        return;
+    };
+    let output = larp_hle::settings::requested_resolution();
+    let dedicated = larp_hle::cardmem::adapter_memory_bytes();
+    let count_pages = render_target_pages(series_x, output, dedicated);
+    let table = match larp_loader::near_data(base + c.alias_page_table, count_pages as usize * 8) {
         Ok(table) => table,
         Err(e) => {
             tracing::warn!("hook: alias pool not enlarged: {e}");
@@ -831,7 +871,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
                 code[1..].copy_from_slice(&n.to_le_bytes());
                 code
             };
-            match unsafe { larp_loader::patch(base + rva, &code(count), &code(ALIAS_PAGES)) } {
+            match unsafe { larp_loader::patch(base + rva, &code(count), &code(count_pages)) } {
                 Ok(()) => true,
                 Err(e) => {
                     tracing::warn!("hook: alias pool page count at title+{rva:#x} not patched: {e}");
@@ -841,11 +881,12 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         })
         .count();
     if pages > 0 {
-        larp_hle::alias_pool_pages(ALIAS_PAGES as usize);
+        larp_hle::alias_pool_pages(count_pages as usize);
     }
-    tracing::debug!(
-        "hook: alias pool of {ALIAS_PAGES:#x} pages ({} MiB) in {pages} of {} console models' counts, its page table moved to {table:#x}",
-        ALIAS_PAGES as usize >> 4,
+    tracing::info!(
+        ?output, dedicated, tables = moved,
+        "hook: alias pool of {count_pages:#x} pages ({} MiB) in {pages} of {} console models' counts, its page table moved to {table:#x}",
+        count_pages as usize >> 4,
         c.alias_pages.len()
     );
 }
