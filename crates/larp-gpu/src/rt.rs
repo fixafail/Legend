@@ -36,8 +36,10 @@
 //! quad's) is a host buffer in the structures' state (reserved, below), and the title is
 //! given its card address ([`block`]); the title's own allocator hands out ranges of the
 //! arena's block as offsets from that address. So a structure the title allocates is named
-//! by its card address: a build's or a copy's destination is used as it is, inside the block
-//! it lies in, and an update is in place. A build or copy is refused, and counted, when the host's size is
+//! by its block address. A refitted BLAS may compact into a private buffer if the original
+//! compacted size fits there but the safe current bound does not. Instances translate its
+//! name through the same table as streamed BLASes. Updates follow its actual card address.
+//! Otherwise a build or copy is refused, and counted, when the host's size is
 //! larger than the range the title gave it (the arena's size entry for a range it handed out,
 //! the block's size for a block) or when the address is in no such range ([`range_at`]). The
 //! title's free (`xmem_free_bvh`, [`freed`]) of an arena range ends the layer's record of the
@@ -71,7 +73,7 @@
 //! The title's compacted-size asks are answered from the host structure's own post-build
 //! information (emitted into a layer buffer at the build, copied into the title's destination
 //! on the same list, which the layer puts back into title memory after the submission), and a
-//! compaction copy compacts the host structure to the size in that layer buffer. Without host
+//! pending refit uses the uncompressed bound until its size is available. Without host
 //! ray tracing ([`ready`]: no hooks, or a device below tier 1.1) the calls make nothing, the
 //! prebuild is the console library's own and the title's memory functions run as they were
 //! ([`crate::bvh`]).
@@ -579,6 +581,17 @@ const X_WITHOUT: usize = 8;
 /// Instance arrays made anew at another place for a top level that had one ([`instance_array`]).
 const X_ARRAYS_MOVED: usize = 9;
 static TOTAL_BUILD_CLAMPED: AtomicU64 = AtomicU64::new(0);
+static TOTAL_OVERSIZE: AtomicU64 = AtomicU64::new(0);
+static PRIVATE_COPIES: AtomicU64 = AtomicU64::new(0);
+static PRIVATE_UPDATES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn placement_totals() -> (u64, u64, u64) {
+    (
+        TOTAL_OVERSIZE.load(Ordering::Relaxed),
+        PRIVATE_COPIES.load(Ordering::Relaxed),
+        PRIVATE_UPDATES.load(Ordering::Relaxed),
+    )
+}
 
 pub(crate) fn build_clamped_total() -> u64 {
     TOTAL_BUILD_CLAMPED.load(Ordering::Relaxed)
@@ -698,9 +711,9 @@ const C_POSITION_VERTICES: usize = 14;
 const C_CALL_BUILDS: usize = 15;
 const C_CALL_REHYDRATES: usize = 16;
 const C_CALL_COPIES: usize = 17;
-/// Copies in the compacting mode made as host compactions, and their bytes before
-/// and after; such copies made as clones because the source was built without
-/// ALLOW_COMPACTION, or because its compacted size was not read back yet; copies of a mode
+/// Compactions of known size and their bytes before and after. Also count
+/// unflagged sources and sizes not read back yet (including pending refits
+/// compacted with the uncompressed bound), and copies of a mode
 /// other than clone and compact (made as clones).
 const C_COMPACTED: usize = 18;
 const C_COMPACTED_FROM: usize = 19;
@@ -882,7 +895,7 @@ struct Structure {
     /// The buffer it lies in: the [`Block`] of the title's structure memory its name lies in, or
     /// its [`Slab`]'s ([`lease`](Structure::lease)).
     resource: ID3D12Resource,
-    /// Its card address: its name for one the title allocates, its range's for a prebuilt one.
+    /// Its card address. The name stays unchanged for a privately backed BLAS.
     gpu: u64,
     /// The host's size of it.
     size: u64,
@@ -944,6 +957,33 @@ impl Structure {
         let written = |slot: &Option<(Arc<PostBuild>, u32)>| slot.as_ref().map(Self::qword).filter(|&n| n != 0);
         matches!((written(&self.updated), written(&self.compacted)), (Some(update), Some(build)) if update != build)
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RefitTarget {
+    Placed,
+    Private,
+    Refuse,
+}
+
+/// Only a refitted BLAS with a known, fitting original size may get private backing.
+/// The build result validates the title's allocation, never the number of bytes to write.
+/// DXR POSTBUILD_INFO_COMPACTED_SIZE_DESC bounds COMPACT by the uncompressed size.
+fn refit_target(build: Option<u64>, need: u64, range: u64) -> RefitTarget {
+    if need != 0 && need <= range {
+        RefitTarget::Placed
+    } else if need > range && build.is_some_and(|n| n != 0 && n <= range) {
+        RefitTarget::Private
+    } else {
+        RefitTarget::Refuse
+    }
+}
+
+fn private_refit_matches(requested: u64, target: u64, current: Option<u64>, compatible: bool) -> bool {
+    if target == requested && current.is_none_or(|gpu| gpu == requested) {
+        return true;
+    }
+    compatible && current == Some(target)
 }
 
 fn checked_compacted_size<T>(
@@ -1750,13 +1790,14 @@ pub(crate) fn freed(at: u64) -> bool {
     true
 }
 
+type TitleRange = (ID3D12Resource, u64, Option<(Arc<Sparse>, u64)>);
+
 /// The block a structure the title allocated at `dest` lies in, and the size of the range the
 /// title gave it: the arena's size entry for an address in the arena's block (0 for one it did
 /// not hand out), the block's size for a block's own address, else 0; with the block's
 /// reserved buffer and `dest`'s offset in it. `None`: in no block of ours. Calls the arena's
 /// entries, which take a lock of the title's: with no lock of the layer held.
-#[allow(clippy::type_complexity)]
-fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Sparse>, u64)>)> {
+fn range_at(dest: u64) -> Option<TitleRange> {
     let in_arena = crate::bvh::in_arena(dest);
     let handed = if in_arena { crate::bvh::handed_out(dest) } else { 0 };
     let mut b = blocks();
@@ -1782,7 +1823,12 @@ fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Sparse>, u64)
 /// acceleration structure invalidates its contents). Else refused, counted, and the record at
 /// `dest` ends (the title's structure there is not built); refused too where no heap memory can
 /// be had for the span (counted by `crate::sparse`). `what`: the kind of call, for the line.
-fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, Option<Arc<Span>>)> {
+fn placed(
+    dest: u64,
+    need: u64,
+    what: &'static str,
+    title: Option<TitleRange>,
+) -> Option<(ID3D12Resource, Option<Arc<Span>>)> {
     let refuse = |why: Option<usize>| {
         if let Some(why) = why {
             C[why].fetch_add(1, Ordering::Relaxed);
@@ -1790,7 +1836,7 @@ fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, O
         map().as_mut().and_then(|m| gone(m, dest));
         None
     };
-    match range_at(dest) {
+    match title {
         None | Some((_, 0, _)) => refuse(Some(C_UNPLACED)),
         Some((_, range, _)) if need > range => {
             static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1804,6 +1850,7 @@ fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, O
                      (the first 8 are said)"
                 );
             }
+            TOTAL_OVERSIZE.fetch_add(1, Ordering::Relaxed);
             refuse(Some(C_LARGER))
         }
         Some((block, _, None)) => Some((block, None)),
@@ -2306,9 +2353,9 @@ struct Job {
     array: Option<Arc<Range>>,
     /// The host's sizes of the structure, built in full ([`size_job`]).
     info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
-    /// A build's: the [`Block`] its destination lies in ([`placed`]). `None` for a rehydrate's
+    /// Build target and GPU address, including private refit destinations. `None` for a rehydrate
     /// (a prebuilt structure, in a [`Slab`]).
-    block: Option<ID3D12Resource>,
+    block: Option<(ID3D12Resource, u64)>,
     /// A build's validated byte capacity in [`Self::block`] ([`placed`]), carried for both
     /// reserved sparse spans and whole-block targets (`span == None`, e.g. Wine/Proton default)
     /// so an update downgraded to a full build cannot write past a compacted standing range.
@@ -2369,16 +2416,30 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             // it allocated at the compacted size. An update with no structure to update is made
             // a full build ([`record_jobs`]) and needs a full build's.
             let standing = (job.flags & 0x20 != 0)
-                .then(|| map_read().as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top == job.top && s.updatable).map(|s| s.size))
+                .then(|| {
+                    let guard = map_read();
+                    let s = guard.as_ref()?.get(&dest)?;
+                    let private = (!s.top && s.gpu != dest && s.lease.is_none()).then(|| (s.resource.clone(), s.gpu));
+                    (s.top == job.top && s.updatable).then_some((s.size, private))
+                })
                 .flatten();
-            let (need, what) = match standing {
-                Some(size) => (size, "an update"),
-                None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
-                None => (job.info.ResultDataMaxSizeInBytes, "a build"),
+            let (need, private, what) = match standing {
+                Some((size, private)) => (size, private, "an update"),
+                None if job.flags & 0x20 != 0 => {
+                    (job.info.ResultDataMaxSizeInBytes, None, "an update with no structure, a full build")
+                }
+                None => (job.info.ResultDataMaxSizeInBytes, None, "a build"),
             };
-            let Some((block, span)) = placed(dest, need, what) else { continue };
+            let title = range_at(dest);
+            let (target, span) = match private {
+                Some(target) if title.as_ref().is_some_and(|t| t.1 != 0) => (target, None),
+                _ => {
+                    let Some((block, span)) = placed(dest, need, what, title) else { continue };
+                    ((block, dest), span)
+                }
+            };
             let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches) else { continue };
-            job.block = Some(block);
+            job.block = Some(target);
             job.placed_cap = Some(need);
             job.span = span;
             job.scratch = Some(scratch);
@@ -2497,11 +2558,9 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     record(list, jobs, true);
 }
 
-/// In place of the DLL's `CopyRaytracingAccelerationStructure(list, dest, source, mode)`: a
-/// copy in the compacting mode (D3D12's, 1) of a source built with `ALLOW_COMPACTION` whose
-/// compacted size the card has written compacts the host structure to that size; any other
-/// copy is a clone, counted by why. The copy is made at its destination, in its block, when
-/// its size fits the range the title gave it ([`placed`]).
+/// Use the current compacted size when known. A pending BLAS refit may still
+/// compact with a full-size reservation. Only its name stays in the short title
+/// slot, while the actual destination is retained by the list, MAP and TLAS holds.
 pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let Some(ready) = ready() else { return };
     const COMPACT: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT.0 as u32;
@@ -2534,17 +2593,42 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 n
             })
             .flatten();
-        (compact, compact.unwrap_or(from.size))
+        // Preserve the post-build slot identity across the unlocked title query.
+        let refit = (mode == COMPACT && from.compactable && from.updatable && from.refitted && !from.top)
+            .then(|| {
+                let latest = from.updated.as_ref()?;
+                let prior = Structure::qword(from.compacted.as_ref()?);
+                (prior != 0 && prior <= from.size && Structure::qword(latest) <= from.size)
+                    .then(|| (prior, latest.clone()))
+            })
+            .flatten();
+        (compact, compact.unwrap_or(from.size), refit)
     });
-    let Some((compact, size)) = sized else {
+    let Some((compact, size, refit)) = sized else {
         C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
         map().as_mut().and_then(|m| gone(m, dest));
         return;
     };
     // At the destination, in its block, when it fits the range the title gave it.
-    let Some((block, span)) = placed(dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
-        return;
+    let title = range_at(dest);
+    let title_bytes = title.as_ref().map_or(0, |t| t.1);
+    let build = refit.as_ref().map(|r| r.0);
+    let private = refit_target(build, size, title_bytes) == RefitTarget::Private;
+    let (resource, gpu, span) = if private {
+        let Some((buffer, _)) = structure_buffer(size, "private RT compaction", false) else {
+            tracing::error!(dest, size, "ray tracing: no memory for private BLAS compaction");
+            map().as_mut().and_then(|m| gone(m, dest));
+            return;
+        };
+        // SAFETY: this is a live, whole AS buffer of at least size bytes.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        (buffer, gpu, None)
+    } else {
+        let what = if compact.is_some() { "a compaction copy" } else { "a copy" };
+        let Some((block, span)) = placed(dest, size, what, title) else { return };
+        (block, dest, span)
     };
+    let do_compact = compact.is_some() || refit.is_some();
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
         let mut m = map();
         let m = m.get_or_insert_with(BTreeMap::new);
@@ -2559,9 +2643,10 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         // update needs while ALLOW_UPDATE is set, and an update's output needs its input's
         // bytes: the title updates it in place, in the range of the compacted size) and is not
         // compacted again; a clone keeps the source's flags, refitted state, and compacted size.
-        let (updatable, compactable, compacted, refitted, updated) = match compact {
-            Some(_) => (from.updatable, false, None, false, None),
-            None => (from.updatable, from.compactable, from.compacted.clone(), from.refitted, from.updated.clone()),
+        let (updatable, compactable, compacted, refitted, updated) = if do_compact {
+            (from.updatable, false, None, false, None)
+        } else {
+            (from.updatable, from.compactable, from.compacted.clone(), from.refitted, from.updated.clone())
         };
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
@@ -2569,14 +2654,16 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             gone(m, dest);
             return;
         };
-        let (resource, gpu) = (block, dest);
         // The map was released across placement. Do not copy a larger
         // replacement build into a reservation sized for its predecessor.
         let fits_reservation = match compact {
             Some(n) => from.compactable && from.compacted_size() == Some(n),
             None => from_size == size,
         };
-        if !fits_reservation {
+        let same_refit = refit.as_ref().is_none_or(|(_, (buffer, slot))| {
+            from.updated.as_ref().is_some_and(|(b, i)| Arc::ptr_eq(b, buffer) && i == slot)
+        });
+        if !fits_reservation || !same_refit {
             C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
             tracing::error!(source, dest, size, "ray tracing: source changed during copy reservation");
             if dest != source {
@@ -2584,7 +2671,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             }
             return;
         }
-        if !disjoint_copy(from_gpu, from_size, gpu, size) {
+        if !disjoint_copy(from_gpu, from_size, gpu, size)
+            || (private && !disjoint_copy(source, from_size, dest, title_bytes))
+        {
             static OVERLAP_SAID: std::sync::Once = std::sync::Once::new();
             OVERLAP_SAID.call_once(|| {
                 tracing::warn!(
@@ -2617,7 +2706,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             gone(m, dest);
             return;
         }
-        let how = if compact.is_some() {
+        let how = if do_compact {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
@@ -2663,7 +2752,20 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             }
         }
         l.keep(&from_resource);
+        if let Some(lease) = &from.lease {
+            l.hold(Box::new(lease.clone()));
+        }
         l.keep(&resource);
+        if private {
+            PRIVATE_COPIES.fetch_add(1, Ordering::Relaxed);
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| {
+                tracing::info!(
+                    source, dest, mode, title_bytes, size, gpu, original = ?build, current = ?compact,
+                    "ray tracing: compacting a refitted BLAS into private storage"
+                );
+            });
+        }
         keep_span(l, &from_span);
         keep_span(l, &span);
         put(
@@ -3585,8 +3687,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // structure, [`Lease`]): into the mapped one's range where that is one and large
             // enough (the console's rehydrate is in place too, at the same address), else into
             // a new range, and the mapped one's goes back when the new one replaces it.
+            // A privately compacted BLAS retains its host address across all in-place updates.
             let placed = match &job.block {
-                Some(block) => Some((block.clone(), job.dest, None)),
+                Some((block, gpu)) => Some((block.clone(), *gpu, None)),
                 None => match mapped.filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some()) {
                     Some(s) => {
                         C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
@@ -3602,6 +3705,22 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 gone(m, job.dest);
                 continue;
             };
+            // A private BLAS may only be updated in place. Never downgrade into a short
+            // title block or use a stale reservation after a free/replacement.
+            if job.block.is_some() && update {
+                let current = m.get(&job.dest);
+                let backing = current.filter(|s| s.lease.is_none()).map(|s| s.gpu);
+                let compatible = || {
+                    updating && current.is_some_and(|s| {
+                        s.resource.as_raw() == resource.as_raw()
+                            && update_compatible((s.top, s.updatable, s.build_flags, s.geom_sig), job.top, flags, geom_sig)
+                    })
+                };
+                if !private_refit_matches(job.dest, gpu, backing, gpu != job.dest && compatible()) {
+                    tracing::error!(dest = job.dest, gpu, "ray tracing: private BLAS changed before refit");
+                    continue;
+                }
+            }
             // In any placed block (reserved sparse span or whole-block target such as Wine/Proton's
             // default where `job.span` is `None`), the build writes only bytes its `placed_cap` was
             // validated for at the call ([`built`]): an update the structure there no longer takes
@@ -3613,6 +3732,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 m.get(&job.dest).map(|s| s.size),
                 info.ResultDataMaxSizeInBytes,
             ) {
+                TOTAL_OVERSIZE.fetch_add(1, Ordering::Relaxed);
                 C[C_LARGER].fetch_add(1, Ordering::Relaxed);
                 gone(m, job.dest);
                 continue;
@@ -3639,6 +3759,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 None if updating => m.get(&job.dest).map_or(info.ResultDataMaxSizeInBytes, |s| s.size),
                 None => info.ResultDataMaxSizeInBytes,
             };
+            if updating && job.block.is_some() && gpu != job.dest {
+                PRIVATE_UPDATES.fetch_add(1, Ordering::Relaxed);
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| tracing::info!(dest = job.dest, gpu, size, "ray tracing: refitting a private BLAS"));
+            }
             scratch_at.push((scratch_pos, need.max(1), size.max(1)));
             l.keep(&resource);
             if !dest_resources.iter().any(|r| r.as_raw() == resource.as_raw()) {
@@ -5489,8 +5614,8 @@ pub(crate) fn report(frames: f64) {
         let mb = |i: usize| c[i] as f64 / (1 << 20) as f64;
         tracing::debug!(
             "  host ray tracing, the title's calls per frame: builds {:.2}, rehydrates {:.2}, copies {:.2}; \
-             compaction copies {:.2} \
-             ({:.2} MB compacted to {:.2} MB over these frames), compaction copies made as clones: source without \
+             measured compactions {:.2} \
+             ({:.2} MB compacted to {:.2} MB over these frames), compact requests: source without \
              ALLOW_COMPACTION {:.2}, its compacted size not read back yet {:.2}; updates of a structure whose update \
              before left another compacted size than its build's {:.2} (taken to be 0); copies of another mode {:.2}; the \
              title's asks for a compacted size {:.2}, given (copied into its readback) {:.2}, not given: structure \
@@ -6086,6 +6211,38 @@ mod live_parts_tests {
         assert_eq!(t1.join().unwrap(), Some(7));
         assert_eq!(*slabs.lock().unwrap(), vec![7]);
         assert!(dropped_unlocked.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn private_refit_rejects_replaced_freed_or_downgraded_targets() {
+        use super::private_refit_matches as fits;
+        assert!(fits(50, 50, None, false));
+        assert!(fits(50, 50, Some(50), false));
+        assert!(fits(50, 90, Some(90), true));
+        assert!(!fits(50, 90, Some(90), false));
+        assert!(!fits(50, 90, None, true));
+        assert!(!fits(50, 90, Some(110), true));
+        assert!(!fits(50, 50, Some(90), false));
+        assert!(!fits(50, 90, Some(50), true));
+    }
+
+    #[test]
+    fn pending_refit_can_compact_without_writing_the_short_title_slot() {
+        use super::{checked_compacted_size, refit_target, RefitTarget::*};
+        let build = Some(97_280);
+        let latest = |n| checked_compacted_size(138_880, true, build.as_ref(), Some(&n), |&n| n);
+        assert_eq!(latest(0), None);
+        let plan = |current, range| refit_target(build, latest(current).unwrap_or(138_880), range);
+        assert_eq!(plan(0, 97_280), Private);
+        assert_eq!(plan(0, 138_880), Placed);
+        assert_eq!(plan(97_280, 97_280), Placed);
+        assert_eq!(plan(114_688, 97_280), Private);
+        assert_eq!(plan(0, 97_279), Refuse);
+        assert_eq!(plan(0, 0), Refuse);
+        assert_eq!(refit_target(build, 0, 97_280), Refuse);
+        assert_eq!(refit_target(None, 97_280, 97_280), Placed);
+        assert_eq!(refit_target(None, 138_880, 97_280), Refuse);
+        assert_eq!(refit_target(Some(0), 138_880, 97_280), Refuse);
     }
 
     #[test]
