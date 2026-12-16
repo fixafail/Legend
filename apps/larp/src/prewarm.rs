@@ -55,6 +55,13 @@ fn flush_line(line: &str) {
     let _ = std::io::stdout().flush();
 }
 
+// The launcher consumes stdout as a protocol, but retains only stderr
+// in prewarm.log. Keep a summary there even for an empty scan.
+fn completed_scan(total: usize, hits: u64, misses: u64, elapsed_ms: u128) {
+    tracing::info!(total, hits, misses, elapsed_ms, "shader prewarm complete");
+    flush_line(&format!("PREWARM_DONE {total} {total} {hits} {misses} {elapsed_ms}"));
+}
+
 // Match larp-gpu's pipeline::make::memory_cap, including its unknown-RAM fallback.
 // The largest containers run first, so their peak working sets can coincide.
 fn memory_cap(ram_gib: Option<u64>) -> usize {
@@ -86,7 +93,7 @@ pub fn run(path: PathBuf, jobs: Option<usize>) -> Result<()> {
 
     let archives = discover_shader_archives(&path)?;
     if archives.is_empty() {
-        flush_line("PREWARM_DONE 0 0 0 0 0");
+        completed_scan(0, 0, 0, 0);
         return Ok(());
     }
 
@@ -127,7 +134,7 @@ pub fn run(path: PathBuf, jobs: Option<usize>) -> Result<()> {
     let total = unique_containers.len();
     flush_line(&format!("PREWARM_SCAN {total}"));
     if total == 0 {
-        flush_line("PREWARM_DONE 0 0 0 0 0");
+        completed_scan(0, 0, 0, 0);
         return Ok(());
     }
 
@@ -188,7 +195,7 @@ pub fn run(path: PathBuf, jobs: Option<usize>) -> Result<()> {
             format!("commit={}\ntotal={total}\n", crate::COMMIT_BUILT),
         );
     }
-    flush_line(&format!("PREWARM_DONE {total} {total} {hits} {misses} {elapsed_ms}"));
+    completed_scan(total, hits, misses, elapsed_ms);
     Ok(())
 }
 
