@@ -3124,12 +3124,25 @@ mod tests {
     }
 
     #[test]
-    fn a_huge_sparse_index_is_read_without_reserving_for_its_claimed_size() {
+    fn a_huge_claimed_index_stops_at_the_first_invalid_chunk() {
         let dir = TempDir::new("sparse-index");
         let path = dir.0.join("blobs.index");
-        let file = OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&path).unwrap();
         let claimed = 256u64 << 30;
-        file.set_len(claimed).unwrap();
+        // The size is an explicit input to the reader. Materialize only a
+        // valid chunk and one zeroed chunk, as set_len need not be sparse.
+        // Reading past the invalid record's chunk would return a short read.
+        let chunk = INDEX_CHUNK_RECORDS * INDEX_RECORD_LEN;
+        let mut bytes = vec![0; FILE_HEADER_LEN as usize];
+        for i in 0..INDEX_CHUNK_RECORDS as u64 {
+            let at = FILE_HEADER_LEN + i * (DATA_RECORD_HEAD as u64 + 4);
+            bytes.extend_from_slice(&encode_index_record(&key(i), at, 4, 7));
+        }
+        let valid = bytes.len() as u64;
+        bytes.resize(bytes.len() + chunk, 0);
+        std::fs::write(&path, bytes).unwrap();
+        let file = File::open(&path).unwrap();
+        let (map, _, end) = try_load_index(&file, valid, claimed).unwrap().unwrap();
+        assert_eq!((map.len(), end), (INDEX_CHUNK_RECORDS, valid));
         assert!(try_load_index(&file, claimed, claimed).unwrap().is_none());
     }
 
