@@ -553,13 +553,6 @@ pub(crate) struct State {
     refreshed: RefreshedMemo,
     #[cfg(not(feature = "diagnostics"))]
     fed_held_list: u64,
-    /// Only list-held, read-only views qualify. New mappings invalidate the scope.
-    byte_views: crate::host::FastMap<(usize, u64), CachedByteView>,
-    byte_views_scope: (u64, u64, u64, u64),
-    /// Reuse scratch uploads only after checking all resolved words for this draw.
-    own_table_cache: crate::host::FastMap<OwnTableKey, usize>,
-    own_table_entries: Vec<OwnTableEntry>,
-    own_table_scope: (u64, u64, u64, u64),
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -1004,11 +997,6 @@ impl State {
         self.singles.1.clear();
         self.list_views.clear();
         self.last_list_view = None;
-        self.byte_views.clear();
-        self.byte_views_scope = (0, 0, 0, 0);
-        self.own_table_cache.clear();
-        self.own_table_entries.clear();
-        self.own_table_scope = (0, 0, 0, 0);
         self.tables_gone = true;
     }
 }
@@ -1323,93 +1311,6 @@ enum Source {
     Table(At),
     /// From this word of `Scratch::words` on.
     Own(usize),
-    /// Cached materialized `Own` table in [`State::own_table_entries`].
-    Cached(usize),
-}
-
-/// Cached single dynamic slot built by [`State::view_entry`].
-struct CachedByteView {
-    word: u32,
-    kind: ResourceType,
-    steady: Steady,
-    counters: (u64, u64, u64),
-}
-
-/// Cache key for a materialized `Source::Own` table in [`State::stage_lists`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct OwnTableKey {
-    table: u64,
-    built_chunk: usize,
-    built_offset: u64,
-    built_len: usize,
-    built_writes: u64,
-    heap_key: usize,
-    reach: u32,
-    replaced: bool,
-    viewed_hash: u64,
-}
-
-struct OwnTableEntry {
-    chunk: usize,
-    offset: u64,
-    words: Box<[u32]>,
-    viewed: Box<[(u32, ResourceType)]>,
-}
-
-impl OwnTableEntry {
-    fn matches(&self, viewed: &[(u32, ResourceType)], words: &[u32]) -> bool {
-        self.viewed.as_ref() == viewed && self.words.as_ref() == words
-    }
-}
-
-struct PendingTable {
-    placed: usize,
-    key: OwnTableKey,
-    viewed: Box<[(u32, ResourceType)]>,
-}
-
-const OWN_TABLE_CACHE_CAP: usize = 2048;
-
-#[inline]
-fn hash_viewed_entries(viewed: &[(u32, ResourceType)]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (viewed.len() as u64);
-    for &(k, kind) in viewed {
-        let tag: u64 = match kind {
-            ResourceType::Cbv => 1,
-            ResourceType::Srv => 2,
-            ResourceType::Uav => 3,
-            ResourceType::Sampler => 4,
-            _ => 5,
-        };
-        let v = (u64::from(k) << 8) | tag;
-        h ^= v;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
-/// Whether a cached `Steady` result from `readable()` is still valid for a
-/// subsequent use of `kind` under current `(refresh_epoch, texture_writes, bufobj_opened)`.
-///
-/// HARD INVARIANT: `ResourceType::Uav` NEVER skips `readable()`, so UAV write
-/// tracking (`shadow.gpu_writes`) and declared-write handling always run.
-#[inline]
-fn steady_still_valid(
-    steady: Steady,
-    kind: ResourceType,
-    saved: (u64, u64, u64),
-    now: (u64, u64, u64),
-) -> bool {
-    if !matches!(kind, ResourceType::Srv | ResourceType::Cbv) {
-        return false;
-    }
-    match steady {
-        Steady::Any | Steady::Read => saved.0 == now.0,
-        Steady::Held { writes } => !writes,
-        Steady::Object => saved.2 == now.2,
-        Steady::Texture => saved.1 == now.1,
-        Steady::StreamedTexture => kind == ResourceType::Srv,
-    }
 }
 
 /// Packed 2-bit raw-view shift (`shift >> 2` for shifts `4, 8, 12`) in bits
@@ -2942,11 +2843,6 @@ impl State {
             refreshed,
             #[cfg(not(feature = "diagnostics"))]
             fed_held_list,
-            byte_views,
-            byte_views_scope,
-            own_table_cache,
-            own_table_entries,
-            own_table_scope,
             tables_gone,
             upload_blocks,
             part,
@@ -3027,11 +2923,6 @@ impl State {
         {
             *fed_held_list = 0;
         }
-        byte_views.reuse();
-        *byte_views_scope = (0, 0, 0, 0);
-        own_table_cache.reuse();
-        own_table_entries.reuse();
-        *own_table_scope = (0, 0, 0, 0);
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -5993,13 +5884,6 @@ impl State {
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
-        let own_scope = (list.id(), self.part, live, crate::descriptor::stage::buffer_seq());
-        if self.own_table_scope != own_scope {
-            self.own_table_cache.clear();
-            self.own_table_entries.clear();
-            self.own_table_scope = own_scope;
-        }
-        let mut pending_own = Vec::new();
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -6101,17 +5985,6 @@ impl State {
             if !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
-                let own_key = twins.is_empty().then(|| OwnTableKey {
-                    table,
-                    built_chunk: built.chunk,
-                    built_offset: built.offset,
-                    built_len: len,
-                    built_writes: built.writes,
-                    heap_key,
-                    reach,
-                    replaced: t.replaced,
-                    viewed_hash: hash_viewed_entries(viewed),
-                });
                 if reach > built.count {
                     once!(
                         slot,
@@ -6160,28 +6033,7 @@ impl State {
                 if t.replaced {
                     strip_table_words_shifts(&mut words[start..]);
                 }
-                // A hash hit is only a candidate. The same address can now
-                // hold a different live view, including a null descriptor.
-                if let Some(idx) = own_key.and_then(|k| self.own_table_cache.get(&k).copied())
-                    && self.own_table_entries[idx].matches(viewed, &words[start..])
-                {
-                    let entry = &self.own_table_entries[idx];
-                    starts.push(Placed {
-                        slot,
-                        source: Source::Cached(idx),
-                        len: entry.words.len(),
-                        chunk: entry.chunk,
-                        offset: entry.offset,
-                    });
-                    words.truncate(start);
-                } else {
-                    if let Some(key) = own_key
-                        && self.own_table_entries.len() + pending_own.len() < OWN_TABLE_CACHE_CAP
-                    {
-                        pending_own.push(PendingTable { placed: starts.len(), key, viewed: viewed.as_slice().into() });
-                    }
-                    starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
-                }
+                starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
             }
             // Diagnostics: the constant views in the heap view this stage
             // reads past their size (`crate::constcheck::read_past`).
@@ -6192,7 +6044,6 @@ impl State {
                     let word = match placed.source {
                         Source::Table(at) => self.built_ref(compute, at).words.get(k).copied(),
                         Source::Own(start) => words[start..start + placed.len].get(k).copied(),
-                        Source::Cached(idx) => self.own_table_entries[idx].words.get(k).copied(),
                     };
                     if word.is_some_and(|w| w & larp_shader::emit::CONSTANTS_IN_HEAP != 0)
                         && let Some(View::Constant(address, size)) = crate::descriptor::view(table + k as u64 * 32)
@@ -6225,20 +6076,6 @@ impl State {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
                 }
             }
-            for PendingTable { placed, key, viewed } in pending_own {
-                let p = &starts[placed];
-                if let Source::Own(start) = p.source {
-                    // Older indices may already appear in this very bind.
-                    let idx = self.own_table_entries.len();
-                    self.own_table_entries.push(OwnTableEntry {
-                        chunk: p.chunk,
-                        offset: p.offset,
-                        words: words[start..start + p.len].into(),
-                        viewed,
-                    });
-                    self.own_table_cache.insert(key, idx);
-                }
-            }
         }
         // One chunk: that of the stage's own lists, written just now, else
         // that of the first table's list. Lists elsewhere are copied into
@@ -6259,7 +6096,6 @@ impl State {
                     let from: &[u32] = match p.source {
                         Source::Table(table) => &self.built_ref(compute, table).words,
                         Source::Own(start) => &words[start..start + p.len],
-                        Source::Cached(idx) => &self.own_table_entries[idx].words,
                     };
                     // SAFETY: room for `away` words at `to`, of the list's
                     // scratch memory, which nothing else writes; `at` and
@@ -6267,17 +6103,10 @@ impl State {
                     unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to.add(at), p.len) };
                 }
                 (p.chunk, p.offset) = (chunk, offset + at as u64 * 4);
-                match p.source {
-                    Source::Table(table) => {
-                        let built = self.built_mut(compute, table);
-                        (built.chunk, built.offset) = (p.chunk, p.offset);
-                        crate::tablefill::add(crate::tablefill::N::Copied, 1);
-                    }
-                    Source::Cached(idx) => {
-                        let cached = &mut self.own_table_entries[idx];
-                        (cached.chunk, cached.offset) = (p.chunk, p.offset);
-                    }
-                    Source::Own(_) => {}
+                if let Source::Table(table) = p.source {
+                    let built = self.built_mut(compute, table);
+                    (built.chunk, built.offset) = (p.chunk, p.offset);
+                    crate::tablefill::add(crate::tablefill::N::Copied, 1);
                 }
                 at += p.len;
             }
@@ -6291,7 +6120,6 @@ impl State {
                 let list_words: &[u32] = match p.source {
                     Source::Table(table) => &self.built_ref(compute, table).words,
                     Source::Own(start) => &words[start..start + p.len],
-                    Source::Cached(idx) => &self.own_table_entries[idx].words,
                 };
                 crate::shows::listed(list_words, |word| host.cpu(table_word_slot(word)).ptr, || program_of(self.pipeline, t));
             }
@@ -6323,7 +6151,6 @@ impl State {
                 let source = match p.source {
                     Source::Table(at) => &self.built_ref(compute, at).words[..],
                     Source::Own(start) => &words[start..start + p.len],
-                    Source::Cached(idx) => &self.own_table_entries[idx].words[..],
                 };
                 let copy = span.padded(source, host.title_null());
                 let (chunk, at) = self.put(list, heap_key, host, &copy).unwrap_or_else(|| {
@@ -7213,40 +7040,16 @@ impl State {
         handle: u64,
         kind: ResourceType,
     ) -> Option<u32> {
-        use crate::descriptor::stage;
-        let scope = (list.id(), self.part, stage::buffer_seq(), stage::moved());
-        if self.byte_views_scope != scope {
-            self.byte_views.clear();
-            self.byte_views_scope = scope;
-        }
-        let Some((key, view)) = crate::descriptor::view_with_key(handle) else {
+        let Some(view) = crate::descriptor::view(handle) else {
             return Some(host.title_null());
         };
-        let now = (list.refresh_key().1, list.texture_writes(), crate::bufobj::opened());
-        if !cfg!(feature = "diagnostics")
-            && let Some(cached) = self.byte_views.get(&(heap_key, key))
-            && cached.kind == kind
-            && steady_still_valid(cached.steady, kind, cached.counters, now)
-        {
-            return Some(cached.word);
-        }
         let index = self.single(heap_key, host)?;
-        let resource = host.make_held(index, &view);
-        let held = resource.is_some();
-        if let Some(resource) = resource {
+        if let Some(resource) = host.make_held(index, &view) {
             self.held.push(HeldResource(resource));
         }
-        let steady = readable(list, kind, &view, None);
+        readable(list, kind, &view, None);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
-        let word = pack_table_word(index, host);
-        if !cfg!(feature = "diagnostics") && held
-            && let Some(steady) = steady
-            && steady_still_valid(steady, kind, now, now)
-            && self.byte_views.len() < OWN_TABLE_CACHE_CAP
-        {
-            self.byte_views.insert((heap_key, key), CachedByteView { word, kind, steady, counters: now });
-        }
-        Some(word)
+        Some(pack_table_word(index, host))
     }
 
     /// A list's entry for `view`, at a place the shader moves halves
@@ -9847,70 +9650,6 @@ mod table_word_tests {
         assert!(!built.owes(1));
         assert!(!built.owes(65));
         assert!(!built.owes(200));
-    }
-
-    #[test]
-    fn table_reuse_checks_view_types_and_every_final_word() {
-        use larp_shader::ResourceType::{Srv, Uav};
-        let saved = super::OwnTableEntry {
-            chunk: 2, offset: 16, words: Box::new([2, 5, 0]), viewed: Box::new([(1, Srv)]),
-        };
-        assert!(saved.matches(&[(1, Srv)], &[2, 5, 0]));
-        assert!(!saved.matches(&[(1, Uav)], &[2, 5, 0]));
-        assert!(!saved.matches(&[(1, Srv)], &[2, 6, 0]));
-        assert!(!saved.matches(&[(1, Srv)], &[2, 5]));
-        assert!(!saved.matches(&[(1, Srv)], &[2, 5, 1]));
-    }
-
-    #[test]
-    fn byte_views_steady_never_skips_uav_and_tracks_invalidation_counters() {
-        use larp_shader::ResourceType;
-        use super::{Steady, hash_viewed_entries, steady_still_valid};
-
-        let saved = (10, 20, 30);
-
-        // HARD AUDIT INVARIANT: ResourceType::Uav MUST NEVER skip `readable()`,
-        // even for `Steady::Held { writes: true }` or `Steady::Any` with matching counters.
-        for steady in [
-            Steady::Any,
-            Steady::Read,
-            Steady::Held { writes: true },
-            Steady::Held { writes: false },
-            Steady::Object,
-            Steady::Texture,
-            Steady::StreamedTexture,
-        ] {
-            assert!(!steady_still_valid(steady, ResourceType::Uav, saved, saved));
-        }
-
-        assert!(!steady_still_valid(Steady::Held { writes: true }, ResourceType::Srv, saved, saved));
-        // Srv & Cbv respect each Steady lifetime counter precisely.
-        for kind in [ResourceType::Srv, ResourceType::Cbv] {
-            assert!(steady_still_valid(Steady::Read, kind, saved, (10, 99, 99)));
-            assert!(!steady_still_valid(Steady::Read, kind, saved, (11, 20, 30)));
-            assert!(steady_still_valid(Steady::Any, kind, saved, (10, 99, 99)));
-            assert!(!steady_still_valid(Steady::Any, kind, saved, (11, 20, 30)));
-            assert!(steady_still_valid(Steady::Texture, kind, saved, (99, 20, 99)));
-            assert!(!steady_still_valid(Steady::Texture, kind, saved, (10, 21, 30)));
-            assert!(steady_still_valid(Steady::Object, kind, saved, (99, 99, 30)));
-            assert!(!steady_still_valid(Steady::Object, kind, saved, (10, 20, 31)));
-            assert!(steady_still_valid(Steady::Held { writes: false }, kind, saved, (99, 99, 99)));
-            assert_eq!(steady_still_valid(Steady::StreamedTexture, kind, saved, (99, 99, 99)), kind == ResourceType::Srv);
-        }
-
-        // Viewed-entries hash differentiates both slot index and ResourceType.
-        assert_ne!(
-            hash_viewed_entries(&[(3, ResourceType::Srv)]),
-            hash_viewed_entries(&[(3, ResourceType::Uav)]),
-        );
-        assert_ne!(
-            hash_viewed_entries(&[(3, ResourceType::Srv)]),
-            hash_viewed_entries(&[(4, ResourceType::Srv)]),
-        );
-        assert_eq!(
-            hash_viewed_entries(&[(3, ResourceType::Srv), (7, ResourceType::Cbv)]),
-            hash_viewed_entries(&[(3, ResourceType::Srv), (7, ResourceType::Cbv)]),
-        );
     }
 
     #[test]
