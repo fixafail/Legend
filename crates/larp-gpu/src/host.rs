@@ -20276,6 +20276,11 @@ impl Host {
         self.adapter_info.dedicated
     }
 
+    /// The physical NVIDIA vendor, independent of memory size and overrides.
+    pub(crate) fn is_nvidia(&self) -> bool {
+        self.adapter_info.nvidia
+    }
+
     /// Whether the host GPU adapter is an AMD GPU ([`amd_adapter`]).
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter_info.amd

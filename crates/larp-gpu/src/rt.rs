@@ -1,3 +1,4 @@
+// Non-finite RT input handling informed by Kosko4578/yotikz 08eba515 (GPL-3.0-or-later). See CREDITS.md.
 // Submission and RT work adapted from fixafail/Razor a3d0d6e and skuza-oss/vodka v0.7.5 (GPL-3.0-or-later).
 // Concurrency fixes adapted from fixafail/Razor c102dfc and skuza-oss/vodka (GPL-3.0-or-later).
 // Host safety changes adapted from fixafail/Razor 5bc2047 (GPL-3.0-or-later). See CREDITS.md.
@@ -163,6 +164,7 @@ struct Ready {
     device: ID3D12Device5,
     decode: Pass,
     positions: Pass,
+    guard_inputs: bool,
     /// The empty top level (built and run before anything could bind it),
     /// and its cached GPU virtual address.
     empty: ID3D12Resource,
@@ -235,9 +237,10 @@ fn make_ready() -> Option<Ready> {
     }
     let device = host.device.cast::<ID3D12Device5>().ok()?;
     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
-    let positions = pass(&host.device, "quantised positions", POSITIONS, &DECODE_ROOT)?;
+    let guard_inputs = !host.is_nvidia();
+    let positions = pass(&host.device, "quantised positions", &rt_input(POSITIONS, guard_inputs), &DECODE_ROOT)?;
     let size = pool_bytes();
-    let Some(copies) = make_copies(&host.device, size) else {
+    let Some(copies) = make_copies(&host.device, size, guard_inputs) else {
         tracing::warn!(
             mb = size >> 20,
             "host ray tracing: the positions' pool or passes could not be made (its size: LARP_RT_POSITIONS_MB)"
@@ -269,6 +272,7 @@ fn make_ready() -> Option<Ready> {
         device,
         decode,
         positions,
+        guard_inputs,
         empty,
         empty_gpu,
         counts,
@@ -285,10 +289,10 @@ fn make_ready() -> Option<Ready> {
 /// pool is a reserved buffer ([`Sparse`], chunks of [`POOL_CHUNK`]): a run uses what its
 /// triangles need of it, and its offsets stay where they are. Where one cannot be made it is
 /// made whole.
-fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
+fn make_copies(device: &ID3D12Device, size: u64, guard_inputs: bool) -> Option<Copies> {
     let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
-    let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
+    let instances = pass(device, "instances with their copies", &rt_input(INSTANCES, guard_inputs), &INSTANCES_ROOT)?;
     const WHAT: &str = "ray tracing positions' pool";
     let sparse = Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions);
     let pool = match &sparse {
@@ -3359,7 +3363,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             for &(g, (source, bias), vertices, stride) in &job.positions {
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
-                    let constants = [vertices, stride, bias as u32, 0];
+                    // Active and inactive triangles cannot change roles on a DXR refit.
+                    let refittable = ready.guard_inputs && job.flags & (1 | 0x20) != 0;
+                    let constants = [vertices, stride, bias as u32, u32::from(refittable)];
                     l.cmd().SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                     l.cmd().SetComputeRootShaderResourceView(1, source);
                     l.cmd().SetComputeRootUnorderedAccessView(2, base + at);
@@ -4262,6 +4268,14 @@ struct RootShape {
     uavs: u32,
 }
 
+fn rt_input(source: &'static str, guard: bool) -> std::borrow::Cow<'static, str> {
+    if guard {
+        format!("#define FINITE_RT_INPUT 1\n{source}").into()
+    } else {
+        source.into()
+    }
+}
+
 const DECODE_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
 /// [`INSTANCES`]: the copies' offsets beside the table (t2), the instance array (u2).
 const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
@@ -4410,6 +4424,15 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 q = float3(float(d.x >> 8), float(((d.y & 0xFFFFu) << 8) | (d.x & 0xFFu)), float(d.y >> 16));
     float3 p = q * scale + offset;
     float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
+#ifdef FINITE_RT_INPUT
+    // Static geometry: mark the primitive inactive via its first component.
+    // Refit-capable jobs must keep their active set. Collapse invalid positions
+    // to the same finite point instead (the scale and offset are shared).
+    if (any((asuint(o) & 0x7f800000u) == 0x7f800000u)) {
+        outb.Store3(12u * v, uint3(unused != 0u ? 0u : 0x7fc00000u, 0u, 0u));
+        return;
+    }
+#endif
     outb.Store3(12u * v, asuint(o));
 }
 ";
@@ -4441,6 +4464,17 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint4 d1 = src.Load4(at + 16u);
     uint4 d2 = src.Load4(at + 32u);
     uint4 d3 = src.Load4(at + 48u);
+#ifdef FINITE_RT_INPUT
+    // A zero mask alone leaves the driver inverting a non-finite transform.
+    // Supply identity and preserve the BLAS, instance index and all other bits.
+    const uint exponent = 0x7f800000u;
+    if (any((d0 & exponent) == exponent) || any((d1 & exponent) == exponent) || any((d2 & exponent) == exponent)) {
+        d0 = uint4(0x3f800000u, 0, 0, 0);
+        d1 = d0.yxyy;
+        d2 = d0.yyxy;
+        d3.x &= 0x00ffffffu;
+    }
+#endif
     // Of the flags byte only the four D3D12 instance flags: the title's can hold 0xC0.
     d3.y &= 0x0FFFFFFFu;
     uint2 blas = d3.zw;
@@ -5652,6 +5686,26 @@ mod live_parts_tests {
         assert_eq!(leases, [10]);
         assert_eq!(spans, [20]);
         assert_eq!(ranges, [30, 40]);
+    }
+
+    #[test]
+    fn both_rt_input_paths_compile_as_cs_5_1() {
+        use super::{D3DCompile, INSTANCES, PCSTR, POSITIONS, rt_input, s};
+        for src in [POSITIONS, INSTANCES] {
+            for guard in [false, true] {
+                let hlsl = rt_input(src, guard);
+                assert_eq!(hlsl.starts_with("#define FINITE_RT_INPUT"), guard);
+                let mut code = None;
+                // SAFETY: the source and output slot remain valid for this synchronous compile.
+                unsafe {
+                    D3DCompile(
+                        hlsl.as_ptr().cast(), hlsl.len(), PCSTR::null(), None, None,
+                        s!("main"), s!("cs_5_1"), 0, 0, &mut code, None,
+                    )
+                }.expect("RT input shader");
+                assert!(code.is_some());
+            }
+        }
     }
 
     #[test]

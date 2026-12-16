@@ -254,3 +254,7 @@ Single-pass descriptor lookup and draw-state reuse adapt
 [fixafail/Razor](https://github.com/fixafail/Razor) 2dda1f5 and cf8b8a9
 (GPL-3.0-or-later). Legend uses protected snapshots for both table types
 and validates generation, source words and destination before reuse.
+
+RT input hardening draws on [Kosko4578/yotikz](https://github.com/Kosko4578/yotikz/commit/08eba51527f710ec0712b59b004f19a0b48464a5)
+08eba515 (GPL-3.0-or-later). Legend keeps the native NVIDIA path, isolates
+refit-capable geometry and supplies a finite identity for masked transforms.
