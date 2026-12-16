@@ -234,3 +234,52 @@ fn format_instruction(i: &Instruction, wave64: bool) -> String {
     };
     format!("    {:06x}: {:<44} {text}", i.offset, words.join(" "))
 }
+
+/// The translated (non-replacement) members of OVER and OVER_Q3 need the
+/// first x group of each part. Check the actual emitted interfaces from the
+/// retail corpus, rather than a synthetic one-dimensional layout.
+#[test]
+#[ignore = "requires a local retail corpus in LARP_TEST_SHADERS_RPF"]
+fn split_programs_keep_group_base() {
+    use larp_shader::{RootType, emit};
+    let path = std::env::var_os("LARP_TEST_SHADERS_RPF").expect("path to the local shaders.rpf");
+    let corpus = std::fs::read(path).expect("read local shader corpus");
+    let mut pending = std::collections::BTreeSet::from([
+        "03e3e26783a5799b",
+        "0ea6fac38d096770",
+        "0f303afc7d91c03a",
+        "2dc364df5d3278b8",
+        "34992f2b65a789a5",
+        "63381c3250b287fa",
+        "7168dd781ca7efb9",
+        "71883e40620a567a",
+        "940c2635dc1312f4",
+        "cad2edef5ecea3ba",
+        "d2b169b82f67ec5b",
+        "dd411d22d78b3625",
+        "ff6fdf23ce0b9048",
+    ]);
+    assert_eq!(pending.len(), 13);
+    for source in sources(&corpus) {
+        let bytes = source.bytes().expect("unpack shader record");
+        let digest = blake3::hash(&bytes).to_hex();
+        let hash = &digest[..16];
+        if !pending.remove(hash) {
+            continue;
+        }
+        let shader = emit::translate(&bytes).unwrap_or_else(|e| panic!("{hash}: {e}"));
+        let bases: Vec<_> = shader.user_data.iter()
+            .filter(|u| u.root == RootType::Other(emit::USER_GROUP_BASE))
+            .collect();
+        assert_eq!(emit::USER_GROUP_BASE, 260);
+        assert_eq!(bases.len(), 1, "{hash}");
+        let index = bases[0].index;
+        assert!(index < shader.user_data_dwords(), "{hash}");
+        assert_eq!(shader.user_data.iter().filter(|u| u.index == index).count(), 1, "{hash}");
+        eprintln!("{hash} Other(260) user[{index}]");
+        if pending.is_empty() {
+            break;
+        }
+    }
+    assert!(pending.is_empty(), "missing split shaders: {pending:?}");
+}
