@@ -1,3 +1,4 @@
+// Memory management adapted from fixafail/Razor 63abc93 and 20084a9 (GPL-3.0-or-later). See CREDITS.md.
 //! The layer's allocator of streamed memory, in place of the title's pager.
 //!
 //! **What it replaces.** The title's pager hands streamed resources
@@ -89,7 +90,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::{self, Relaxed}};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
@@ -381,10 +383,10 @@ fn title() -> &'static Title {
 }
 
 /// The title's lock, held while this lives.
-struct Locked(&'static Title);
+struct Locked<'a>(&'a Title);
 
-impl Locked {
-    fn take() -> Locked {
+impl Locked<'static> {
+    fn take() -> Self {
         let t = title();
         // SAFETY: the title's lock function on its lock, as its pager calls it.
         let lock: extern "system" fn(usize) = unsafe { std::mem::transmute(t.lock_fn) };
@@ -393,7 +395,7 @@ impl Locked {
     }
 }
 
-impl Drop for Locked {
+impl Drop for Locked<'_> {
     fn drop(&mut self) {
         // SAFETY: as above.
         let unlock: extern "system" fn(usize) = unsafe { std::mem::transmute(self.0.unlock_fn) };
@@ -401,7 +403,7 @@ impl Drop for Locked {
     }
 }
 
-impl Locked {
+impl Locked<'_> {
     fn used(&self) -> u64 {
         // SAFETY: the title's counter, eight bytes in its image; written
         // under the lock this holds.
@@ -411,9 +413,27 @@ impl Locked {
         // SAFETY: as above.
         unsafe { (self.0.used as *mut u64).write_volatile(v) }
     }
+    // Adapted from borxR's #1689. A bad counter must never turn a release into
+    // a near-u64::MAX charge.
+    fn release_used(&self, bytes: u64) {
+        let used = self.used();
+        if bytes > used {
+            breach(format_args!("release of {bytes} bytes exceeds the {used} bytes charged"));
+        }
+        self.set_used(used.saturating_sub(bytes));
+    }
     fn budget(&self) -> u64 {
         // SAFETY: as above.
         unsafe { (self.0.budget as *const u64).read_volatile() }
+    }
+    /// Checks additional committed bytes, not space reused in an existing small page (#1689).
+    fn allows(&self, bytes: u64) -> bool {
+        if self.used().checked_add(bytes).is_some_and(|used| used <= self.budget()) {
+            return true;
+        }
+        self.starve();
+        refuse(REFUSED_BUDGET, bytes);
+        false
     }
     fn starve(&self) {
         // SAFETY: the title's flag, a byte in its image.
@@ -546,8 +566,6 @@ fn round64k(bytes: u64) -> u64 {
 fn default_arena_keep_pages(total_ram_bytes: u64) -> u32 {
     let mib: u64 = if total_ram_bytes >= 24 << 30 {
         256
-    } else if total_ram_bytes >= 14 << 30 {
-        128
     } else {
         64
     };
@@ -579,6 +597,16 @@ pub(crate) fn host_total_ram_bytes() -> u64 {
     } else {
         16 << 30
     }
+}
+
+/// Returns `(avail_page_file, avail_phys)` bytes from Windows `GlobalMemoryStatusEx`,
+/// or `None` if the query fails.
+pub(crate) fn avail_memory_headroom() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: zeroed `MEMORYSTATUSEX` with `dwLength` set as required by Win32.
+    let mut st: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    st.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    (unsafe { GlobalMemoryStatusEx(&mut st) } != 0).then_some((st.ullAvailPageFile, st.ullAvailPhys))
 }
 
 pub(crate) fn arena_keep_pages() -> u32 {
@@ -670,6 +698,8 @@ impl CommittedCache {
                         for q in rs..rs + rl {
                             Self::clear_bit(&mut self.os_committed, q);
                         }
+                    } else {
+                        self.keep_free(rs, rs + rl);
                     }
                 }
                 return false;
@@ -699,6 +729,21 @@ impl CommittedCache {
         });
     }
 
+    // A failed decommit leaves the page committed. Keep it eligible both for
+    // reuse and for retry under pressure, with at most one FIFO entry per page.
+    fn keep_free(&mut self, start: u32, end: u32) {
+        for q in start..end {
+            if Self::bit(&self.os_committed, q) && !Self::bit(&self.free_committed, q) {
+                Self::set_bit(&mut self.free_committed, q);
+                self.free_count += 1;
+                if !Self::bit(&self.in_fifo, q) {
+                    Self::set_bit(&mut self.in_fifo, q);
+                    self.evict_fifo.push_back(q);
+                }
+            }
+        }
+    }
+
     /// Releases `[start, start + count)` from live use: retains committed pages
     /// up to `keep_limit` (or immediately decommits when `keep_limit == 0`),
     /// coalescing evicted runs into sorted contiguous OS decommits.
@@ -723,22 +768,14 @@ impl CommittedCache {
                     for q in run_start..run_start + run_len {
                         Self::clear_bit(&mut self.os_committed, q);
                     }
+                } else {
+                    self.keep_free(run_start, p);
                 }
             }
             return;
         }
 
-        for q in start..end {
-            if Self::bit(&self.os_committed, q) && !Self::bit(&self.free_committed, q) {
-                Self::set_bit(&mut self.free_committed, q);
-                self.free_count += 1;
-                if !Self::bit(&self.in_fifo, q) {
-                    Self::set_bit(&mut self.in_fifo, q);
-                    self.evict_fifo.push_back(q);
-                }
-            }
-        }
-
+        self.keep_free(start, end);
         // Prevent unbounded FIFO growth under heavy page reuse without eviction.
         let fifo_cap = (self.keep_limit as usize).saturating_mul(4).max(256);
         if self.evict_fifo.len() > fifo_cap {
@@ -749,7 +786,19 @@ impl CommittedCache {
             return;
         }
         let target = (self.keep_limit * 3) / 4;
-        let to_evict = (self.free_count - target) as usize;
+        self.evict(self.free_count - target, decommit_run);
+    }
+
+    /// Evict only cached, free pages. The pager lock excludes reacquisition.
+    fn drain_free(&mut self, decommit_run: impl FnMut(u32, u32) -> bool) -> u32 {
+        self.evict(self.free_count, decommit_run)
+    }
+
+    fn evict(&mut self, count: u32, mut decommit_run: impl FnMut(u32, u32) -> bool) -> u32 {
+        if count == 0 {
+            return 0;
+        }
+        let to_evict = count as usize;
         let mut evicted = Vec::with_capacity(to_evict);
         while evicted.len() < to_evict {
             let Some(p) = self.evict_fifo.pop_front() else {
@@ -763,9 +812,10 @@ impl CommittedCache {
             }
         }
         if evicted.is_empty() {
-            return;
+            return 0;
         }
         evicted.sort_unstable();
+        let mut decommitted = 0u32;
         let mut i = 0;
         while i < evicted.len() {
             let run_start = evicted[i];
@@ -780,9 +830,23 @@ impl CommittedCache {
                 for q in run_start..run_end {
                     Self::clear_bit(&mut self.os_committed, q);
                 }
+                decommitted += run_len;
+            } else {
+                self.keep_free(run_start, run_end);
             }
         }
+        decommitted
     }
+}
+
+/// Immediately decommits all cached free arena pages when system RAM or commit
+/// headroom drops under pressure (`RZ-MEM-02`).
+pub(crate) fn reclaim_kept() {
+    // This is a periodic opportunistic trim, never block a renderer on the pager.
+    let Ok(mut g) = STATE.try_lock() else { return };
+    let Some(st) = g.as_mut() else { return };
+    let base = st.base;
+    st.cache.drain_free(|p, n| State::decommit_at(base, p, n));
 }
 
 /// GPU/texture release notifications collected under `STATE` and dispatched
@@ -1066,11 +1130,10 @@ impl State {
                 return Some(self.address(page) + slot as usize * SLOT);
             }
         }
-        let asked = u64::from(n) * SLOT as u64;
-        if t.used() == t.budget() {
-            refuse(REFUSED_BUDGET, asked);
+        if !t.allows(PAGE as u64) {
             return None;
         }
+        let asked = u64::from(n) * SLOT as u64;
         self.settle();
         let Some(page) = self.buddy.take(0) else {
             refuse(REFUSED_ROOM, asked);
@@ -1091,18 +1154,19 @@ impl State {
     /// Gives back `n` slots from `address` (the title's
     /// `xmem_pager_free_small`): a page handed out as a one-page block
     /// becomes a small page first, all of its slots handed out; a small page
-    /// emptied goes back, and takes 64 KiB from the title's count.
-    fn unslot(&mut self, t: &Locked, address: usize, n: u32, what: &str, notify: &mut DeferredNotify) {
+    /// emptied goes back, and takes 64 KiB from the title's count. Returns the
+    /// resulting contiguous free slot run on the touched small-page class.
+    fn unslot(&mut self, t: &Locked, address: usize, n: u32, what: &str, notify: &mut DeferredNotify) -> FreedSlots {
         let Some(page) = self.page_of(address) else {
             breach(format_args!("{what}: {address:#x} is outside the arena; nothing is given back"));
-            return;
+            return FreedSlots::default();
         };
         let slot = ((address - self.address(page)) / SLOT) as u32;
         if n == 0 || slot + n > 16 || address % SLOT != 0 {
             breach(format_args!(
                 "{what}: {n} slots from {address:#x} do not lie in one small page; nothing is given back"
             ));
-            return;
+            return FreedSlots::default();
         }
         if !self.small.contains_key(&page) {
             match self.blocks.get(&page) {
@@ -1117,7 +1181,7 @@ impl State {
                     breach(format_args!(
                         "{what}: {n} slots from {address:#x}, a page that is no small page; nothing is given back"
                     ));
-                    return;
+                    return FreedSlots::default();
                 }
             }
         }
@@ -1129,25 +1193,257 @@ impl State {
                  given back",
                 s.used
             ));
-            return;
+            return FreedSlots::default();
         }
         s.used &= !mask;
         // Dispatched after `STATE` drops (while `Locked` still protects address reuse).
         notify.released.push((address, (n as usize) << 12));
         if s.used != 0 {
             self.set_small(page, s);
-            return;
+            return FreedSlots::single(s.gpu, longest_free(s.used).1);
         }
         self.index(page, self.small[&page], false);
         self.small.remove(&page);
         self.give(page, 0, 1);
-        t.set_used(t.used().wrapping_sub(PAGE as u64));
+        t.release_used(PAGE as u64);
         self.counted = self.counted.saturating_sub(PAGE as u64);
         add(SMALL_EMPTIED, 1);
         // The title's pager unmaps it for both processors.
         let at = self.address(page);
         notify.unmapped.push((at, PAGE));
+        FreedSlots::single(s.gpu, MAX_REUSABLE_SLOTS as u32)
     }
+}
+
+/// Maximum contiguous slot run that can fit inside an already-charged small
+/// page. A 16-slot request (`61441` bytes) always needs a fresh 64 KiB page
+/// and therefore waits on [`BUDGET_FREE`] rather than slot releases.
+const MAX_REUSABLE_SLOTS: usize = 15;
+const REFUSAL_KINDS: usize = 1 + 2 * MAX_REUSABLE_SLOTS;
+
+/// Largest contiguous free slot run left in a small page touched by
+/// [`free_map`], split by CPU (`gpu = false`) and GPU (`gpu = true`) class.
+#[derive(Clone, Copy, Default)]
+struct FreedSlots {
+    cpu_run: u32,
+    gpu_run: u32,
+}
+
+impl FreedSlots {
+    fn single(gpu: bool, run: u32) -> Self {
+        if gpu {
+            Self { cpu_run: 0, gpu_run: run }
+        } else {
+            Self { cpu_run: run, gpu_run: 0 }
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.cpu_run = self.cpu_run.max(other.cpu_run);
+        self.gpu_run = self.gpu_run.max(other.gpu_run);
+    }
+}
+
+/// Generation and condvar family woken by [`free_map`] after releasing the
+/// title's pager lock (`larpcity/larp#3746`).
+struct FreeSignal<const N: usize> {
+    generations: [AtomicU64; N],
+    waiters: [AtomicUsize; N],
+    wait: (Mutex<u64>, Condvar),
+}
+
+impl<const N: usize> FreeSignal<N> {
+    const fn new() -> Self {
+        Self {
+            generations: [const { AtomicU64::new(0) }; N],
+            waiters: [const { AtomicUsize::new(0) }; N],
+            wait: (Mutex::new(0), Condvar::new()),
+        }
+    }
+
+    fn epoch(&self, idx: usize) -> u64 {
+        self.generations[idx].load(Ordering::Acquire)
+    }
+
+    fn notify_up_to(&self, count: usize) {
+        let limit = count.min(N);
+        if limit == 0 {
+            return;
+        }
+        let mut last = 0u64;
+        for g in &self.generations[..limit] {
+            last = g.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        }
+        if self.waiters[..limit].iter().any(|w| w.load(Ordering::SeqCst) != 0) {
+            let mut guard = self.wait.0.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = last;
+            self.wait.1.notify_all();
+        }
+    }
+
+    fn wait_timeout_with_hook(
+        &self,
+        idx: usize,
+        epoch: u64,
+        backoff: Duration,
+        on_enter_wait: impl FnOnce(),
+    ) {
+        let guard = self.wait.0.lock().unwrap_or_else(|e| e.into_inner());
+        let waiter = WaiterGuard::enter(&self.waiters[idx]);
+        if self.generations[idx].load(Ordering::SeqCst) == epoch {
+            on_enter_wait();
+            let (guard, _) = self
+                .wait
+                .1
+                .wait_timeout_while(guard, backoff, |_| self.generations[idx].load(Ordering::Acquire) == epoch)
+                .unwrap_or_else(|e| e.into_inner());
+            drop(waiter);
+            drop(guard);
+        } else {
+            drop(waiter);
+            drop(guard);
+        }
+    }
+}
+
+static BUDGET_FREE: FreeSignal<1> = FreeSignal::new();
+static CPU_SLOT_FREE: FreeSignal<MAX_REUSABLE_SLOTS> = FreeSignal::new();
+static GPU_SLOT_FREE: FreeSignal<MAX_REUSABLE_SLOTS> = FreeSignal::new();
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RefusalKind {
+    Budget,
+    CpuSlots(u32),
+    GpuSlots(u32),
+}
+
+impl RefusalKind {
+    fn for_failed_chunk(size: u64, gpu: bool) -> Self {
+        if size >= BIG {
+            return Self::Budget;
+        }
+        let slots = slots_for(size);
+        if slots > MAX_REUSABLE_SLOTS as u32 {
+            return Self::Budget;
+        }
+        if gpu { Self::GpuSlots(slots) } else { Self::CpuSlots(slots) }
+    }
+
+    fn slot_index(n: u32) -> usize {
+        (n as usize).saturating_sub(1).min(MAX_REUSABLE_SLOTS - 1)
+    }
+
+    fn spin_index(self) -> usize {
+        match self {
+            Self::Budget => 0,
+            Self::CpuSlots(n) => 1 + Self::slot_index(n),
+            Self::GpuSlots(n) => 1 + MAX_REUSABLE_SLOTS + Self::slot_index(n),
+        }
+    }
+
+    fn epoch(self) -> u64 {
+        match self {
+            Self::Budget => BUDGET_FREE.epoch(0),
+            Self::CpuSlots(n) => CPU_SLOT_FREE.epoch(Self::slot_index(n)),
+            Self::GpuSlots(n) => GPU_SLOT_FREE.epoch(Self::slot_index(n)),
+        }
+    }
+
+    fn wait_timeout_with_hook(self, epoch: u64, backoff: Duration, on_enter_wait: impl FnOnce()) {
+        match self {
+            Self::Budget => BUDGET_FREE.wait_timeout_with_hook(0, epoch, backoff, on_enter_wait),
+            Self::CpuSlots(n) => {
+                CPU_SLOT_FREE.wait_timeout_with_hook(Self::slot_index(n), epoch, backoff, on_enter_wait)
+            }
+            Self::GpuSlots(n) => {
+                GPU_SLOT_FREE.wait_timeout_with_hook(Self::slot_index(n), epoch, backoff, on_enter_wait)
+            }
+        }
+    }
+}
+
+const REFUSAL_SPIN_THRESHOLD: u32 = 16;
+const REFUSAL_BACKOFF: Duration = Duration::from_millis(1);
+
+fn notify_freed(freed_budget: bool, freed_slots: FreedSlots) {
+    if freed_budget {
+        BUDGET_FREE.notify_up_to(1);
+        CPU_SLOT_FREE.notify_up_to(MAX_REUSABLE_SLOTS);
+        GPU_SLOT_FREE.notify_up_to(MAX_REUSABLE_SLOTS);
+    } else {
+        CPU_SLOT_FREE.notify_up_to(freed_slots.cpu_run as usize);
+        GPU_SLOT_FREE.notify_up_to(freed_slots.gpu_run as usize);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct RefusalSpin {
+    epoch: u64,
+    streak: u32,
+}
+
+thread_local! {
+    static REFUSAL_SPIN: std::cell::RefCell<[RefusalSpin; REFUSAL_KINDS]> = const {
+        std::cell::RefCell::new([RefusalSpin { epoch: 0, streak: 0 }; REFUSAL_KINDS])
+    };
+    static REFUSAL_SPIN_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn reset_refusal_spin() {
+    if REFUSAL_SPIN_ACTIVE.replace(false) {
+        REFUSAL_SPIN.with(|cell| {
+            for spin in cell.borrow_mut().iter_mut() {
+                spin.streak = 0;
+            }
+        });
+    }
+}
+
+struct WaiterGuard<'a>(&'a AtomicUsize);
+
+impl<'a> WaiterGuard<'a> {
+    fn enter(waiters: &'a AtomicUsize) -> Self {
+        waiters.fetch_add(1, Ordering::SeqCst);
+        Self(waiters)
+    }
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Throttles tight title streaming spin-loops that hammer [`alloc_map`] after
+/// the pool budget or arena room is exhausted (`larpcity/larp#3746`). Must be
+/// called strictly AFTER releasing both `STATE` and `Locked`.
+fn backoff_refusal_with_hook(kind: RefusalKind, epoch: u64, backoff: Duration, on_enter_wait: impl FnOnce()) {
+    if backoff.is_zero() {
+        return;
+    }
+    let idx = kind.spin_index();
+    let should_wait = REFUSAL_SPIN.with(|cell| {
+        let mut spins = cell.borrow_mut();
+        let spin = &mut spins[idx];
+        if spin.streak == 0 || spin.epoch != epoch {
+            spin.epoch = epoch;
+            spin.streak = 1;
+            false
+        } else {
+            spin.streak = spin.streak.saturating_add(1);
+            spin.streak > REFUSAL_SPIN_THRESHOLD
+        }
+    });
+    REFUSAL_SPIN_ACTIVE.set(true);
+    if !should_wait {
+        return;
+    }
+    kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait);
+}
+
+#[cfg(test)]
+fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) {
+    backoff_refusal_with_hook(kind, kind.epoch(), backoff, || {});
 }
 
 /// A chunk of a resource map, 24 bytes from +16: `{source, destination,
@@ -1170,40 +1466,74 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
 /// the caller's for the call.
 pub unsafe fn alloc_map(map: *mut u8) -> bool {
     let t = Locked::take();
-    // SAFETY: the map's header and chunks, by the contract.
-    let (virtuals, physicals) = unsafe { (usize::from(map.read()), usize::from(map.add(1).read())) };
-    let count = virtuals + physicals;
-    // SAFETY: as above.
-    let size = |i: usize| unsafe { chunk(map, i).add(2).read_unaligned() };
-    // The title's estimate before any hand-out: blocks by their 64 KiB, the
-    // slots of the small chunks (4 KiB each, summed in 32 bits) by the 64
-    // KiB pages they would fill together.
-    let (mut slots, mut blocks) = (0u32, 0u64);
-    for i in 0..count {
-        let s = size(i);
-        if s.wrapping_add(4095) < 0x10000 {
-            slots = slots.wrapping_add((s.wrapping_add(4095) & 0xF000) as u32);
-        } else {
-            blocks = blocks.wrapping_add(round64k(s));
-        }
-    }
-    let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
-    if t.used().wrapping_add(total) > t.budget() {
-        t.starve();
-        refuse(REFUSED_BUDGET, total);
-        return false;
-    }
     let mut g = state();
     let Some(st) = g.as_mut() else {
         breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
         return false;
     };
+    let mut notify = DeferredNotify::default();
+    // Snapshot the generation while free_map is still excluded. A free during
+    // callbacks or before parking must invalidate the observed refusal.
+    // SAFETY: the caller's map, with the title's lock held.
+    let result = unsafe { alloc_map_locked_inner(&t, st, map, &mut notify) }
+        .map_err(|kind| (kind, kind.epoch()));
+    drop(g);
+    notify.flush();
+    drop(t);
+    match result {
+        Ok(()) => {
+            reset_refusal_spin();
+            true
+        }
+        Err((kind, epoch)) => {
+            backoff_refusal_with_hook(kind, epoch, REFUSAL_BACKOFF, || {});
+            false
+        }
+    }
+}
+
+/// Allocates a resource map while the title's lock and allocator state are held,
+/// reserving only big-block committed bytes upfront (#1689) so small chunks can
+/// reuse already-committed 4 KiB slots even when the pool stands at its budget.
+///
+/// # Safety
+/// As [`alloc_map`].
+unsafe fn alloc_map_locked_inner(
+    t: &Locked,
+    st: &mut State,
+    map: *mut u8,
+    notify: &mut DeferredNotify,
+) -> Result<(), RefusalKind> {
+    // SAFETY: the map's header and chunks, by the contract.
+    let (virtuals, physicals) = unsafe { (usize::from(map.read()), usize::from(map.add(1).read())) };
+    let count = virtuals + physicals;
+    // SAFETY: as above.
+    let size = |i: usize| unsafe { chunk(map, i).add(2).read_unaligned() };
+    let mut blocks = 0u64;
+    for i in 0..count {
+        let s = size(i);
+        if s >= BIG {
+            let Some(total) = s
+                .checked_add(0xFFFF)
+                .and_then(|rounded| blocks.checked_add(rounded & !0xFFFF))
+            else {
+                t.starve();
+                refuse(REFUSED_BUDGET, u64::MAX);
+                return Err(RefusalKind::Budget);
+            };
+            blocks = total;
+        }
+    }
+    if !t.allows(blocks) {
+        return Err(RefusalKind::Budget);
+    }
+    t.set_used(t.used() + blocks);
     let mut done = 0;
     for i in 0..count {
         let s = size(i);
         let gpu = i >= virtuals;
         let at = if s < BIG {
-            st.slots(&t, slots_for(s), gpu)
+            st.slots(t, slots_for(s), gpu)
         } else {
             st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu })
         };
@@ -1213,7 +1543,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         done += 1;
     }
     if done < count {
-        let mut notify = DeferredNotify::default();
+        let refusal_kind = RefusalKind::for_failed_chunk(size(done), done >= virtuals);
         // What was handed out goes back, the last first; the title's count
         // keeps only what its small pages did.
         for i in (0..done).rev() {
@@ -1221,22 +1551,20 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             // SAFETY: as above.
             let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
             if s < BIG {
-                st.unslot(&t, at, slots_for(s), "a refused map's hand-out back", &mut notify);
+                let _ = st.unslot(t, at, slots_for(s), "a refused map's hand-out back", notify);
             } else {
                 let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
-                let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back", &mut notify);
+                let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back", notify);
             }
         }
+        t.release_used(blocks);
         add(REFUSED_MAPS, 1);
-        drop(g);
-        notify.flush();
-        return false;
+        return Err(refusal_kind);
     }
     for i in 0..count {
         let s = size(i);
         let gpu = i >= virtuals;
         if s >= BIG {
-            t.set_used(t.used().wrapping_add(round64k(s)));
             add(if gpu { BLOCKS_GPU } else { BLOCKS_CPU }, 1);
         } else {
             add(if gpu { SLOTS_GPU } else { SLOTS_CPU }, 1);
@@ -1246,7 +1574,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     // SAFETY: as above; the title's map takes its first chunk's address as
     // its base (whatever +24 holds when the map is empty).
     unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
-    true
+    Ok(())
 }
 
 /// The slots of a small chunk of `size` bytes; a chunk of no bytes takes
@@ -1274,13 +1602,15 @@ pub unsafe fn free_map(map: *mut u8) {
         breach(format_args!("a resource map's release before the arena was opened; nothing is given back"));
         return;
     };
+    let used_before = t.used();
+    let mut freed_slots = FreedSlots::default();
     let mut notify = DeferredNotify::default();
     // The first physical chunk, as the header says.
     let first_physical = virtuals;
     if kept != 0 && virtuals != 0 {
         let i = virtuals - 1;
         let (at, size) = (field(i, 1) as usize, field(i, 2));
-        trim(st, &t, at, size, kept, &mut notify);
+        freed_slots.merge(trim(st, &t, at, size, kept, &mut notify));
         virtuals -= 1;
     } else if kept != 0 {
         breach(format_args!("a map with a page count and no virtual chunk; the count is not read"));
@@ -1295,7 +1625,7 @@ pub unsafe fn free_map(map: *mut u8) {
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         let gpu = i >= first_physical;
         if size < BIG {
-            st.unslot(&t, at, slots_for(size), "a map's small chunk", &mut notify);
+            freed_slots.merge(st.unslot(&t, at, slots_for(size), "a map's small chunk", &mut notify));
             add(if gpu { FREED_SLOTS_GPU } else { FREED_SLOTS_CPU }, 1);
             continue;
         }
@@ -1303,34 +1633,38 @@ pub unsafe fn free_map(map: *mut u8) {
         if st.unblock(at, bytes, if gpu { Kind::Gpu } else { Kind::Cpu }, "a map's chunk", &mut notify).is_none() {
             continue;
         }
-        t.set_used(t.used().wrapping_sub(bytes));
+        t.release_used(bytes);
         add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
         if gpu {
             notify.unmapped.push((at, bytes as usize));
         }
     }
+    let freed_budget = t.used() < used_before;
     // Drop `STATE` before running GPU/texture release callbacks (while `t` still
-    // holds `g_xmem_pager_lock`, preventing arena address reuse).
+    // holds `g_xmem_pager_lock`, preventing arena address reuse), then drop `t`
+    // before waking backed-off allocators (#3746).
     drop(g);
     notify.flush();
+    drop(t);
+    notify_freed(freed_budget, freed_slots);
 }
 
 /// The trim of the chunk at `at`, `size` bytes, to its first `kept` slots
 /// (the title's release of a map with a page count): the 64 KiB pages past
 /// the kept slots' go back (and leave the title's count), and the kept
 /// slots' last page becomes a small page whose slots past them go back.
-fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16, notify: &mut DeferredNotify) {
+fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16, notify: &mut DeferredNotify) -> FreedSlots {
     add(TRIMS, 1);
     let keep = (u64::from(kept) << 12).wrapping_add(0xFFFF) & 0x1FFF_0000;
     let gone = (size.wrapping_add(4095) & !0xFFFF).wrapping_sub(keep);
     if size >= BIG {
         let Some(page) = st.page_of(at).filter(|&p| st.address(p) == at) else {
             breach(format_args!("a trim of {at:#x}+{size:#x}, which is no block; nothing is given back"));
-            return;
+            return FreedSlots::default();
         };
         let Some(b) = st.blocks.get(&page).copied() else {
             breach(format_args!("a trim of {at:#x}+{size:#x}, which is no block; nothing is given back"));
-            return;
+            return FreedSlots::default();
         };
         if b.order != 0 || gone != 0 {
             // The title's trim writer trims chunks of at most 64 KiB, which
@@ -1340,12 +1674,12 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16, notify: &mu
                  chunk is kept whole",
                 1u32 << b.order
             ));
-            return;
+            return FreedSlots::default();
         }
         if kept & 0xF != 0 {
-            st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim", notify);
+            return st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim", notify);
         }
-        return;
+        return FreedSlots::default();
     }
     // A chunk of slots: the slots past the kept ones go back. Under 61441
     // bytes the title's own arithmetic would also give back a range of
@@ -1359,8 +1693,9 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16, notify: &mu
     }
     let n = slots_for(size);
     if u32::from(kept) < n {
-        st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk", notify);
+        return st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk", notify);
     }
+    FreedSlots::default()
 }
 
 /// Something the allocator was asked that does not match what it holds:
@@ -1978,12 +2313,107 @@ mod tests {
     #[test]
     fn arena_keep_pages_scales_with_ram_and_honors_env_override() {
         assert_eq!(parse_arena_keep_pages(None, 32 << 30), 256 * 16);
-        assert_eq!(parse_arena_keep_pages(None, 16 << 30), 128 * 16);
+        assert_eq!(parse_arena_keep_pages(None, 16 << 30), 64 * 16);
         assert_eq!(parse_arena_keep_pages(None, 8 << 30), 64 * 16);
         assert_eq!(parse_arena_keep_pages(Some("0"), 32 << 30), 0);
         assert_eq!(parse_arena_keep_pages(Some("off"), 32 << 30), 0);
         assert_eq!(parse_arena_keep_pages(Some("512"), 16 << 30), 512 * 16);
         assert_eq!(parse_arena_keep_pages(Some("99999"), 32 << 30), 2048 * 16);
+    }
+
+
+    #[test]
+    fn failed_reclaim_is_still_counted_and_retried_without_releasing_an_in_use_page() {
+        let mut cache = CommittedCache::new(8, 8);
+        assert!(cache.acquire(0, 4, |_, _| true, |_, _| true));
+        cache.release(0, 4, |_, _| unreachable!());
+        assert!(cache.acquire(1, 1, |_, _| unreachable!(), |_, _| unreachable!()));
+        assert_eq!(cache.drain_free(|p, _| p == 0), 1);
+        assert_eq!(cache.free_count, 2);
+        assert_eq!(cache.drain_free(|p, n| { assert_eq!((p, n), (2, 2)); true }), 2);
+        assert!(CommittedCache::bit(&cache.os_committed, 1));
+        assert_eq!(cache.free_count, 0);
+    }
+
+    #[test]
+    fn exact_page_charges_reuse_rollback_and_big_threshold() {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_RESERVE, MEM_RELEASE, PAGE_READWRITE};
+        struct Arena(*mut std::ffi::c_void);
+        impl Drop for Arena {
+            fn drop(&mut self) {
+                // SAFETY: this test owns the entire reservation.
+                assert_ne!(unsafe { VirtualFree(self.0, 0, MEM_RELEASE) }, 0);
+            }
+        }
+        extern "system" fn release(_: usize) {}
+        // SAFETY: reserve a private, initially uncommitted range as the real pager does.
+        let arena = Arena(unsafe { VirtualAlloc(std::ptr::null(), 8 * PAGE, MEM_RESERVE, PAGE_READWRITE) });
+        assert!(!arena.0.is_null());
+        let mut st = State::new(arena.0 as usize, 8, 0);
+        let mut used = 0u64;
+        let mut peak = 0u64;
+        let mut budget = PAGE as u64;
+        let mut starved = 0u8;
+        let title = Title {
+            lock: 0, lock_fn: 0, unlock_fn: release as *const () as usize, categories: 0,
+            used: (&raw mut used) as usize, peak: (&raw mut peak) as usize,
+            budget: (&raw mut budget) as usize, starved: (&raw mut starved) as usize,
+        };
+        let t = Locked(&title);
+        let mut notify = DeferredNotify::default();
+        let allocate = |st: &mut State, note: &mut DeferredNotify, virtuals: usize, sizes: &[u64]| {
+            let mut map = vec![0u64; 2 + sizes.len() * 3];
+            map[0] = (virtuals | ((sizes.len() - virtuals) << 8)) as u64;
+            for (i, &size) in sizes.iter().enumerate() {
+                map[4 + i * 3] = size;
+            }
+            // SAFETY: separate local counters and 24 bytes per chunk for this call.
+            unsafe { alloc_map_locked_inner(&t, st, map.as_mut_ptr().cast(), note) }?;
+            assert_eq!(map[1], map[3]);
+            Ok::<_, RefusalKind>(map[1] as usize)
+        };
+        let first = allocate(&mut st, &mut notify, 1, &[1]).unwrap();
+        assert_eq!(t.used(), PAGE as u64);
+        // No more budget, no matching GPU page. The first CPU hand-out must roll back.
+        assert_eq!(allocate(&mut st, &mut notify, 1, &[1, 1]), Err(RefusalKind::GpuSlots(1)));
+        assert_eq!(st.small[&0].used, 1);
+        assert_eq!(starved, 1);
+        assert_eq!(allocate(&mut st, &mut notify, 1, &[61440]), Ok(first + SLOT));
+        assert_eq!(t.used(), PAGE as u64);
+        st.unslot(&t, first, 16, "test", &mut notify);
+        assert_eq!(t.used(), 0);
+        let small = allocate(&mut st, &mut notify, 1, &[BIG - 1]).unwrap();
+        assert_eq!(st.small.len(), 1);
+        st.unslot(&t, small, 16, "test", &mut notify);
+        // Reserve a big block up front. A small page cannot spend that same budget.
+        for sizes in [[BIG, 0], [1, BIG], [BIG, u64::MAX]] {
+            assert!(allocate(&mut st, &mut notify, 2, &sizes).is_err());
+            assert!(st.blocks.is_empty() && st.small.is_empty());
+            assert_eq!((st.counted, t.used()), (0, 0));
+        }
+        let block = allocate(&mut st, &mut notify, 0, &[BIG]).unwrap();
+        assert_eq!(st.blocks.len(), 1);
+        assert_eq!((t.used(), st.counted, peak), (PAGE as u64, PAGE as u64, PAGE as u64));
+        assert!(st.unblock(block, PAGE as u64, Kind::Gpu, "test", &mut notify).is_some());
+        t.release_used(PAGE as u64);
+        assert_eq!((st.counted, t.used()), (0, 0));
+    }
+
+    #[test]
+    fn committed_cache_drain_free_decommits_all_cached_pages_under_ram_pressure() {
+        let mut cache = CommittedCache::new(64, 32);
+        assert!(cache.acquire(4, 6, |_, _| true, |_, _| true));
+        cache.release(4, 6, |_, _| panic!("within keep_limit"));
+        assert_eq!(cache.free_count, 6);
+        let mut runs = Vec::new();
+        let n = cache.drain_free(|p, len| {
+            runs.push((p, len));
+            true
+        });
+        assert_eq!(n, 6);
+        assert_eq!(runs, vec![(4, 6)]);
+        assert_eq!(cache.free_count, 0);
+        assert!(!CommittedCache::bit(&cache.os_committed, 4));
     }
 
     #[test]
@@ -2131,5 +2561,52 @@ mod tests {
         assert!(immediate.acquire(0, 4, |_, _| true, |_, _| true));
         immediate.release(0, 4, |p, n| { imm_decommits.push((p, n)); true });
         assert_eq!(imm_decommits, vec![(0, 4)]);
+    }
+
+    #[test]
+    fn refusal_backoff_skips_short_bursts_and_wakes_on_matching_free() {
+        reset_refusal_spin();
+        // First REFUSAL_SPIN_THRESHOLD refusals return immediately without sleeping.
+        let t0 = std::time::Instant::now();
+        for _ in 0..REFUSAL_SPIN_THRESHOLD {
+            backoff_refusal_with(RefusalKind::Budget, Duration::from_millis(200));
+        }
+        assert!(t0.elapsed() < Duration::from_millis(100), "short burst must not sleep");
+
+        // 17th consecutive refusal parks until timeout when nothing is freed.
+        let t1 = std::time::Instant::now();
+        backoff_refusal_with(RefusalKind::Budget, Duration::from_millis(40));
+        assert!(t1.elapsed() >= Duration::from_millis(20), "timeout path must park");
+
+        // Parked Budget waiter wakes promptly when budget is freed, not on slot-only free.
+        let entered = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
+        let entered2 = entered.clone();
+        let handle = std::thread::spawn(move || {
+            reset_refusal_spin();
+            for _ in 0..REFUSAL_SPIN_THRESHOLD {
+                backoff_refusal_with(RefusalKind::Budget, Duration::from_secs(2));
+            }
+            let start = std::time::Instant::now();
+            backoff_refusal_with_hook(RefusalKind::Budget, RefusalKind::Budget.epoch(), Duration::from_secs(2), || {
+                *entered2.0.lock().unwrap() = true;
+                entered2.1.notify_all();
+            });
+            start.elapsed()
+        });
+        {
+            let mut g = entered.0.lock().unwrap();
+            while !*g {
+                g = entered.1.wait(g).unwrap();
+            }
+        }
+        // Slot-only free must not wake Budget waiter.
+        notify_freed(false, FreedSlots::single(false, 4));
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(!handle.is_finished(), "slot-only free must not wake Budget waiter");
+        // Budget free wakes it immediately.
+        notify_freed(true, FreedSlots::default());
+        let elapsed = handle.join().unwrap();
+        assert!(elapsed < Duration::from_millis(500), "budget free must wake parked waiter promptly (took {elapsed:?})");
+        reset_refusal_spin();
     }
 }

@@ -1,3 +1,4 @@
+// Memory management adapted from fixafail/Razor 63abc93 and 20084a9 (GPL-3.0-or-later). See CREDITS.md.
 // Concurrency fixes adapted from fixafail/Razor c102dfc and skuza-oss/vodka (GPL-3.0-or-later).
 //! The card's memory as one budget for the whole layer: what the system
 //! allows, what the layer aims to stay under, and what each pool may be
@@ -121,6 +122,12 @@ impl Figures {
     /// of it, at least [`MARGIN_LEAST`].
     pub(crate) fn target(&self) -> u64 {
         self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
+    }
+
+    /// True when current VRAM usage exceeds the effective budget
+    /// (zero budget means unknown and never triggers).
+    pub(crate) fn over_budget(&self) -> bool {
+        self.budget != 0 && self.used > self.budget
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -975,5 +982,16 @@ mod tests {
         assert_eq!(parse_max_texture_dim(Some("512")), 512);
         assert_eq!(parse_max_texture_dim(Some("1024")), 1024);
         assert_eq!(parse_max_texture_dim(Some("8192")), 4096);
+    }
+
+    #[test]
+    fn dxgi_overage_alone_cannot_thin_near_detail() {
+        let over = Figures { budget: 6000 << 20, system: 6000 << 20, used: 6100 << 20 };
+        assert!(over.over_budget());
+        assert!(!Figures { budget: 0, ..over }.over_budget());
+        let mut p = Pressure::default();
+        let oom = Sample { card_over: over.used > over.target(), ..CALM };
+        run(&mut p, oom, RAISE_FRAMES * MOST_PRESSURE);
+        assert_eq!(adaptive_drop(p.level, 3), 0);
     }
 }

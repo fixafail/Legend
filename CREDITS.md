@@ -162,3 +162,10 @@ after querying the budget and preserves the exact copy source state.
 Queue storage, spare upload limits and DirectStorage wakeups adapt
 [fixafail/Razor 3ef9129](https://github.com/fixafail/Razor/commit/3ef9129)
 (GPL-3.0-or-later). Fence and present scans still observe the queue lock.
+
+Streaming page accounting, refusal backoff, sparse tile heaps, refill
+coordination and memory reclamation adapt [fixafail/Razor 63abc93](https://github.com/fixafail/Razor/commit/63abc93)
+and [20084a9](https://github.com/fixafail/Razor/commit/20084a9)
+from larpcity/larp #1689 (borxR), #3746, #5691, #5692 and
+skuza-oss/vodka #677 (otormund), GPL-3.0-or-later.
+Legend retains near-detail protection and retries failed page releases.

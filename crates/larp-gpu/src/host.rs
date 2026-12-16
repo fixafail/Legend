@@ -1,3 +1,4 @@
+// Memory management adapted from fixafail/Razor 20084a9 (GPL-3.0-or-later). See CREDITS.md.
 // Mip scheduling adapted from fixafail/Razor 10112c7 and skuza-oss/vodka (GPL-3.0-or-later).
 // Ordered submission adapted from fixafail/Razor 25234ff (GPL-3.0-or-later). See CREDITS.md.
 // Recording hot paths adapted from fixafail/Razor 15420c0 (GPL-3.0-or-later). See CREDITS.md.
@@ -17051,6 +17052,7 @@ impl Meter {
         self.headline.record_detail_peaks(second_prep_sub, second_extra);
         crate::overlay::perf::second(busy, copy_mb);
         crate::hostmem::second();
+        crate::heaps::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
         presents_ahead_line();
