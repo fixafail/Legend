@@ -1,3 +1,4 @@
+// Single-pass recording adapted from fixafail/Razor 2dda1f5 and cf8b8a9 (GPL-3.0-or-later).
 // Submit and streaming changes adapted from fixafail/Razor f7792a1 through 5877a47 (GPL-3.0-or-later).
 // Recording changes adapted from fixafail/Razor 4ac3f04, cc91739, 1f4dd76 and f2751b2 (GPL-3.0-or-later).
 // Adapted from fixafail/Razor 882a65e and 4684b4b, skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
@@ -1660,12 +1661,39 @@ pub(crate) struct Record {
     pub(crate) carried: [u32; 5],
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum DecodedRecord {
+    Empty,
+    Constant(u64, u32),
+    Staged(Record),
+}
+
+#[inline]
+pub(crate) fn decode_record_words(raw: [u32; 8]) -> DecodedRecord {
+    let [tag, i, generation, a, b, c, d, e] = raw;
+    if tag != VIEW_TAG {
+        return DecodedRecord::Empty;
+    }
+    if generation >> KIND_SHIFT == CONSTANT {
+        let View::Constant(address, size) = constant_of(i, generation) else { unreachable!() };
+        return DecodedRecord::Constant(address, size);
+    }
+    DecodedRecord::Staged(Record { i, generation, carried: [a, b, c, d, e] })
+}
+
+impl Record {
+    pub(crate) fn resolve(self) -> Option<View> {
+        view_at(self.i, self.generation)
+    }
+}
+
 /// Decode exactly the snapshot read under the descriptor stripe.
 #[inline]
 pub(crate) fn staged_record_from_words(raw: [u32; 8]) -> Option<Record> {
-    let [tag, i, generation, a, b, c, d, e] = raw;
-    (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT)
-        .then_some(Record { i, generation, carried: [a, b, c, d, e] })
+    match decode_record_words(raw) {
+        DecodedRecord::Staged(record) => Some(record),
+        _ => None,
+    }
 }
 
 /// The record at `handle` (a slot of a view heap), if it names a view that
@@ -2107,6 +2135,25 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod tests {
     use super::{SHAPES, due, fill_text, normalize_placed_desc, shape_of};
+
+    #[test]
+    fn inline_record_decode_uses_the_same_guarded_snapshot_for_all_kinds() {
+        use super::{DecodedRecord, VIEW_TAG, constant_words, decode_record_words, read_record};
+        for address in [0, 1, 0x1234_5678, (1 << super::CONSTANT_ADDRESS_BITS) - 1] {
+            for size in [0, 1, 256, 16383, 16384, 0x3fff00] {
+                let [i, generation] = constant_words(address, size).unwrap();
+                let raw = [VIEW_TAG, i, generation, 17, u32::MAX, 0, i, generation];
+                let handle = raw.as_ptr() as u64;
+                let snap = read_record::<8>(handle);
+                assert_eq!(snap, raw);
+                let DecodedRecord::Constant(at, len) = decode_record_words(snap) else { panic!("CBV") };
+                assert_eq!((at, len), (address, size));
+                let mut empty = snap;
+                empty[0] = 0;
+                assert!(matches!(decode_record_words(empty), DecodedRecord::Empty));
+            }
+        }
+    }
 
     #[test]
     fn staged_snapshot_preserves_each_word_and_excludes_constant_views() {

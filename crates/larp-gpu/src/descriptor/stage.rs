@@ -1,3 +1,4 @@
+// Single-pass recording adapted from fixafail/Razor 2dda1f5 and cf8b8a9 (GPL-3.0-or-later).
 // Submit and streaming changes adapted from fixafail/Razor f7792a1 through 5877a47 (GPL-3.0-or-later).
 // Recording changes adapted from fixafail/Razor 4ac3f04, cc91739, 1f4dd76 and f2751b2 (GPL-3.0-or-later).
 // Concurrency fixes adapted from fixafail/Razor c102dfc and skuza-oss/vodka (GPL-3.0-or-later).
@@ -1250,6 +1251,7 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
 }
 
 /// [`quick`] reusing an already-decoded [`DecodedCarried`].
+#[cfg(feature = "diagnostics")]
 #[inline]
 pub(crate) fn quick_decoded(r: &Record, decoded: DecodedCarried) -> Option<Quick> {
     match r.generation >> KIND_SHIFT {
@@ -1476,6 +1478,116 @@ pub(crate) enum Got {
     /// A view the list makes itself: a constant buffer view (its memory is
     /// the draw's own), or a sampler.
     Other(View),
+}
+
+pub(crate) enum QuickOrGot {
+    Quick(Quick),
+    Got(Got),
+}
+
+pub(crate) enum QuickOrFound {
+    Quick(Quick),
+    Found(Taken),
+    None,
+}
+
+/// One key load for a verified hit. A miss still takes the existing
+/// generation-checked slow path, including any needed revalidation.
+#[inline]
+fn lookup_live(
+    r: &Record,
+    decoded: DecodedCarried,
+    expected: Option<u32>,
+    live: &Live,
+    can_skip: impl FnOnce(Quick) -> bool,
+) -> QuickOrFound {
+    debug_assert_ne!(live.serial(), 0);
+    let kind = r.generation >> KIND_SHIFT;
+    if kind == PLACED
+        && let DecodedCarried::Slot { index, slot, serial } = decoded
+    {
+        if expected.is_some_and(|want| want != index) {
+            return QuickOrFound::None;
+        }
+        let Some(taken) = take_carried_slot(slot, serial) else {
+            return QuickOrFound::None;
+        };
+        let q = Quick { index, texture: false, carried: true };
+        return if can_skip(q) { QuickOrFound::Quick(q) } else { QuickOrFound::Found(taken) };
+    }
+    let (entry, generation, words) = match kind {
+        0 => (entry_made(r.i), r.generation, None),
+        PLACED | MIP => {
+            let DecodedCarried::Entry { i, generation } = decoded else {
+                return QuickOrFound::None;
+            };
+            let words = u64::from(r.generation) << 32 | u64::from(r.i);
+            (PLACED_TABLE.made(i), generation, Some(words))
+        }
+        _ => return QuickOrFound::None,
+    };
+    let Some(e) = entry else { return QuickOrFound::None };
+    lookup_entry(e, generation, words, expected, live, can_skip)
+}
+
+#[inline]
+fn lookup_entry(
+    e: &Entry,
+    generation: u32,
+    words: Option<u64>,
+    expected: Option<u32>,
+    live: &Live,
+    can_skip: impl FnOnce(Quick) -> bool,
+) -> QuickOrFound {
+    debug_assert_ne!(live.serial(), 0);
+    let key = e.key.load(Acquire);
+    if expected.is_some_and(|slot| slot != key as u32) {
+        return QuickOrFound::None;
+    }
+    // Validate the carried record as well as the slot. The same index may
+    // now belong to a different generation, even for an already seen slot.
+    let Some(kept) = kept_answering(e, key, generation, words) else {
+        return QuickOrFound::None;
+    };
+    let q = Quick { index: key as u32, texture: (key >> 32) as u32 & TEXTURE != 0, carried: false };
+    if can_skip(q) {
+        return QuickOrFound::Quick(q);
+    }
+    if expected.is_none() || words.is_some() {
+        touch(&e.used, now());
+    }
+    QuickOrFound::Found(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
+}
+
+#[inline]
+pub(crate) fn quick_or_take_decoded(
+    r: &Record,
+    decoded: DecodedCarried,
+    live: &Live,
+    can_skip: impl FnOnce(Quick) -> bool,
+) -> QuickOrGot {
+    match lookup_live(r, decoded, None, live, can_skip) {
+        QuickOrFound::Quick(q) => QuickOrGot::Quick(q),
+        QuickOrFound::Found(taken) => QuickOrGot::Got(Got::Staged(taken)),
+        QuickOrFound::None => QuickOrGot::Got(take_decoded(r, decoded, live)),
+    }
+}
+
+#[inline]
+pub(crate) fn quick_or_find_decoded(
+    r: &Record,
+    decoded: DecodedCarried,
+    expected_slot: u32,
+    live: &Live,
+    can_skip: impl FnOnce(Quick) -> bool,
+) -> QuickOrFound {
+    match lookup_live(r, decoded, Some(expected_slot), live, can_skip) {
+        QuickOrFound::None => match find_decoded(r, decoded, live) {
+            Some(taken) if taken.index() == expected_slot => QuickOrFound::Found(taken),
+            _ => QuickOrFound::None,
+        },
+        hit => hit,
+    }
 }
 
 /// The entry of a table's list for record `r` (no constant buffer view:
@@ -3150,6 +3262,28 @@ mod tests {
         assert!(old.upgrade().is_some());
         drop(ended);
         assert!(old.upgrade().is_none());
+    }
+
+    #[test]
+    fn one_lookup_rejects_generation_slot_and_record_reuse_before_ready() {
+        let mut live = Live::default();
+        live.begin();
+        let entry = Entry::default();
+        let words = 7u64 << 32 | 13;
+        let kept = fake_kept(words, None);
+        let key = 7u64 << 32;
+        put_kept(&entry, &mut entry.kept.lock().unwrap(), &kept, key);
+        for (generation, descriptor, slot) in [(6, words, 0), (7, words, 1), (7, words ^ 1, 0)] {
+            let got = lookup_entry(&entry, generation, Some(descriptor), Some(slot), &live, |_| panic!("stale hit"));
+            assert!(matches!(got, QuickOrFound::None));
+        }
+        let got = lookup_entry(&entry, 7, Some(words), Some(0), &live, |_| true);
+        assert!(matches!(got, QuickOrFound::Quick(q) if q.index == 0));
+        let got = lookup_entry(&entry, 7, None, None, &live, |_| false);
+        assert!(matches!(got, QuickOrFound::Found(taken) if taken.index() == 0));
+        entry.key.store(0, Release);
+        assert!(matches!(lookup_entry(&entry, 7, None, None, &live, |_| panic!("retired")), QuickOrFound::None));
+        live.end();
     }
 
     #[test]

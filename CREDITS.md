@@ -249,3 +249,8 @@ Submission, sparse geometry, buffer generations and streamed textures adapt
 [fixafail/Razor](https://github.com/fixafail/Razor) f7792a1, d6a7e27, a061471,
 87f3d38 and 5877a47 (GPL-3.0-or-later). Legend separates in-progress upload
 reservations from queued bytes and requires successful invalidation before reuse.
+
+Single-pass descriptor lookup and draw-state reuse adapt
+[fixafail/Razor](https://github.com/fixafail/Razor) 2dda1f5 and cf8b8a9
+(GPL-3.0-or-later). Legend uses protected snapshots for both table types
+and validates generation, source words and destination before reuse.
