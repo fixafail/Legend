@@ -179,6 +179,13 @@ fn dispatch(
 #[test]
 #[ignore = "requires a native Windows D3D12 hardware adapter with persistent identity"]
 fn native_windows_compute_blob_dispatch() {
+    for packed in [false, true] {
+        dispatch_roundtrip(packed);
+    }
+}
+
+fn dispatch_roundtrip(packed: bool) {
+    eprintln!("using packed blobs = {packed}");
     assert!(!host::on_wine(), "this test requires native Windows");
     // SAFETY: the default adapter selection matches the host, and the DXGI
     // lookup uses the LUID of that device.
@@ -208,7 +215,11 @@ fn native_windows_compute_blob_dispatch() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target")
         .join(format!("pso-dispatch-{}-{stamp}", std::process::id()));
-    let store = Store::new(&dir, Scope::NativeWindows(Some(identity)), RETAINED_MB_DEFAULT << 20);
+    let mut store = Store::new(&dir, Scope::NativeWindows(Some(identity)), RETAINED_MB_DEFAULT << 20);
+    if packed {
+        store.enable_pack();
+        assert!(store.pack.is_some());
+    }
     let root = host::root_signature_from_params(
         &device,
         &[host::root_param_descriptor(
@@ -245,13 +256,20 @@ fn native_windows_compute_blob_dispatch() {
     drop(cold);
     end();
     let entry = path_of(store.entries.as_ref().unwrap(), &name);
-    assert!(
-        entry.is_file(),
-        "the driver's cached blob was published on disk"
-    );
+    if let Some(pack) = &store.pack {
+        pack.flush().unwrap();
+        assert!(pack.contains(&super::pack_key(&name)));
+        assert!(!entry.exists());
+    } else {
+        assert!(entry.is_file(), "the driver's cached blob was published on disk");
+    }
     drop(store);
 
-    let store = Store::new(&dir, Scope::NativeWindows(Some(identity)), RETAINED_MB_DEFAULT << 20);
+    let mut store = Store::new(&dir, Scope::NativeWindows(Some(identity)), RETAINED_MB_DEFAULT << 20);
+    if packed {
+        store.enable_pack();
+        assert!(store.pack.is_some());
+    }
     let (warm, warm_attempts) = compute_pipeline(&device, &root, &code, &store, &name);
     assert_eq!(
         warm_attempts,
@@ -267,8 +285,16 @@ fn native_windows_compute_blob_dispatch() {
         "Cold and warm readbacks: all {WORDS} words matched (1, 4, …, 190); warm PSO accepted the disk blob"
     );
 
-    std::fs::remove_file(&entry).unwrap();
-    std::fs::remove_dir(entry.parent().unwrap()).unwrap();
-    std::fs::remove_dir(store.entries.as_ref().unwrap()).unwrap();
+    let scope = store.entries.clone().unwrap();
+    drop(store);
+    if packed {
+        for file in ["blobs.data", "blobs.index", "blobs.lock"] {
+            std::fs::remove_file(scope.join(file)).unwrap();
+        }
+    } else {
+        std::fs::remove_file(&entry).unwrap();
+        std::fs::remove_dir(entry.parent().unwrap()).unwrap();
+    }
+    std::fs::remove_dir(scope).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }

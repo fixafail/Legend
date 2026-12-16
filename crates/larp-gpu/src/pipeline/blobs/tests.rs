@@ -742,3 +742,146 @@ fn sharded_writers_persist_concurrent_keys_and_created_flag_preempts_backlog() {
         [header(replacement).as_slice(), replacement].concat()
     );
 }
+
+
+// The legacy folder has a separate file for each key. The packed writer must
+// preserve the same bytes across a restart and honor the same scope boundary.
+#[test]
+fn packed_blobs_round_trip_and_keep_adapter_driver_pix_scopes_separate() {
+    let dir = Scratch::new();
+    let open = |id| {
+        let mut store = Store::new(&dir.0, Scope::NativeWindows(id), 1 << 20);
+        store.enable_pack();
+        store
+    };
+    {
+        let first = open(Some(A));
+        assert!(first.pack.is_some());
+        keep(&first, PSO, Arc::from(BLOB_A), false);
+        assert!(first.on_disk(PSO));
+        assert!(matches!(read(&first, PSO), Found::Blob(b) if b.as_ref() == BLOB_A));
+        first.pack.as_ref().unwrap().flush().unwrap();
+        assert!(!path_of(first.entries.as_ref().unwrap(), PSO).exists());
+    }
+    for id in [
+        None,
+        Some(WindowsIdentity { adapter: [0; 32], ..A }),
+        Some(WindowsIdentity { driver: A.driver + 1, ..A }),
+        Some(WindowsIdentity { pix: true, ..A }),
+    ] {
+        let other = open(id);
+        assert_eq!(other.pack.is_some(), id.is_some());
+        assert!(!other.on_disk(PSO));
+        assert!(matches!(read(&other, PSO), Found::Absent));
+    }
+    {
+        let store = open(Some(A));
+        assert!(store.on_disk(PSO));
+        assert!(matches!(read(&store, PSO), Found::Blob(b) if b.as_ref() == BLOB_A));
+        store.invalidate_indexed(PSO);
+        assert!(!store.on_disk(PSO));
+        keep(&store, PSO, Arc::from(BLOB_B), true);
+        store.pack.as_ref().unwrap().flush().unwrap();
+    }
+    let store = open(Some(A));
+    assert!(matches!(read(&store, PSO), Found::Blob(b) if b.as_ref() == BLOB_B));
+}
+
+#[test]
+fn packed_blobs_read_legacy_and_reject_a_bad_inner_digest() {
+    let dir = Scratch::new();
+    let mut store = Store::new(&dir.0, Scope::NativeWindows(Some(A)), 1 << 20);
+    write(store.entries.as_ref().unwrap(), PSO, BLOB_A, false);
+    store.enable_pack();
+    assert!(matches!(read(&store, PSO), Found::Blob(b) if b.as_ref() == BLOB_A));
+    let mut damaged = header(BLOB_B).to_vec();
+    damaged.extend_from_slice(BLOB_B);
+    damaged[HEADER] ^= 1;
+    store.pack.as_ref().unwrap().put(pack_key(PSO), damaged).unwrap();
+    assert!(matches!(read(&store, PSO), Found::Damaged));
+    store.invalidate_indexed(PSO);
+    keep(&store, PSO, Arc::from(BLOB_B), true);
+    assert!(matches!(read(&store, PSO), Found::Blob(b) if b.as_ref() == BLOB_B));
+}
+
+
+#[test]
+fn packed_blob_readonly_rejection_is_local() {
+    let dir = Scratch::new();
+    let mut owner = Store::new(&dir.0, Scope::NativeWindows(Some(A)), 1 << 20);
+    owner.enable_pack();
+    keep(&owner, PSO, Arc::from(BLOB_A), false);
+    owner.pack.as_ref().unwrap().flush().unwrap();
+    let mut reader = Store::new(&dir.0, Scope::NativeWindows(Some(A)), 1 << 20);
+    reader.enable_pack();
+    assert!(reader.pack.as_ref().unwrap().is_read_only());
+    assert!(reader.on_disk(PSO));
+    reader.invalidate_indexed(PSO);
+    assert!(!reader.on_disk(PSO));
+    assert!(matches!(read(&reader, PSO), Found::Absent));
+    assert!(matches!(read(&owner, PSO), Found::Blob(b) if b.as_ref() == BLOB_A));
+}
+
+#[test]
+fn packed_and_loose_writers_share_the_original_budget() {
+    for cap in [0, 100, 1 << 20, 2 << 20, 1024 << 20] {
+        let dir = Scratch::new();
+        let mut store = Store::new(&dir.0, Scope::NativeWindows(Some(A)), cap);
+        store.enable_pack();
+        if let Some(pack) = &store.pack {
+            assert!(pack.byte_limit() <= cap);
+            assert_eq!(store.loose_limit() + pack.byte_limit(), cap);
+            keep(&store, PSO, Arc::from(BLOB_A), false);
+            pack.flush().unwrap();
+            assert_eq!(pack.queue_peak(), 1);
+            assert_eq!(pack.queued_puts(), 0);
+        } else {
+            assert!(cap < 1 << 20);
+            assert_eq!(store.loose_limit(), cap);
+        }
+    }
+}
+
+/// Exercise both real writers and reopen each cache. No game or driver data.
+/// Timings describe storage only. Hot OS pages and test profile affect them.
+#[test]
+#[ignore = "writes several hundred MiB in isolated scratch directories"]
+fn storage_round_trip_comparison() {
+    let entries: Vec<_> = (0..4096u32).map(|i| {
+        let mut bytes = vec![0u8; (4096 << (i % 5)) + i as usize];
+        blake3::Hasher::new().update(&i.to_le_bytes()).finalize_xof().fill(&mut bytes);
+        (format!("{:08x}{i:024x}", i.swap_bytes()), Arc::<[u8]>::from(bytes))
+    }).collect();
+    for packed in [false, true, true, false] {
+        let scratch = Scratch::new();
+        let open = || {
+            let mut store = Store::new(&scratch.0, Scope::NativeWindows(Some(A)), 256 << 20);
+            if packed {
+                store.enable_pack();
+                assert!(!store.pack.as_ref().unwrap().is_read_only());
+            }
+            store
+        };
+        let start = Instant::now();
+        let store = open();
+        for (name, payload) in &entries {
+            keep(&store, name, payload.clone(), false);
+        }
+        if let Some(pack) = &store.pack {
+            pack.flush().unwrap();
+            assert_eq!(pack.written_records(), entries.len() as u64);
+        }
+        while store.queued_bytes.load(Acquire) != 0 {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(store);
+        let write_ms = start.elapsed().as_millis();
+        let start = Instant::now();
+        let store = open();
+        for (name, payload) in &entries {
+            assert!(matches!(read(&store, name), Found::Blob(b) if b == *payload));
+        }
+        eprintln!("4096 entries packed={packed}, write_ms={write_ms}, reopen_and_read_ms={}", start.elapsed().as_millis());
+    }
+}

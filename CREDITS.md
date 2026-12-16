@@ -91,3 +91,12 @@ is zeldapkmn/larp-RT 60d5d4a16 (GPL-3.0-or-later). Both come through
 writes the lamp form's own (the root's slot is the shift's), builds the replacements' three forms from one
 source by macros instead of fourteen files, falls back to a form all nine programs have, and checks the writers'
 code and the forms through the compiler's preprocessor.
+
+## Pipeline storage and catalog reads
+
+The append-only packfile implementation and its recovery tests are adapted
+from [larp-more-better v0.6.0](https://github.com/larp-more-better/larp-more-better/releases/tag/v0.6.0),
+revision `58cf4da`, GPL-3.0-or-later, `crates/larp-pipeline/src/packfile.rs`.
+The same project's `pipeline/blobs_pack.rs` and `pipeline/catalog.rs` informed
+Legend's integration. Legend keeps its scoped blob identities, inner VICBLOB1
+validation, warm manifest, legacy files, and catalog fingerprint checks.

@@ -10,6 +10,7 @@
 //! a game update or a converter fix only redoes what changed.
 
 mod cache;
+pub mod packfile;
 
 pub use cache::{Cache, CacheKey};
 

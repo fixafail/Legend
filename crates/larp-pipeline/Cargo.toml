@@ -11,6 +11,8 @@ publish.workspace = true
 larp-core.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
+zlib-rs.workspace = true
+fs2 = "0.4.3"
 tracing.workspace = true
 larp-tracy.workspace = true
 

@@ -323,15 +323,15 @@ impl Default for SeedFingerprints {
 
 /// The file's bytes and its content fingerprint from one open file: empty and
 /// [`FileFingerprint::Missing`] for a missing file, any other error returned.
-fn read_fingerprinted(path: &Path) -> io::Result<(Vec<u8>, FileFingerprint)> {
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), FileFingerprint::Missing)),
+fn read_fingerprinted(path: &Path) -> io::Result<(super::catalog::Catalog, FileFingerprint)> {
+    use super::catalog::Catalog;
+    let bytes = match Catalog::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok((Catalog::Bytes(Vec::new()), FileFingerprint::Missing));
+        }
         Err(error) => return Err(error),
     };
-    let cap = file.metadata().ok().and_then(|meta| usize::try_from(meta.len()).ok()).unwrap_or(0);
-    let mut bytes = Vec::with_capacity(cap);
-    file.read_to_end(&mut bytes)?;
     let fingerprint = FileFingerprint::Present { len: bytes.len() as u64, hash: blake3::hash(&bytes) };
     Ok((bytes, fingerprint))
 }

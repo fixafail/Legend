@@ -811,6 +811,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs2"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9564fc758e15025b46aa6643b1b77d047d1a56a1aea6e01002ac0c7026876213"
+dependencies = [
+ "libc",
+ "winapi",
+]
+
+[[package]]
 name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1284,6 +1294,7 @@ dependencies = [
  "larp-pipeline",
  "larp-shader",
  "larp-tracy",
+ "memmap2",
  "tracing",
  "windows",
  "windows-sys 0.61.2",
@@ -1338,9 +1349,11 @@ version = "0.3.3"
 dependencies = [
  "anyhow",
  "blake3",
+ "fs2",
  "larp-core",
  "larp-tracy",
  "tracing",
+ "zlib-rs",
 ]
 
 [[package]]

@@ -1,7 +1,6 @@
 //! Compiled host pipelines kept on disk, one cached blob each.
 //!
-//! Each host pipeline's own cache, `GetCachedBlob`, is kept in a file of
-//! its own, named by a hash of all that its host description holds
+//! Each host pipeline's cache is keyed by a hash of its description
 //! ([`name`]: kind, root signature, the translated shaders' code, which
 //! changes when a translation does, and the graphics state), and handed
 //! back at creation as `D3D12_CACHED_PIPELINE_STATE`. A pipeline is
@@ -13,7 +12,11 @@
 //! it had compiled (two runs compiled the same 2,500 one after
 //! the other).
 //!
-//! - An entry's name is split into its first two hex digits and the rest.
+//! - The append-only pack keeps the original VICBLOB1 header inside each
+//!   checksummed record. Its index is scoped by the same device identity.
+//!   The loose writer and the pack writer share one payload budget.
+//! - Legacy files remain readable and serve as a fallback. For those files,
+//!   an entry's name is split into its first two hex digits and the rest.
 //!   Native Windows uses a directory for the adapter, driver and PIX mode,
 //!   or keeps blobs in process if that identity is unavailable.
 //!   Each file has a header of ours (a tag, the blob's length and a hash
@@ -41,6 +44,7 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
+use larp_pipeline::packfile::{PackfileOptions, PackfileStore, ReadOutcome};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -99,6 +103,7 @@ enum Scope<'a> {
 type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
 
 struct Store {
+    pack: Option<PackfileStore>,
     entries: Option<PathBuf>,
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
@@ -176,7 +181,47 @@ fn retain(map: &mut HashMap<String, Arc<[u8]>>, retained: &mut Retained, name: &
     }
 }
 
+// Adapted from larp-more-better 58cf4da, pipeline/blobs_pack.rs (GPL-3.0-or-later).
+// Preserve Legend's identity directory, manifest keys and inner VICBLOB1 digest.
+fn pack_key(name: &str) -> [u8; 32] {
+    blake3::derive_key("Legend pipeline blob key v1", name.as_bytes())
+}
+
 impl Store {
+    fn loose_limit(&self) -> u64 {
+        match &self.pack {
+            Some(pack) if !pack.is_read_only() => self.retained_cap.saturating_sub(pack.byte_limit()),
+            _ => self.retained_cap,
+        }
+    }
+
+    fn enable_pack(&mut self) {
+        let Some(dir) = self.entries.as_deref() else { return };
+        let Some(scope) = dir.file_name().and_then(|s| s.to_str()) else { return };
+        if self.retained_cap < 1 << 20 {
+            return;
+        }
+        let digest = blake3::derive_key("Legend VICBLOB1 pack scope v1", scope.as_bytes());
+        let options = PackfileOptions {
+            // Reserve room for the loose fallback without doubling the
+            // original limit. The store rounds small budgets up to 1 MiB.
+            max_queue_bytes: self.retained_cap - self.retained_cap / 8,
+            writer_thread_name: Some("larp-pso-pack".into()),
+            ..Default::default()
+        };
+        match PackfileStore::open_with_options(dir, "blobs", digest, options) {
+            Ok(pack) => {
+                tracing::info!(
+                    entries = pack.len(),
+                    read_only = pack.is_read_only(),
+                    "pipeline blobs: scoped pack opened"
+                );
+                self.pack = Some(pack);
+            }
+            Err(error) => tracing::warn!(%error, "pipeline blobs: pack unavailable, using individual files"),
+        }
+    }
+
     fn new(root: &Path, scope: Scope<'_>, retained_cap: u64) -> Self {
         let entries = match scope {
             Scope::NativeWindows(Some(identity)) => {
@@ -190,6 +235,7 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
         Self {
+            pack: None,
             entries,
             pending: Arc::default(),
             disk_index: Arc::new(OnceLock::new()),
@@ -206,6 +252,9 @@ impl Store {
         let Some(dir) = &self.entries else {
             return false;
         };
+        if self.pack.as_ref().is_some_and(|pack| pack.contains(&pack_key(name))) {
+            return true;
+        }
         if let Some(key) = parse_hex::<16>(name) {
             return self.disk_index.get_or_init(|| DiskIndex::scan(dir)).contains(&key);
         }
@@ -213,6 +262,13 @@ impl Store {
     }
 
     fn invalidate_indexed(&self, name: &str) {
+        if let Some(pack) = &self.pack {
+            pack.delete(pack_key(name));
+        }
+        self.invalidate_loose(name);
+    }
+
+    fn invalidate_loose(&self, name: &str) {
         if let (Some(index), Some(key)) = (self.disk_index.get(), parse_hex::<16>(name)) {
             index.remove(&key);
         }
@@ -337,7 +393,10 @@ fn store() -> Option<&'static Store> {
                 Scope::Wine { pix, vkd3d }
             }
         };
-        let store = Store::new(dir, scope, retained_cap_now());
+        let mut store = Store::new(dir, scope, retained_cap_now());
+        if larp_pipeline::packfile::packfile_cache_enabled() {
+            store.enable_pack();
+        }
         if let Some(entries) = &store.entries {
             tracing::debug!(folder = %entries.display(), "pipeline blobs: scoped entries");
         } else {
@@ -697,7 +756,23 @@ fn read(store: &Store, name: &str) -> Found {
     let Some(dir) = &store.entries else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
-    let bytes = std::fs::read(path_of(dir, name));
+    let bytes = match store.pack.as_ref().map(|pack| pack.get_checked(&pack_key(name))) {
+        Some(ReadOutcome::Hit(bytes)) => Ok(bytes),
+        Some(ReadOutcome::Corrupt) => {
+            COUNTS.read.add(began.elapsed());
+            return Found::Damaged;
+        }
+        Some(ReadOutcome::Miss) => {
+            if let Some(key) = parse_hex::<16>(name)
+                && !store.disk_index.get_or_init(|| DiskIndex::scan(dir)).contains(&key)
+            {
+                COUNTS.read.add(began.elapsed());
+                return Found::Absent;
+            }
+            std::fs::read(path_of(dir, name))
+        }
+        None => std::fs::read(path_of(dir, name)),
+    };
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
@@ -892,8 +967,9 @@ fn pipeline_in<T>(
             }
         }
         Found::Absent => {
+            // A cold miss must not append a tombstone or erase a concurrent put.
             if let Some(store) = store {
-                store.invalidate_indexed(name);
+                store.invalidate_loose(name);
             }
             COUNTS.absent.fetch_add(1, Relaxed);
             ("no blob".to_owned(), false)
@@ -1052,6 +1128,22 @@ fn run_writer(
 /// if enqueueing `blob` would exceed the cap, the enqueue is skipped cleanly
 /// (the pipeline will simply be compiled again on the next run).
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
+    if let Some(pack) = &store.pack
+        && !pack.is_read_only()
+        && !pack.write_failed()
+        && (blob.len() + HEADER) as u64 <= pack.byte_limit()
+    {
+        let mut entry = Vec::with_capacity(blob.len() + HEADER);
+        entry.extend_from_slice(&header(&blob));
+        entry.extend_from_slice(&blob);
+        // Only wait for cache space during the startup hold, never during play.
+        if pack.put_waiting(
+            pack_key(name), Arc::from(entry), replace, Duration::from_millis(100),
+            super::make::holding_input,
+        ) {
+            return;
+        }
+    }
     keep_with(store, name, blob, replace, send);
 }
 
@@ -1070,10 +1162,11 @@ fn keep_with(
     };
     let len = blob.len() as u64;
     let queued = store.queued_bytes.load(Relaxed);
-    if store.retained_cap == 0 || queued.saturating_add(len) > store.retained_cap {
+    let limit = store.loose_limit();
+    if limit == 0 || queued.saturating_add(len) > limit {
         if COUNTS.queue_skipped.fetch_add(1, Relaxed) == 0 {
             tracing::warn!(
-                cap_mb = store.retained_cap >> 20,
+                cap_mb = limit >> 20,
                 "pipeline blobs: writer queue reached memory cap, skipping blob enqueue \
                  (skipped pipelines will compile again on the next run; said once)"
             );
@@ -1111,13 +1204,17 @@ fn keep_with(
 
 /// The entries given to the writer and not written yet.
 pub(crate) fn queued_writes() -> u64 {
-    COUNTS.queue.load(Relaxed)
+    COUNTS.queue.load(Relaxed) + store().and_then(|s| s.pack.as_ref()).map_or(0, |p| p.queued_puts() as u64)
 }
 
 /// The most entries given to the writer and not written yet at once, since
 /// the start.
 pub(crate) fn queue_peak() -> u64 {
     COUNTS.queue_peak.load(Relaxed)
+}
+
+pub(crate) fn pack_queue_peak() -> usize {
+    store().and_then(|s| s.pack.as_ref()).map_or(0, |p| p.queue_peak())
 }
 
 /// Removes a completed job's blob if a later job has not replaced it.
@@ -1296,7 +1393,8 @@ pub(crate) fn save_soon() {
     if now < LAST.load(Relaxed) + save_debounce_ms(lightweight) {
         return;
     }
-    let written = COUNTS.written.load(Relaxed);
+    let written = COUNTS.written.load(Relaxed)
+        + store().and_then(|s| s.pack.as_ref()).map_or(0, |p| p.written_records());
     if !lightweight && !super::created::waiting() && WRITTEN.load(Relaxed) == written {
         return;
     }
@@ -1310,11 +1408,32 @@ pub(crate) fn save_soon() {
 
 /// At the end (`end_title`): waits up to 2 s for the
 /// writers' queues to drain, then says the counts.
+pub(crate) fn flush_pack(budget: Duration) {
+    if let Some(pack) = store().and_then(|s| s.pack.as_ref()) {
+        let flushed = pack.flush_timeout(budget);
+        tracing::info!(
+            ?flushed,
+            written = pack.written_records(),
+            pack_queue_peak = pack.queue_peak(),
+            bytes = pack.written_bytes(),
+            dropped = pack.dropped_puts(),
+            corrupt = pack.corrupt_reads(),
+            "pipeline blobs: scoped pack flush"
+        );
+        if !matches!(flushed, Ok(true)) {
+            tracing::warn!("pipeline blobs: pack not fully flushed at shutdown");
+        }
+    }
+}
+
 pub(crate) fn end() {
+    let budget = Duration::from_secs(2);
+    let began = Instant::now();
+    flush_pack(budget);
     let (lock, done) = &FLUSH;
     let held = lock.lock().unwrap_or_else(|e| e.into_inner());
     drop(
-        done.wait_timeout_while(held, Duration::from_secs(2), |_| {
+        done.wait_timeout_while(held, budget.saturating_sub(began.elapsed()), |_| {
             COUNTS.queue.load(Acquire) > 0
         })
         .unwrap_or_else(|e| e.into_inner()),
