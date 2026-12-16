@@ -234,3 +234,8 @@ Per-queue stride and shift table replicas and their lifetime protection adapt
 and [e5db685](https://github.com/fixafail/Razor/commit/e5db685)
 (GPL-3.0-or-later). Legend retains its checked prelude submission, graphics
 plane bridges and separate synchronization for all texture uploads.
+
+Heap write partitioning, initialization on fault and shard draining adapt
+[fixafail/Razor 4a2c21c](https://github.com/fixafail/Razor/commit/4a2c21c)
+(GPL-3.0-or-later). Legend marks entire intersected component ranges by
+their end points and sweeps them once to bound repeated wide queries.
