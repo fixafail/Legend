@@ -91,6 +91,7 @@ fn secondary_bias(bits: u32) -> f32 {
 /// and threshold, comparison, border color, then tuning words.
 pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
+    let bias = f(11) + secondary_bias(words[12]);
     Fields {
         mag: words[1],
         min: words[2],
@@ -101,7 +102,7 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         max_lod: f(10),
         // D3D12 exposes one bias per sampler. This is the full-strength
         // setting, independent of the bound view's TexturePerfModulation.
-        bias: f(11) + secondary_bias(words[12]),
+        bias: if bias.is_finite() { bias.clamp(-16.0, 15.99) } else { 0.0 },
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
@@ -147,6 +148,26 @@ mod tests {
             words[12] = bits;
             assert_eq!(secondary_bias(bits), 0.0);
             assert_eq!(console(&words).MipLODBias, -0.5);
+        }
+    }
+
+    #[test]
+    fn valid_sampler_bias_is_exact_and_invalid_bias_does_not_reach_d3d12() {
+        let mut words = point_1x();
+        for (primary, secondary, expected) in [
+            (f32::NAN, 1.0_f32, 0.0_f32),
+            (f32::INFINITY, 0.0, 0.0),
+            (f32::NEG_INFINITY, -0.5, 0.0),
+            (-16.0, -0.0625, -16.0),
+            (15.9375, 0.0625, 15.99),
+            (15.99, 0.0, 15.99),
+            (f32::MAX, 1.25, 15.99),
+            (-f32::MAX, -1.25, -16.0),
+            (-0.25, 0.125, -0.125),
+        ] {
+            words[11] = primary.to_bits();
+            words[12] = secondary.to_bits();
+            assert_eq!(console(&words).MipLODBias.to_bits(), expected.to_bits());
         }
     }
 
