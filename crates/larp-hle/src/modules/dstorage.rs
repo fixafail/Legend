@@ -31,7 +31,6 @@ use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
 
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
@@ -576,7 +575,7 @@ struct Lane {
     /// Submitted, by sequence number: reads not started (with when they
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
-    reads: VecDeque<(u64, QueuedRequest, Submission, Option<Destination>)>,
+    reads: VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>,
     statuses: VecDeque<SubmittedStatus>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -589,14 +588,6 @@ struct Lane {
 // valid until the title has seen them complete.
 unsafe impl Send for Lane {}
 
-/// The diagnostics stamp is empty in ordinary builds. Keep a real clock
-/// for queue age in both builds, sampled once per batch.
-#[derive(Clone, Copy)]
-struct Submission {
-    stamp: Stamp,
-    at: Instant,
-}
-
 /// A read a worker runs.
 struct Job {
     lane: u64,
@@ -606,7 +597,6 @@ struct Job {
     into: Option<Destination>,
     staging: u64,
     queued: Stamp,
-    boost: bool,
 }
 
 // SAFETY: as for `Lane`.
@@ -710,12 +700,11 @@ fn scheduler() -> Option<&'static Scheduler> {
         let mut started = 0usize;
         for i in 0..workers {
             let reader = (slot, workers);
-            let leading = reader.0 < 2;
             if std::thread::Builder::new()
                 .name(format!("dstorage {i}"))
                 .spawn(move || {
                     READER_SLOT.set(reader);
-                    work(scheduler, leading);
+                    work(scheduler);
                 })
                 .is_ok()
             {
@@ -863,93 +852,25 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
-#[cfg(windows)]
-const DSTORAGE_BASE_PRIORITY: i32 =
-    windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL;
-#[cfg(windows)]
-const DSTORAGE_BOOST_PRIORITY: i32 =
-    windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL;
-#[cfg(not(windows))]
-const DSTORAGE_BASE_PRIORITY: i32 = -1;
-#[cfg(not(windows))]
-const DSTORAGE_BOOST_PRIORITY: i32 = 0;
-
-// Priority ladder invariant (Rule R3): DirectStorage workers must never rise
-// above NORMAL (0) so they cannot preempt async FIFO submit (+1), LPT critical
-// path (+1), XMA decode (+2), or WASAPI audio (+15).
-#[cfg(windows)]
-const _: () = assert!(
-    DSTORAGE_BOOST_PRIORITY <= windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL
-);
-
-/// Computes a worker's target priority for the current job. Only the first two
-/// workers (`leading`) temporarily promote from `BELOW_NORMAL (-1)` to
-/// `NORMAL (0)` when a streaming backlog accumulates, then demote back to
-/// `BELOW_NORMAL` before sleeping.
-fn active_priority(base: i32, leading: bool, boost: bool) -> i32 {
-    if leading && boost {
-        base.max(DSTORAGE_BOOST_PRIORITY)
-    } else {
-        base
-    }
-}
-
-#[cfg(windows)]
-fn set_worker_priority(priority: i32) -> bool {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-    // SAFETY: the pseudo-handle refers to this worker.
-    if unsafe { SetThreadPriority(GetCurrentThread(), priority) } == 0 {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(priority, %error, "dstorage: setting worker priority failed");
-        false
-    } else {
-        true
-    }
-}
-
-#[cfg(not(windows))]
-fn set_worker_priority(_priority: i32) -> bool {
-    true
-}
-
-/// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler, leading: bool) {
+/// Run decompression below foreground work even when the queue is backed up.
+fn work(scheduler: &'static Scheduler) {
     crate::modules::placement::background_thread();
-    let base = DSTORAGE_BASE_PRIORITY;
-    let mut current = base;
-    let _ = set_worker_priority(base);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        // SAFETY: the pseudo-handle always names this live worker thread.
+        if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) } == 0 {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(%error, "dstorage: setting worker priority failed");
+        }
+    }
     let mut lanes = scheduler.lock();
     loop {
-        let mut job = match lanes.start() {
-            Some(job) => job,
-            None => {
-                if current != base {
-                    // Don't hold `lanes` across a priority change. Recheck the
-                    // predicate before sleeping so Submit cannot lose a wake.
-                    drop(lanes);
-                    let restored = set_worker_priority(base);
-                    lanes = scheduler.lock();
-                    if restored {
-                        current = base;
-                        continue;
-                    }
-                    if let Some(next) = lanes.start() {
-                        next
-                    } else {
-                        lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
-                        continue;
-                    }
-                } else {
-                    lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
-                    continue;
-                }
-            }
+        let Some(mut job) = lanes.start() else {
+            lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            continue;
         };
         drop(lanes);
-        let priority = active_priority(base, leading, job.boost);
-        if priority != current && set_worker_priority(priority) {
-            current = priority;
-        }
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
         // Release source staging budget before synchronous mip landing so another
@@ -1009,13 +930,11 @@ impl Lanes {
         let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
-        let mut waiting = 0usize;
         let (_, winner_id, winner_seq, winner_staging) = self
             .lanes
             .iter()
             .filter_map(|(&id, l)| {
                 let (seq, req, _, _) = l.reads.front()?;
-                waiting += l.reads.len();
                 Some((key(l, *seq), id, *seq, staging_bytes(req)))
             })
             .min_by_key(|&(k, _, _, _)| k)?;
@@ -1077,8 +996,7 @@ impl Lanes {
             request,
             into,
             staging,
-            queued: submitted.stamp,
-            boost: waiting >= 8 || submitted.at.elapsed() >= Duration::from_millis(4),
+            queued: submitted,
         })
     }
 
@@ -1114,13 +1032,10 @@ impl Lanes {
         }
         // Reuse the batch start for the last-submit observation. Before
         // submission no status needs a timestamp, even in diagnostics.
-        let submitted = Submission {
-            stamp: Stamp::now(),
-            at: Instant::now(),
-        };
+        let submitted = Stamp::now();
         #[cfg(feature = "diagnostics")]
         {
-            self.last_submit = Some(submitted.stamp);
+            self.last_submit = Some(submitted);
         }
         let Lanes { lanes, destinations, next_seq, lane_now, .. } = self;
         let Some(lane) = lanes.get_mut(&id) else {
@@ -1142,7 +1057,7 @@ impl Lanes {
                 Command::Status(status) => lane.statuses.push_back(SubmittedStatus {
                     seq,
                     status,
-                    batch: submitted.stamp,
+                    batch: submitted,
                     #[cfg(feature = "diagnostics")]
                     since: Stamp::now(),
                 }),
@@ -3029,34 +2944,6 @@ mod queue_tests {
     }
 
     #[test]
-    fn active_priority_caps_adaptive_boost_at_normal() {
-        let mut lanes = test_lanes(STAGING);
-        lanes.lanes.insert(1, Lane::new(0, 16));
-        for _ in 0..8 {
-            push_read(&mut lanes, 1, 4096);
-        }
-        let first = lanes.start().unwrap();
-        assert!(first.boost);
-        assert_eq!(
-            active_priority(DSTORAGE_BASE_PRIORITY, true, first.boost),
-            DSTORAGE_BOOST_PRIORITY
-        );
-        assert_eq!(
-            active_priority(DSTORAGE_BASE_PRIORITY, false, first.boost),
-            DSTORAGE_BASE_PRIORITY
-        );
-        assert_eq!(
-            active_priority(DSTORAGE_BASE_PRIORITY, true, false),
-            DSTORAGE_BASE_PRIORITY
-        );
-        lanes.finish(&first, Ok(()));
-        // Aging request (>= 4 ms) also triggers leading-worker promotion to NORMAL.
-        let front = lanes.lanes.get_mut(&1).unwrap().reads.front_mut().unwrap();
-        front.2.at -= Duration::from_millis(5);
-        assert!(lanes.start().unwrap().boost);
-    }
-
-    #[test]
     fn enqueue_is_local_and_pager_sees_every_stage_until_finish_or_close() {
         let mut lanes = test_lanes(STAGING);
         let lane = Lane::new(0, 4);
@@ -3084,7 +2971,7 @@ mod queue_tests {
                 s.enqueue(1, batch, read(0x1000));
                 tx.send(()).unwrap();
             });
-            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
             assert!(lanes.start().is_none());
             assert!(in_flight(&lanes, 0x103f, 1));
             assert!(!in_flight(&lanes, 0x1040, 1));
