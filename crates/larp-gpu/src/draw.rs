@@ -1,3 +1,4 @@
+// Submission and RT work adapted from fixafail/Razor a3d0d6e and skuza-oss/vodka v0.7.5 (GPL-3.0-or-later).
 // Recording hot paths adapted from fixafail/Razor 15420c0 (GPL-3.0-or-later). See CREDITS.md.
 // Table packing and copy accounting adapted from fixafail/Razor 47dacdd (GPL-3.0-or-later).
 //! Draws on the host GPU (decision 0007, step 3). A list keeps the state
@@ -3616,34 +3617,34 @@ impl State {
             .find(|h| h.index(handle).is_some())
     }
 
-    /// Brings the host list up to date for a draw; false if the draw cannot
-    /// run on the host.
-    fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
+    /// Brings the host list up to date for a draw; `Some(rects)` if ready
+    /// (`rects` = whether the pipeline completes rectangles itself), or `None`
+    /// if the draw cannot run on the host.
+    fn prepare(&mut self, list: &HostList, indexed: bool) -> Option<bool> {
         self.prepare_for(list, indexed, false)
     }
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
-    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Option<bool> {
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            return false;
+            return None;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
-        };
+        let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
         if p.compute || p.mesh != mesh {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
-            return false;
+            return None;
         }
-        if p.rects && self.topology != RECTANGLES {
+        let rects = p.rects;
+        if rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = self.quad_pipeline(p);
         if !self.bind(list, p, false) {
-            return false;
+            return None;
         }
         if !self.input_buffers(list, p.slots, indexed) {
-            return false;
+            return None;
         }
         self.targets_used(list);
         #[cfg(feature = "diagnostics")]
@@ -3653,7 +3654,7 @@ impl State {
             (&self.target_handles, self.depth_handle).hash(&mut key);
             crate::barriers::drawn(list, key.finish());
         }
-        true
+        Some(rects)
     }
 
     /// The vertex buffers the pipeline's input layout reads (`slots`) and,
@@ -5607,7 +5608,7 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, false, true)
+        let ran = self.prepare_for(list, false, true).is_some()
             && match list.cmd().cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
@@ -7193,10 +7194,11 @@ impl State {
         if crate::hudless::wanted() {
             self.before_shown_target(list, vertices == 3 && instances == 1);
         }
-        let ready = self.prepare(list, false);
+        let prepared = self.prepare(list, false);
+        let ready = prepared.is_some();
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
-        let rects = self.topology == RECTANGLES && !self.completes_rects();
+        let rects = ready && self.topology == RECTANGLES && !prepared.unwrap_or(false);
         let ran = ready && (!rects || self.rectangles(list, vertices, first));
         if rects {
             // (the expansion set vertex buffers of its own on the host list)
@@ -7507,7 +7509,7 @@ impl State {
         if crate::hudless::wanted() {
             self.before_shown_target(list, false);
         }
-        let ran = !lost && self.prepare(list, true);
+        let ran = !lost && self.prepare(list, true).is_some();
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
@@ -7708,8 +7710,8 @@ impl State {
             (bounded, at)
         };
         let ran = match kind {
-            DRAW | INDEXED => self.prepare(list, kind == INDEXED),
-            MESH => self.prepare_for(list, false, true),
+            DRAW | INDEXED => self.prepare(list, kind == INDEXED).is_some(),
+            MESH => self.prepare_for(list, false, true).is_some(),
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };

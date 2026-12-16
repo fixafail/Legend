@@ -200,3 +200,9 @@ specialization adapt [fixafail/Razor c5d0e1b](https://github.com/fixafail/Razor/
 with [4684b4b](https://github.com/fixafail/Razor/commit/4684b4b), skuza-oss/vodka
 v0.7.4–v0.7.5 and larpcity/larp #1260 (GPL-3.0-or-later). Legend retains
 the replay counter in all builds and checks remaps against a scalar index.
+
+Submission copy planning, ray-tracing holds, BVH scratch and draw
+preparation adapt [fixafail/Razor a3d0d6e](https://github.com/fixafail/Razor/commit/a3d0d6e)
+and skuza-oss/vodka v0.7.5 (GPL-3.0-or-later). Legend checks descriptor
+epochs before retirement, keeps per-destination RT publication and
+continues to use the remap-aware reader for packed BVH data.

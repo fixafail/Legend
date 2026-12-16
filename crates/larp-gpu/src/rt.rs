@@ -1,3 +1,4 @@
+// Submission and RT work adapted from fixafail/Razor a3d0d6e and skuza-oss/vodka v0.7.5 (GPL-3.0-or-later).
 // Concurrency fixes adapted from fixafail/Razor c102dfc and skuza-oss/vodka (GPL-3.0-or-later).
 // Host safety changes adapted from fixafail/Razor 5bc2047 (GPL-3.0-or-later). See CREDITS.md.
 //! Host ray-tracing structures, the only ones the title's structures are made as.
@@ -1021,14 +1022,14 @@ fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)>
     })
 }
 
-/// Maps `s` at `at`.
+/// Updates the mapping and publishes the change for cached bottom-level readers.
 fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
     let new = bottom(&s);
     #[cfg(feature = "diagnostics")]
     with(&ENDED, |e| e.remove(&at));
     let old = m.insert(at, s);
     if new != old.as_ref().and_then(bottom) {
-        BOTTOMS.fetch_add(1, Ordering::Relaxed);
+        BOTTOMS.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -1036,13 +1037,14 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
 fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     let old = m.remove(&at);
     if old.as_ref().is_some_and(|s| !s.top) {
-        BOTTOMS.fetch_add(1, Ordering::Relaxed);
+        BOTTOMS.fetch_add(1, Ordering::Release);
     }
     old
 }
 
 /// Appends bottom-level entries and their optional holds. The table and offsets have one
 /// item per bottom level; the hold lists and ranges contain only present values.
+#[cfg(test)]
 fn live_parts<'a, I, B, L, S, R>(
     items: I,
     count: usize,
@@ -1111,46 +1113,60 @@ unsafe impl Sync for Live {}
 static TABLES: AtomicU64 = AtomicU64::new(0);
 
 /// The last [`Live`] made and the count of [`BOTTOMS`] it was made at.
-static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
+static LIVE: std::sync::RwLock<Option<(u64, Arc<Live>)>> = std::sync::RwLock::new(None);
 
 /// The bottom levels alive now ([`Live`]): the one made last while no bottom level changed
 /// since, else made here (the map is locked for the reading of its entries only).
 fn live() -> Arc<Live> {
-    let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let (at, table, offsets, mut buffers, leases, spans, ranges) = {
+    let current = BOTTOMS.load(Ordering::Acquire);
+    if let Some((made_at, live)) = LIVE.read().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && *made_at == current
+    {
+        return live.clone();
+    }
+    let mut kept = LIVE.write().unwrap_or_else(|e| e.into_inner());
+    let (at, table, offsets, buffers, leases, spans, ranges) = {
         let m = map_read();
-        let at = BOTTOMS.load(Ordering::Relaxed);
+        let at = BOTTOMS.load(Ordering::Acquire);
         if let Some((made_at, live)) = kept.as_ref()
             && *made_at == at
         {
             return live.clone();
         }
-        // Build the persistent arrays directly from the map. The old
-        // intermediate tuple Vec cloned every resource and Arc, then
-        // cloned the Arcs again into the arrays below.
-        let count = m.as_ref().map_or(0, |m| m.values().filter(|s| !s.top).count());
-        let items = m
-            .as_ref()
-            .into_iter()
-            .flat_map(|m| m.iter())
-            .map(|(&address, s)| {
-                (
-                    s.top,
-                    address,
-                    s.gpu,
-                    s.range.as_ref().map_or(NONE, |r| r.at as u32),
-                    &s.resource,
-                    s.lease.as_ref(),
-                    s.span.as_ref(),
-                    s.range.as_ref(),
-                )
-            });
-        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, count);
+        let cap = m.as_ref().map_or(0, BTreeMap::len);
+        let mut table = Vec::with_capacity(cap * 2);
+        let mut offsets = Vec::with_capacity(cap);
+        let mut seen_bufs: crate::host::FastSet<usize> = crate::host::FastSet::default();
+        let mut buffers: Vec<ID3D12Resource> = Vec::with_capacity(32);
+        let mut leases: Vec<Arc<Lease>> = Vec::new();
+        let mut spans: Vec<Arc<Span>> = Vec::new();
+        let mut ranges: Vec<Arc<Range>> = Vec::with_capacity(cap);
+        if let Some(m) = m.as_ref() {
+            // Single pass directly into output vectors, deduplicating slab
+            // ID3D12Resources by raw COM pointer BEFORE cloning (avoids
+            // thousands of COM AddRef/Release pairs and post-sort dedup).
+            for (&address, s) in m {
+                if s.top {
+                    continue;
+                }
+                table.extend_from_slice(&[address, s.gpu]);
+                offsets.push(s.range.as_ref().map_or(NONE, |r| r.at as u32));
+                if seen_bufs.insert(s.resource.as_raw() as usize) {
+                    buffers.push(s.resource.clone());
+                }
+                if let Some(lease) = &s.lease {
+                    leases.push(lease.clone());
+                }
+                if let Some(span) = &s.span {
+                    spans.push(span.clone());
+                }
+                if let Some(range) = &s.range {
+                    ranges.push(range.clone());
+                }
+            }
+        }
         (at, table, offsets, buffers, leases, spans, ranges)
     };
-    // (in the order of the title addresses: the map's)
-    buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
-    buffers.dedup_by_key(|r| r.as_raw() as usize);
     let live = Arc::new(Live {
         table,
         offsets,
@@ -1158,7 +1174,9 @@ fn live() -> Arc<Live> {
         holds: Arc::new(Holds { buffers, leases, spans }),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
-    *kept = Some((at, live.clone()));
+    let old = kept.replace((at, live.clone()));
+    drop(kept);
+    drop(old);
     live
 }
 
@@ -1217,7 +1235,7 @@ fn end_at(at: u64) {
 /// its range of a [`Slab`], live on while a top level or a list holds them.
 fn ended(at: u64, gone: Option<Structure>) {
     // The heap slots that show it keep it until the title writes them again.
-    if let Some(old) = heap_slots().as_mut().and_then(|s| s.built.remove(&at)) {
+    if let Some(old) = heap_slots_mut().as_mut().and_then(|s| s.built.remove(&at)) {
         crate::host::retire_release(0, old);
     }
     #[cfg(feature = "diagnostics")]
@@ -1827,6 +1845,126 @@ fn heap_slots() -> std::sync::MutexGuard<'static, Option<Slots>> {
     HEAP_SLOTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Bumped under `HEAP_SLOTS` by every mutation (`heap_slots_mut`), so a
+/// snapshot taken beside the epoch stays valid while the epoch is unchanged.
+static SLOTS_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn heap_slots_mut() -> std::sync::MutexGuard<'static, Option<Slots>> {
+    let guard = heap_slots();
+    SLOTS_EPOCH.fetch_add(1, Ordering::Relaxed);
+    guard
+}
+
+/// Distinct title addresses of a dispatch's heap slots: 32 inline (stack),
+/// spilling to a `FastSet` only if a frame binds more than 32 distinct TLASes.
+#[derive(Default)]
+struct Titles {
+    inline: [u64; 32],
+    len: usize,
+    spill: crate::host::FastSet<u64>,
+}
+
+impl Titles {
+    fn insert(&mut self, title: u64) -> bool {
+        if self.inline[..self.len].contains(&title) {
+            return false;
+        }
+        if self.len < self.inline.len() {
+            self.inline[self.len] = title;
+            self.len += 1;
+            return true;
+        }
+        self.spill.insert(title)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u64> + '_ {
+        self.inline[..self.len].iter().copied().chain(self.spill.iter().copied())
+    }
+}
+
+struct SlotSeen {
+    handle: u64,
+    title: u64,
+    now: Option<Shown>,
+}
+
+fn remove_observed(slots: &mut Slots, stale: &[u64], snapshot: u64, current: u64) -> Vec<Shown> {
+    // The title can publish the same handle (and even the same title
+    // address) during the out-of-lock descriptor scan. Let the next
+    // inspection retry stale entries rather than retiring a new owner.
+    if snapshot != current {
+        return Vec::new();
+    }
+    stale.iter().filter_map(|h| slots.by_handle.remove(h)?.1).collect()
+}
+
+fn retire_stale(stale: &[u64], snapshot: u64) {
+    if stale.is_empty() {
+        return;
+    }
+    let old = {
+        let mut guard = heap_slots();
+        let Some(slots) = guard.as_mut() else { return };
+        let current = SLOTS_EPOCH.load(Ordering::Relaxed);
+        let old = remove_observed(slots, stale, snapshot, current);
+        if current == snapshot {
+            SLOTS_EPOCH.fetch_add(1, Ordering::Relaxed);
+        }
+        old
+    };
+    for shown in old {
+        crate::host::retire_release(0, shown);
+    }
+}
+
+fn read_slots(slots: Option<&Slots>) -> Vec<SlotSeen> {
+    slots
+        .map(|s| {
+            s.by_handle
+                .iter()
+                .map(|(&handle, (title, now))| SlotSeen {
+                    handle,
+                    title: *title,
+                    now: now.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn slots_snapshot() -> (Vec<SlotSeen>, u64) {
+    let guard = heap_slots();
+    let epoch = SLOTS_EPOCH.load(Ordering::Relaxed);
+    (read_slots(guard.as_ref()), epoch)
+}
+
+#[allow(clippy::type_complexity)]
+fn slot_owners(
+    slots: &mut Vec<SlotSeen>,
+    epoch: u64,
+    top_kept: &mut Vec<(ID3D12Resource, Option<Arc<Span>>, Option<Arc<Holds>>)>,
+) -> Vec<SlotSeen> {
+    let guard = map_read();
+    let heap = heap_slots();
+    let retired = if SLOTS_EPOCH.load(Ordering::Relaxed) == epoch {
+        Vec::new()
+    } else {
+        std::mem::replace(slots, read_slots(heap.as_ref()))
+    };
+    if let Some(m) = guard.as_ref() {
+        let mut titles = Titles::default();
+        for slot in slots.iter() {
+            titles.insert(slot.title);
+        }
+        for title in titles.iter() {
+            if let Some(s) = m.get(&title).filter(|s| s.top) {
+                top_kept.push((s.resource.clone(), s.span.clone(), s.holds.clone()));
+            }
+        }
+    }
+    retired
+}
+
 /// Counts: remakes retired (at a build's submission), remakes run (when it finished), slots made
 /// while the host side was not ready, dispatches of programs that read heap structures, those
 /// dispatched while no slot showed a structure.
@@ -1842,7 +1980,7 @@ static H: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// one. What the slot keeps; `None` before [`Ready`] is made (the slot is made null, and made
 /// again at the first bind of a program that reads it).
 pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
-    let mut s = heap_slots();
+    let mut s = heap_slots_mut();
     let s = s.get_or_insert_with(Slots::default);
     let shown = s.built.get(&title).cloned().or_else(|| {
         made().map(|r| Shown {
@@ -1890,7 +2028,7 @@ fn shown_built(
     holds: &Option<Arc<Holds>>,
 ) {
     {
-        let mut s = heap_slots();
+        let mut s = heap_slots_mut();
         if let Some(s) = s.as_mut()
             && s.built.get(&dest).is_some_and(|b| b.gpu == gpu)
         {
@@ -1928,33 +2066,25 @@ impl Drop for Remake {
     fn drop(&mut self) {
         let Some(shown) = self.shown.take() else { return };
         H[H_RUN].fetch_add(1, Ordering::Relaxed);
-        let handles: Vec<u64> = {
-            let mut s = heap_slots();
+        let (handles, snapshot) = {
+            let mut s = heap_slots_mut();
             let s = s.get_or_insert_with(Slots::default);
             let gpu = shown.gpu;
             if let Some(old) = s.built.insert(self.dest, shown) {
                 crate::host::retire_release(0, old);
             }
-            s.by_handle
+            let handles = s.by_handle
                 .iter()
                 .filter(|(_, (title, now))| *title == self.dest && now.as_ref().is_none_or(|n| n.gpu != gpu))
                 .map(|(&h, _)| h)
-                .collect()
+                .collect::<Vec<_>>();
+            (handles, SLOTS_EPOCH.load(Ordering::Relaxed))
         };
         // Only a slot that still holds a view of this top level: one the title wrote with
         // another view since leaves the registry.
         let (now, stale): (Vec<u64>, Vec<u64>) =
             handles.into_iter().partition(|&h| crate::descriptor::structure_view_at(h) == Some(self.dest));
-        if !stale.is_empty() {
-            let mut s = heap_slots();
-            if let Some(s) = s.as_mut() {
-                for h in &stale {
-                    if let Some((_, Some(old))) = s.by_handle.remove(h) {
-                        crate::host::retire_release(0, old);
-                    }
-                }
-            }
-        }
+        retire_stale(&stale, snapshot);
         for handle in now {
             crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
         }
@@ -1973,55 +2103,48 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     }
     list.note_rt_read();
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
-    // A slot the title wrote with another view since is let go of here.
-    let entries: Vec<(u64, u64)> = heap_slots()
-        .as_ref()
-        .map(|s| s.by_handle.iter().map(|(&h, &(t, _))| (h, t)).collect())
-        .unwrap_or_default();
-    let stale: Vec<u64> = entries
-        .iter()
-        .filter(|&&(h, t)| crate::descriptor::structure_view_at(h) != Some(t))
-        .map(|&(h, _)| h)
-        .collect();
-    let unmade: Vec<u64> = {
-        let mut s = heap_slots();
-        let s = s.get_or_insert_with(Slots::default);
-        for h in &stale {
-            if let Some((_, Some(old))) = s.by_handle.remove(h) {
-                crate::host::retire_release(0, old);
-            }
+    // One lock for the slots: what each shows, and the epoch it was read at.
+    let (mut slots, mut epoch) = slots_snapshot();
+    let mut stale: Vec<u64> = Vec::new();
+    let mut unmade: Vec<u64> = Vec::new();
+    for slot in &slots {
+        if crate::descriptor::structure_view_at(slot.handle) != Some(slot.title) {
+            stale.push(slot.handle);
+        } else if slot.now.is_none() {
+            unmade.push(slot.handle);
         }
-        s.by_handle.iter().filter(|(_, (_, now))| now.is_none()).map(|(&h, _)| h).collect()
-    };
-    for handle in unmade {
-        crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
     }
-    let mut titles: Vec<u64> = Vec::new();
+    if !stale.is_empty() || !unmade.is_empty() {
+        retire_stale(&stale, epoch);
+        for handle in unmade {
+            crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
+        }
+        if SLOTS_EPOCH.load(Ordering::Relaxed) != epoch {
+            (slots, epoch) = slots_snapshot();
+        }
+    }
+    // MAP (read) once, then HEAP_SLOTS once: re-check epoch and gather live
+    // top-level resources, then call `list.keep` / `keep_span` / `keep_holds`
+    // completely off-lock.
+    let mut top_kept = Vec::new();
+    let retired = slot_owners(&mut slots, epoch, &mut top_kept);
+    drop(retired);
     let mut shown = 0usize;
-    if let Some(s) = heap_slots().as_ref() {
-        for (title, now) in s.by_handle.values() {
-            if let Some(now) = now {
-                shown += 1;
-                list.keep(&now.resource);
-                keep_span(list, &now.span);
-                if let Some(holds) = &now.holds {
-                    keep_holds(list, holds);
-                }
-            }
-            if !titles.contains(title) {
-                titles.push(*title);
+    for slot in slots {
+        if let Some(now) = slot.now {
+            shown += 1;
+            list.keep(&now.resource);
+            keep_span(list, &now.span);
+            if let Some(holds) = &now.holds {
+                keep_holds(list, holds);
             }
         }
     }
-    if let Some(m) = map_read().as_ref() {
-        for title in &titles {
-            if let Some(s) = m.get(title).filter(|s| s.top) {
-                list.keep(&s.resource);
-                keep_span(list, &s.span);
-                if let Some(holds) = &s.holds {
-                    keep_holds(list, holds);
-                }
-            }
+    for (resource, span, holds) in top_kept {
+        list.keep(&resource);
+        keep_span(list, &span);
+        if let Some(holds) = &holds {
+            keep_holds(list, holds);
         }
     }
     if shown == 0 {
@@ -5889,5 +6012,46 @@ mod live_parts_tests {
         assert_eq!(barrier.Type, super::D3D12_RESOURCE_BARRIER_TYPE_UAV);
         let scoped = super::instance_barrier(false, Default::default);
         assert_eq!(scoped.Type, super::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION);
+    }
+}
+
+#[cfg(test)]
+mod alias_snapshot_tests {
+    #[test]
+    fn stale_scan_cannot_retire_a_republished_descriptor() {
+        let mut slots = super::Slots::default();
+        slots.by_handle.insert(9, (13, None));
+        super::remove_observed(&mut slots, &[9], 3, 4);
+        assert!(slots.by_handle.contains_key(&9));
+        super::remove_observed(&mut slots, &[9], 4, 4);
+        assert!(!slots.by_handle.contains_key(&9));
+    }
+
+
+    #[test]
+    fn slot_changes_invalidate_the_snapshot_epoch() {
+        use super::{HEAP_SLOTS, SLOTS_EPOCH, heap_slots_mut, slots_snapshot};
+        use std::sync::atomic::Ordering;
+        let (_, before) = slots_snapshot();
+        drop(heap_slots_mut());
+        let (_, after) = slots_snapshot();
+        assert!(after > before, "a change bumps the epoch");
+        let _held = HEAP_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(SLOTS_EPOCH.load(Ordering::Relaxed) >= after);
+    }
+
+    #[test]
+    fn titles_deduplicate_inline_and_past_the_inline_window() {
+        use super::Titles;
+        let mut t = Titles::default();
+        for i in 0..40u64 {
+            assert!(t.insert(i * 0x100));
+        }
+        for i in 0..40u64 {
+            assert!(!t.insert(i * 0x100), "a repeat of {i}");
+        }
+        let mut all: Vec<_> = t.iter().collect();
+        all.sort_unstable();
+        assert_eq!(all, (0..40u64).map(|i| i * 0x100).collect::<Vec<_>>());
     }
 }
