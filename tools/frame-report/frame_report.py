@@ -1,3 +1,4 @@
+# Host safety changes adapted from fixafail/Razor 5bc2047 (GPL-3.0-or-later). See CREDITS.md.
 """Summarize Larp windows. A median of window P95s is not a global percentile."""
 import argparse
 import csv
@@ -7,6 +8,7 @@ from pathlib import Path
 import re
 import statistics
 
+INTEGRITY = ("view_unheld_total", "rt_build_clamped_total", "owned_no_upload_total", "heap_upload_failed_total")
 HOST = {
     "ms": r"fps, ([\d.]+) ms/frame",
     "prep": r"\(([\d.]+) ms preparing",
@@ -96,6 +98,10 @@ def windows(lines, start=None, end=None, *, start_tick=0, end_tick=0):
                 p95=number(timing, r"95th percentile ([\d.]+)"),
                 worst=number(timing, r"longest ([\d.]+)"),
             )
+        elif row and "integrity:" in line:
+            for key in INTEGRITY:
+                if match := re.search(rf"\b{key}=(\d+)", line):
+                    row[key] = int(match[1])
         elif row and "dropped per frame:" in line:
             if "ms" in row:
                 # Another FPS report without a presents marker starts an untracked window.
@@ -156,9 +162,10 @@ def summarize(rows):
         worst=max(r["worst"] for r in rows),
         **metrics,
         **memory,
+        **{key: peak(key) for key in INTEGRITY},
         coverage={
             k: sum(r.get(k) is not None for r in rows)
-            for k in (*metrics, *MEMORY, "interval_change_p95_ms")
+            for k in (*metrics, *MEMORY, *INTEGRITY, "interval_change_p95_ms")
         },
     )
 

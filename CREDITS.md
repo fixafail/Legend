@@ -114,3 +114,16 @@ same revision. NVIDIA function IDs match the public nvapi_interface.h.
 The two-lane compile scheduling and in-play cap draw on pipeline/make.rs
 in larp-more-better 58cf4da (GPL-3.0-or-later). Requested work bypasses the
 background budget and render-phase barriers wake all steady workers.
+
+## Host safety and submission handling
+
+The upload, descriptor mirror and integrity reporting changes adapt
+[fixafail/Razor 5bc2047](https://github.com/fixafail/Razor/commit/5bc2047353a2df80013212b936b541d2d444d01e)
+and its skuza-oss/vodka staging fallback (GPL-3.0-or-later). Legend retries
+the smaller allocation in the same submission and preserves queue type
+when recovering a command list.
+
+Descriptor retirement, placement accounting and RT structure safety adapt
+[fixafail/Razor c102dfc](https://github.com/fixafail/Razor/commit/c102dfc97f956f9f1eecd16948f8cb7c1f27e91d)
+and skuza-oss/vodka (GPL-3.0-or-later). Legend reserves heap capacity
+before allocation and keeps the instance pool ordering on every dispatch.

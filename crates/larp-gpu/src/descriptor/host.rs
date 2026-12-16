@@ -1,3 +1,4 @@
+// Host safety changes adapted from fixafail/Razor 5bc2047 (GPL-3.0-or-later). See CREDITS.md.
 //! Host descriptor heaps behind the title's shader-visible heaps (decision
 //! 0007, step 3). A view heap holds the title's slots in the title's order
 //! (slot `i` made from what the title wrote at slot `i`, when it writes it:
@@ -2659,6 +2660,21 @@ fn drain_dirty_spans(dirty: &[std::sync::atomic::AtomicU64], page_bytes: u64, to
         spans.push((start, cur_end - start));
     }
     spans
+}
+
+/// Returns `true` if any active VRAM-mirrored descriptor table currently has
+/// at least one dirty 4-KiB page, without clearing any dirty bits (`RZ-SAF-04`/`F8`).
+pub(crate) fn has_dirty_mirrors() -> bool {
+    if !HAS_TABLE_MIRRORS.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let alive: Vec<std::sync::Arc<TableMirror>> = {
+        let reg = TABLE_MIRRORS.lock().unwrap_or_else(|e| e.into_inner());
+        reg.iter().filter_map(|w| w.upgrade()).collect()
+    };
+    alive
+        .iter()
+        .any(|m| m.dirty.iter().any(|a| a.load(std::sync::atomic::Ordering::Acquire) != 0))
 }
 
 /// Drains dirty 4-KiB page spans across all active VRAM-mirrored descriptor

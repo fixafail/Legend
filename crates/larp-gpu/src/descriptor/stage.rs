@@ -1,3 +1,4 @@
+// Concurrency fixes adapted from fixafail/Razor c102dfc and skuza-oss/vodka (GPL-3.0-or-later).
 //! Host views made once per record, for the lists of view slots a draw's
 //! tables are read through (`crate::draw`, `table_lists`).
 //!
@@ -1431,17 +1432,33 @@ fn take_carried(c: &Carried) -> Option<Taken> {
     (!framed.is_null() && live_ref(framed).slot == c.slot).then(|| Taken::framed(framed, Found::Carried, false))
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_FRAME: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 /// The frame number a use is noted at.
 fn now() -> u64 {
+    #[cfg(test)]
+    if let Some(frame) = TEST_FRAME.get() {
+        return frame + 1;
+    }
     crate::frame::current() + 1
 }
 
-/// A use at frame `now` noted in `used`: written only if it is another
-/// frame's, so a view's word is written once a frame, not at every use.
+/// A use at frame `now` noted in `used`: monotonic `fetch_max` so an older
+/// recording thread finishing late never rewinds a newer touch or publication
+/// (`RZ-SAF-05`, adapted from `skuza-oss/vodka`, GPL-3.0-or-later).
 fn touch(used: &AtomicU64, now: u64) {
-    if used.load(Relaxed) != now {
-        used.store(now, Relaxed);
+    if used.load(Relaxed) < now {
+        used.fetch_max(now, Relaxed);
     }
+}
+
+/// Sample under the entry or shard lock just before exposing a newly made view:
+/// lock contention and view construction can outlast the idle window.
+fn mark_published(used: &AtomicU64) {
+    touch(used, now());
 }
 
 /// Whether kept view `k` is the one an entry whose key is `key` answers
@@ -1472,10 +1489,10 @@ fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> O
 /// key `new`: its place first, then the key, so a bind that reads the key
 /// finds the place. The view it replaces, if any: it answers no more once
 /// this returns, and the caller retires it ([`retire`]).
-fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64, now: u64) -> Option<Arc<Kept>> {
+fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64) -> Option<Arc<Kept>> {
     let old = held.replace(kept.clone());
     e.view.store(Arc::as_ptr(kept).cast_mut(), Release);
-    e.used.store(now, Relaxed);
+    mark_published(&e.used);
     let was = e.key.swap(new, AcqRel);
     if was != 0 && was != new {
         moved_now();
@@ -1542,7 +1559,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
-        put_kept(e, &mut held, &kept, new, now)
+        put_kept(e, &mut held, &kept, new)
     };
     drop(held);
     if let Some(old) = old {
@@ -1622,7 +1639,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
-        put_kept(e, &mut held, &kept, new, now)
+        put_kept(e, &mut held, &kept, new)
     };
     drop(held);
     if let Some(old) = old {
@@ -1733,7 +1750,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
                     retire(Ended::Kept(was));
                 }
             }
-            kept.used.store(now, Relaxed);
+            mark_published(&kept.used);
             // (None is there: the map was found without one, under its lock.)
             if let Some(was) = shared.insert(key, kept.clone()) {
                 retire(Ended::Kept(was));
@@ -2144,6 +2161,31 @@ fn range(view: &View) -> Option<(u64, u64)> {
     }
 }
 
+/// Extracts expired entries from a `SHARED` shard map in one pass while keeping
+/// their `Arc` handles alive until the caller drops the shard/range locks and
+/// passes them to `retire_all` (`RZ-SAF-05`).
+fn take_idle<T>(shared: &mut Map<T>, now: u64, used: impl Fn(&T) -> u64) -> Vec<T> {
+    shared
+        .extract_if(|_, view| used(view) + IDLE_FRAMES < now)
+        .map(|(_, view)| view)
+        .collect()
+}
+
+/// The lock-free age check in [`sweep_table_incremental`] is only a hint: a maker
+/// can publish a fresh view between the `used` load and `key` load. Recheck age
+/// and clear `key` under `e.kept` (the same lock `put_kept` holds).
+fn claim_idle(e: &Entry, now: u64) -> Option<std::sync::MutexGuard<'_, Option<Arc<Kept>>>> {
+    let held = e.kept.try_lock().ok()?;
+    let key = e.key.load(Acquire);
+    if key != 0 {
+        if e.used.load(Relaxed) + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err() {
+            return None;
+        }
+        moved_now();
+    }
+    Some(held)
+}
+
 /// Sweeps up to `ceil(allocated / 4)` allocated pages of `table` starting at
 /// `*cursor` (wrapping around `0..PAGES`), collecting expired `Ended::Kept`
 /// entries into `retired` outside `e.kept` locks while synchronizing
@@ -2173,18 +2215,10 @@ fn sweep_table_incremental(
             if used == 0 {
                 continue;
             }
-            let key = e.key.load(Acquire);
-            if key != 0 && (used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
+            if used + IDLE_FRAMES >= now && e.key.load(Acquire) != 0 {
                 continue;
             }
-            if key != 0 {
-                moved_now();
-            }
-            // (Busy: a making; looked at again next time.)
-            let Ok(mut held) = e.kept.try_lock() else { continue };
-            if e.key.load(Acquire) != 0 {
-                continue;
-            }
+            let Some(mut held) = claim_idle(e, now) else { continue };
             e.used.store(0, Relaxed);
             // Its key cleared, then its place: it answers no more, and
             // ends.
@@ -2234,12 +2268,7 @@ pub(crate) fn sweep() {
         let mut gone: Vec<Arc<Kept>> = Vec::new();
         let mut unindexed: Vec<Arc<Kept>> = Vec::new();
         if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            let idle: Vec<u64> = shared
-                .iter()
-                .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES < now)
-                .map(|(key, _)| *key)
-                .collect();
-            gone.extend(idle.iter().filter_map(|key| shared.remove(key)));
+            gone = take_idle(shared, now, |view| view.used.load(Relaxed));
             if gone.iter().any(|view| view.range.is_some())
                 && let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
             {
@@ -2623,6 +2652,15 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn older_touch_cannot_age_a_published_view() {
+        let used = AtomicU64::new(1);
+        let fresh = IDLE_FRAMES + 3;
+        touch(&used, fresh);
+        touch(&used, 1);
+        assert_eq!(used.load(Relaxed), fresh, "an older thread must not rewind the eviction clock");
+    }
+
     fn fake_kept(key: u64, range: Option<(u64, u64)>) -> Arc<Kept> {
         Arc::new(Kept {
             staged: Staged {
@@ -2932,5 +2970,68 @@ mod tests {
              old p50={op50:.2}us p95={op95:.2}us p99={op99:.2}us allocs={old_allocs} bytes={old_bytes} max_pages={old_max_pages} max_retired={old_max_retired} | \
              new p50={np50:.2}us p95={np95:.2}us p99={np99:.2}us allocs={new_allocs} bytes={new_bytes} max_pages={new_max_pages} max_retired={new_max_retired}"
         );
+    }
+
+    #[test]
+    fn late_publication_starts_the_idle_window_after_construction() {
+        let e = Entry::default();
+        TEST_FRAME.set(Some(10));
+        let started = now();
+        let maker = e.kept.lock().unwrap();
+        TEST_FRAME.set(Some(10 + IDLE_FRAMES + 1));
+        let published = now();
+        mark_published(&e.used);
+        e.key.store(1, Release);
+        drop(maker);
+        let mut shared = Map::default();
+        let used = Arc::new(AtomicU64::new(0));
+        mark_published(&used);
+        shared.insert(1, used);
+        TEST_FRAME.set(None);
+        assert!(started + IDLE_FRAMES < published);
+        assert_eq!(e.used.load(Relaxed), published);
+        assert!(claim_idle(&e, published).is_none());
+        assert!(claim_idle(&e, published + IDLE_FRAMES).is_none());
+        assert!(claim_idle(&e, published + IDLE_FRAMES + 1).is_some());
+        assert!(take_idle(&mut shared, published + IDLE_FRAMES, |u| u.load(Relaxed)).is_empty());
+        assert_eq!(take_idle(&mut shared, published + IDLE_FRAMES + 1, |u| u.load(Relaxed)).len(), 1);
+    }
+
+    #[test]
+    fn idle_claim_rechecks_publication_and_late_touches_cannot_age_a_new_entry() {
+        let e = Entry::default();
+        let now = IDLE_FRAMES + 3;
+        e.key.store(1, Release);
+        e.used.store(1, Relaxed);
+        let maker = e.kept.lock().unwrap();
+        assert!(claim_idle(&e, now).is_none());
+        assert_eq!(e.key.load(Acquire), 1);
+        e.used.store(now, Relaxed);
+        e.key.store(2, Release);
+        drop(maker);
+        touch(&e.used, 1);
+        assert_eq!(e.used.load(Relaxed), now);
+        assert!(claim_idle(&e, now).is_none());
+        assert!(claim_idle(&e, now + IDLE_FRAMES).is_none());
+        assert_eq!(e.key.load(Acquire), 2);
+        assert!(claim_idle(&e, now + IDLE_FRAMES + 1).is_some());
+        assert_eq!(e.key.load(Acquire), 0);
+        // A revoked view can be retired immediately, even if recently used.
+        assert!(claim_idle(&e, now).is_some());
+    }
+
+    #[test]
+    fn idle_extraction_keeps_the_boundary_and_defers_release_until_retirement() {
+        let mut shared = Map::default();
+        for frame in 1..=3 {
+            shared.insert(frame, Arc::new(frame));
+        }
+        let old = Arc::downgrade(&shared[&1]);
+        let ended = take_idle(&mut shared, IDLE_FRAMES + 2, |view| **view);
+        assert_eq!(ended, [Arc::new(1)]);
+        assert!(shared.contains_key(&2) && shared.contains_key(&3));
+        assert!(old.upgrade().is_some());
+        drop(ended);
+        assert!(old.upgrade().is_none());
     }
 }

@@ -1,3 +1,5 @@
+// Concurrency fixes adapted from fixafail/Razor c102dfc and skuza-oss/vodka (GPL-3.0-or-later).
+// Host safety changes adapted from fixafail/Razor 5bc2047 (GPL-3.0-or-later). See CREDITS.md.
 //! Host ray-tracing structures, the only ones the title's structures are made as.
 //!
 //! The title builds its structures through `XboxBvhBuilder.dll` ([`crate::bvh`] hooks the
@@ -547,6 +549,12 @@ const X_WITH: usize = 7;
 const X_WITHOUT: usize = 8;
 /// Instance arrays made anew at another place for a top level that had one ([`instance_array`]).
 const X_ARRAYS_MOVED: usize = 9;
+static TOTAL_BUILD_CLAMPED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn build_clamped_total() -> u64 {
+    TOTAL_BUILD_CLAMPED.load(Ordering::Relaxed)
+}
+
 static POS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 /// The empty top level, built on a list of ours and run now.
@@ -879,6 +887,9 @@ struct Structure {
     /// and its qword), kept through its updates: the size the title is given (only a full build
     /// asks) and sizes a compaction copy's destination from.
     compacted: Option<(Arc<PostBuild>, u32)>,
+    /// True after an in-place refit/update: pre-refit `compacted` size is stale
+    /// and cannot be used for compaction (`RZ-SAF-07`).
+    refitted: bool,
     /// An updated structure: where the card writes its newest update's compacted size.
     updated: Option<(Arc<PostBuild>, u32)>,
 }
@@ -893,21 +904,10 @@ impl Structure {
     }
 
     /// The size a compaction copy recorded now compacts it to, if the card has written it: not
-    /// 0 and no more than the structure. The copy reads the structure as its newest update left
-    /// it: that update's compacted size once the card has run the update, else its full
-    /// build's. The title compacts two fills after the build and updates the structure every
-    /// fill in between, so the copy is recorded before the card has run the last update; the
-    /// build's size is written whenever the title has read it (its readback is that qword, put
-    /// into title memory after the list that wrote it has run, [`size_copied`]). D3D12 keeps an
-    /// update's bytes ("the memory requirement for the output acceleration structure is the
-    /// same as in the input") and does not say an update keeps the compacted size; the title
-    /// takes it to, sizing the copy's destination from the build's. An update's size, written,
-    /// that is larger than that range refuses the copy, counted ([`placed`]); one the card
-    /// writes after the copy's recording is not seen here, and the card's copy takes that size:
-    /// whether updates change it at all is counted ([`Structure::resized`]).
+    /// 0 and no more than the structure. Never falls back to a pre-refit build size when an
+    /// update is pending.
     fn compacted_size(&self) -> Option<u64> {
-        let n = [&self.updated, &self.compacted].into_iter().flatten().map(Self::qword).find(|&n| n != 0)?;
-        (n <= self.size).then_some(n)
+        checked_compacted_size(self.size, self.refitted, self.compacted.as_ref(), self.updated.as_ref(), Self::qword)
     }
 
     /// Its newest update's compacted size, written, is not its full build's.
@@ -915,6 +915,34 @@ impl Structure {
         let written = |slot: &Option<(Arc<PostBuild>, u32)>| slot.as_ref().map(Self::qword).filter(|&n| n != 0);
         matches!((written(&self.updated), written(&self.compacted)), (Some(update), Some(build)) if update != build)
     }
+}
+
+fn checked_compacted_size<T>(
+    size: u64,
+    refitted: bool,
+    build: Option<&T>,
+    update: Option<&T>,
+    read: impl FnOnce(&T) -> u64,
+) -> Option<u64> {
+    let current = if refitted { update } else { build };
+    current.map(read).filter(|&n| n != 0 && n <= size)
+}
+
+/// Half-open GPU virtual-address ranges for `CopyRaytracingAccelerationStructure`.
+/// Rejects overflow, zero lengths, and overlapping source/dest ranges (`RZ-SAF-07`).
+fn disjoint_copy(source: u64, source_size: u64, dest: u64, dest_size: u64) -> bool {
+    source_size != 0
+        && dest_size != 0
+        && source
+            .checked_add(source_size)
+            .zip(dest.checked_add(dest_size))
+            .is_some_and(|(src_end, dst_end)| src_end <= dest || dst_end <= source)
+}
+
+/// Decoder dispatches do not synchronize title writes to instance
+/// descriptors. Keep the pool barrier on every subsequent dispatch.
+fn instance_barrier(first: bool, pool: impl FnOnce() -> D3D12_RESOURCE_BARRIER) -> D3D12_RESOURCE_BARRIER {
+    if first { uav_barrier() } else { pool() }
 }
 
 /// A layer buffer the host builds of one call write their compacted sizes into
@@ -2154,6 +2182,16 @@ struct Job {
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready() else { return };
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
+    if count > 4096 {
+        let dropped_in_batch = u64::from(count - 4096);
+        if TOTAL_BUILD_CLAMPED.fetch_add(dropped_in_batch, Ordering::Relaxed) == 0 {
+            tracing::warn!(
+                count,
+                limit = 4096,
+                "ray tracing: batched build count exceeded 4096 cap; excess builds clamped"
+            );
+        }
+    }
     let count = u64::from(count.min(4096));
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
@@ -2321,7 +2359,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             );
         }
     }
-    // The compacted size when this copy compacts, read once (the card writes it), and the
+    // The compacted size at reservation time (the card writes it), and the
     // bytes the copy needs: the map is not held over the title's arena entries ([`placed`]).
     let sized = map_read().as_ref().and_then(|m| m.get(&source)).map(|from| {
         let compact = (mode == COMPACT)
@@ -2356,21 +2394,16 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             gone(m, dest);
             return;
         };
-        let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
+        let (from_gpu, from_size, top, holds) = (from.gpu, from.size, from.top, from.holds.clone());
         let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
         // A compacted structure takes updates as its source did (D3D12 keeps in it what an
         // update needs while ALLOW_UPDATE is set, and an update's output needs its input's
         // bytes: the title updates it in place, in the range of the compacted size) and is not
-        // compacted again; a clone keeps the source's flags and compacted size.
-        let (updatable, compactable, compacted, updated) = match compact {
-            Some(_) => (from.updatable, false, None, None),
-            None => (from.updatable, from.compactable, from.compacted.clone(), from.updated.clone()),
+        // compacted again; a clone keeps the source's flags, refitted state, and compacted size.
+        let (updatable, compactable, compacted, refitted, updated) = match compact {
+            Some(_) => (from.updatable, false, None, false, None),
+            None => (from.updatable, from.compactable, from.compacted.clone(), from.refitted, from.updated.clone()),
         };
-        if let Some(n) = compact {
-            C[C_COMPACTED].fetch_add(1, Ordering::Relaxed);
-            C[C_COMPACTED_FROM].fetch_add(from.size, Ordering::Relaxed);
-            C[C_COMPACTED_TO].fetch_add(n, Ordering::Relaxed);
-        }
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
         let Ok(l4) = l.cmd().cast::<ID3D12GraphicsCommandList4>() else {
@@ -2378,6 +2411,41 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             return;
         };
         let (resource, gpu) = (block, dest);
+        // The map was released across placement. Do not copy a larger
+        // replacement build into a reservation sized for its predecessor.
+        let fits_reservation = match compact {
+            Some(n) => from.compactable && from.compacted_size() == Some(n),
+            None => from_size == size,
+        };
+        if !fits_reservation {
+            C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
+            tracing::error!(source, dest, size, "ray tracing: source changed during copy reservation");
+            if dest != source {
+                gone(m, dest);
+            }
+            return;
+        }
+        if !disjoint_copy(from_gpu, from_size, gpu, size) {
+            static OVERLAP_SAID: std::sync::Once = std::sync::Once::new();
+            OVERLAP_SAID.call_once(|| {
+                tracing::warn!(
+                    source = format_args!("{from_gpu:#x}"),
+                    source_size = from_size,
+                    dest = format_args!("{gpu:#x}"),
+                    dest_size = size,
+                    "ray tracing: refused overlapping CopyRaytracingAccelerationStructure range"
+                );
+            });
+            if dest != source {
+                gone(m, dest);
+            }
+            return;
+        }
+        if let Some(n) = compact {
+            C[C_COMPACTED].fetch_add(1, Ordering::Relaxed);
+            C[C_COMPACTED_FROM].fetch_add(from.size, Ordering::Relaxed);
+            C[C_COMPACTED_TO].fetch_add(n, Ordering::Relaxed);
+        }
         // The copy's positions: the destination's own range again where it holds them, else a
         // new one.
         let fits = |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
@@ -2457,6 +2525,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 ranges,
                 compactable,
                 compacted,
+                refitted,
                 updated,
             },
         );
@@ -3195,6 +3264,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // level's instance array. Entries stay in job-index order for the cursor below.
     type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
+    let mut cached_live: Option<(Arc<Live>, u64, u64)> = None;
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3213,15 +3283,27 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let live = live();
         let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
         let ranges = live.ranges.clone();
-        let bytes = (table.len() as u64 * 8).max(16);
-        let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the table fits.
-        unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
-        let bytes = (offsets.len() as u64 * 4).max(16);
-        let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
-        unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
-        ready.copies.instances.bind(l);
+        let (table_gpu, offsets_gpu) = if let Some((ref prev, tg, og)) = cached_live
+            && Arc::ptr_eq(prev, &live)
+        {
+            (tg, og)
+        } else {
+            let bytes = (table.len() as u64 * 8).max(16);
+            let Some((tg, data)) = l.scratch(bytes) else { continue };
+            // SAFETY: `bytes` of upload memory the list holds; the table fits.
+            unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
+            let bytes = (offsets.len() as u64 * 4).max(16);
+            let Some((og, data)) = l.scratch(bytes) else { continue };
+            // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
+            unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+            cached_live = Some((live.clone(), tg, og));
+            (tg, og)
+        };
+        let first = tables.is_empty();
+        if first {
+            ready.copies.instances.bind(l);
+            l.keep(&ready.counts);
+        }
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]
         count_instances(&job.described, table, offsets);
@@ -3239,12 +3321,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 ready.counts_gpu + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
             );
             l.cmd().SetComputeRootUnorderedAccessView(6, array_gpu);
-            // The array may be written again in place: after any dispatch on this list that
-            // read it.
-            l.cmd().ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
+            l.cmd().ResourceBarrier(&[instance_barrier(first, || uav_barrier_for(&ready.copies._pool))]);
             l.cmd().Dispatch(job.count.div_ceil(64), 1, 1);
         }
-        l.keep(&ready.counts);
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
         tables.push((k, (out.clone(), holds, ranges)));
@@ -3473,6 +3552,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     ranges,
                     compactable,
                     compacted,
+                    refitted: updating,
                     updated,
                 },
             );
@@ -3568,6 +3648,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if !writes.is_empty() {
         write_copies(&ready.copies, l, &jobs, &writes);
         passes = true;
+        if crate::host::on_wine() && larp_shader::emit::host_nvidia() {
+            // NVIDIA/vkd3d-proton can hang if builds overlap position dispatches (#6204).
+            // Strictly gated to Wine + NVIDIA; native Windows keeps zero extra barrier.
+            // SAFETY: an open list, after position copies and before builds.
+            unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
+        }
     }
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
@@ -5775,5 +5861,33 @@ mod live_parts_tests {
         assert_eq!(t1.join().unwrap(), Some(7));
         assert_eq!(*slabs.lock().unwrap(), vec![7]);
         assert!(dropped_unlocked.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn checked_compacted_size_rejects_stale_build_size_after_refit() {
+        use super::checked_compacted_size;
+        assert_eq!(checked_compacted_size(4096, false, Some(&2048u64), None, |&n| n), Some(2048));
+        assert_eq!(checked_compacted_size(4096, false, Some(&5000u64), None, |&n| n), None);
+        assert_eq!(checked_compacted_size(4096, true, Some(&2048u64), None, |&n| n), None);
+        assert_eq!(checked_compacted_size(4096, true, Some(&2048u64), Some(&0u64), |&n| n), None);
+        assert_eq!(checked_compacted_size(4096, true, Some(&2048u64), Some(&3072u64), |&n| n), Some(3072));
+    }
+
+    #[test]
+    fn disjoint_copy_rejects_overlap_zero_and_overflow() {
+        use super::disjoint_copy;
+        assert!(disjoint_copy(0x1000, 0x1000, 0x2000, 0x1000));
+        assert!(disjoint_copy(0x2000, 0x1000, 0x1000, 0x1000));
+        assert!(!disjoint_copy(0x1000, 0x1001, 0x2000, 0x1000));
+        assert!(!disjoint_copy(0x1000, 0, 0x2000, 0x1000));
+        assert!(!disjoint_copy(u64::MAX - 8, 16, 0x1000, 0x1000));
+    }
+
+    #[test]
+    fn first_instance_dispatch_always_orders_prior_work() {
+        let barrier = super::instance_barrier(true, || panic!("must order all title UAV writes"));
+        assert_eq!(barrier.Type, super::D3D12_RESOURCE_BARRIER_TYPE_UAV);
+        let scoped = super::instance_barrier(false, Default::default);
+        assert_eq!(scoped.Type, super::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION);
     }
 }

@@ -1,3 +1,4 @@
+// Host safety changes adapted from fixafail/Razor 5bc2047 (GPL-3.0-or-later). See CREDITS.md.
 //! D3D12.X on host D3D12.
 //!
 //! D3D12.X records commands from code inlined into the title, which writes
@@ -238,7 +239,7 @@ pub use watch::{
 };
 
 pub mod hud_layout;
-pub use host::present_window;
+pub use host::{note_view_unheld, present_window};
 
 /// Cleanly shuts down NVIDIA NGX (`NVSDK_NGX_D3D12_Shutdown1`) and Streamline
 /// (`slShutdown`) in NVIDIA's required lifecycle order before process exit:

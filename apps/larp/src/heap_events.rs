@@ -1,3 +1,4 @@
+// Host safety changes adapted from fixafail/Razor 5bc2047 (GPL-3.0-or-later). See CREDITS.md.
 //! The title's statements that a range of its graphics heap is written,
 //! heard for the heap as a card buffer (`larp_gpu::heapfeed`):
 //! each detour turns its function's
@@ -1407,6 +1408,7 @@ unsafe fn without_unheld(vis: usize, original: extern "system" fn(usize) -> u64)
                 && let Some((object, key, pool)) = unheld(i)
             {
                 left += 1;
+                larp_gpu::note_view_unheld();
                 let n = UNHELD.fetch_add(1, Ordering::Relaxed);
                 if n < 32 || n.is_power_of_two() {
                     let entity: usize = load(entry + v.entry_entity_at);

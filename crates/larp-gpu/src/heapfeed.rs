@@ -1,3 +1,4 @@
+// Host safety changes adapted from fixafail/Razor 5bc2047 (GPL-3.0-or-later). See CREDITS.md.
 //! The title's graphics heap as one buffer in the card's memory, fed from
 //! title memory at the moments the title states a range of it written.
 //!
@@ -1237,7 +1238,7 @@ fn flush_sharded_batch(
                 Ok(p) => break p,
                 Err(want) => {
                     drop(made.take());
-                    match want.make() {
+                    match want.make_for_close() {
                         Some(m) => *made = Some(m),
                         None => {
                             no_upload_memory();
@@ -1516,7 +1517,7 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
         }
         drop(made.take());
         if let Some(w) = want {
-            match w.make() {
+            match w.make_for_close() {
                 Some(m) => made = Some(m),
                 None => {
                     no_upload_memory();
@@ -1694,9 +1695,16 @@ fn waited_long(waited: std::time::Duration) {
     });
 }
 
+static UPLOAD_FAILED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn upload_failed_total() -> u64 {
+    UPLOAD_FAILED_TOTAL.load(Ordering::Relaxed)
+}
+
 /// No upload memory could be made for a range of the heap: it did not go
 /// up (said once).
 fn no_upload_memory() {
+    UPLOAD_FAILED_TOTAL.fetch_add(1, Ordering::Relaxed);
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| tracing::warn!("the fed graphics heap: no upload memory; a range did not go up (said once)"));
 }
@@ -1731,7 +1739,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             }
             drop(feed);
             drop(made.take());
-            match want.make() {
+            match want.make_for_close() {
                 Some(m) => {
                     made = Some(m);
                     continue;
@@ -1987,7 +1995,7 @@ pub fn written(address: usize, len: usize, event: Event) {
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
-        match want.make() {
+        match want.make_for_close() {
             Some(m) => made = Some(m),
             None => {
                 no_upload_memory();
@@ -3093,7 +3101,7 @@ fn drain_for_send(number: u64, only_if_idle: bool) -> Option<(Vec<Queued>, ID3D1
         drop(guard);
         count(HELD_US, held.elapsed().as_micros() as u64);
         drop(made.take());
-        if let Some(m) = want.make() {
+        if let Some(m) = want.make_for_close() {
             made = Some(m);
             continue;
         }

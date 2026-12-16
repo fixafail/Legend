@@ -1,3 +1,4 @@
+# Host safety changes adapted from fixafail/Razor 5bc2047 (GPL-3.0-or-later). See CREDITS.md.
 import json
 import subprocess
 import sys
@@ -9,6 +10,22 @@ import frame_report
 
 
 class FrameTests(unittest.TestCase):
+    def test_integrity_totals_are_never_averaged_or_assumed_zero(self):
+        lines = [
+            "2026-01-01T00:00:00Z times between presents over 10 frames: median 19, 95th percentile 25, longest 40",
+            "50 fps, 20 ms/frame, 10 draws/frame; dropped per frame: 0",
+            "integrity: view_unheld_total=0 owned_no_upload_total=1",
+            "2026-01-01T00:00:01Z times between presents over 30 frames: median 19, 95th percentile 25, longest 40",
+            "50 fps, 20 ms/frame, 10 draws/frame; dropped per frame: 0",
+            "integrity: view_unheld_total=0 owned_no_upload_total=3 heap_upload_failed_total=1",
+        ]
+        result = frame_report.summarize(list(frame_report.windows(lines)))
+        self.assertEqual(result["owned_no_upload_total"], 3)
+        self.assertEqual(result["view_unheld_total"], 0)
+        self.assertEqual(result["heap_upload_failed_total"], 1)
+        self.assertEqual(result["coverage"]["heap_upload_failed_total"], 1)
+        self.assertIsNone(result["rt_build_clamped_total"])
+
     def test_weight_time_by_frames_and_keep_missing_zones_unknown(self):
         lines = [
             "2026-01-01T00:00:00Z times between presents over 10 frames: median 90, 95th percentile 120, longest 150",

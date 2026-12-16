@@ -1,3 +1,4 @@
+// Concurrency fixes adapted from fixafail/Razor c102dfc and skuza-oss/vodka (GPL-3.0-or-later).
 //! Host copies of memory the GPU owns outside the title's alias pool
 //! (`crate::shadow`'s owned copies), placed in heaps shared by many.
 //!
@@ -115,47 +116,62 @@ struct Slabs<H> {
 }
 
 impl<H: Clone> Slabs<H> {
-    /// A heap and an offset in it, never placed before, for a buffer of
-    /// `size` bytes, made by `make` if the last does not hold it; `None`
-    /// for a copy to commit on its own.
-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
-        if size == 0 || size > LARGEST {
-            return None;
-        }
-        let bytes = size.next_multiple_of(ALIGN);
-        let counts = self.counts;
-        if let Some(n) = self.now.as_mut()
-            && let Some((at, end)) = fit(n.next, bytes)
-        {
-            n.next = end;
-            counts.live.fetch_add(bytes, Relaxed);
-            let placed = Placed {
-                book: n.book.clone(),
-                bytes,
-            };
-            return Some((n.heap.clone(), at, placed));
-        }
-        // The last heap is let go here: the copies in it hold it.
-        self.now = None;
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
-            return None;
-        }
-        let heap = make()?;
-        counts.kept.fetch_add(HEAP, Relaxed);
-        let book = Arc::new(Book { counts });
-        let (at, end) = fit(0, bytes)?;
-        counts.live.fetch_add(bytes, Relaxed);
+    /// Tries to place `bytes` (already 64-KiB aligned, `<= LARGEST`) in the
+    /// current heap without allocating or dropping a heap while locked.
+    fn try_place_in_now(&mut self, bytes: u64) -> Option<(H, u64, Placed)> {
+        let n = self.now.as_mut()?;
+        let (at, end) = fit(n.next, bytes)?;
+        n.next = end;
+        self.counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
-            book: book.clone(),
+            book: n.book.clone(),
             bytes,
         };
-        self.now = Some(Now {
-            heap: heap.clone(),
-            next: end,
-            book,
-        });
-        Some((heap, at, placed))
+        Some((n.heap.clone(), at, placed))
     }
+
+}
+
+/// Reserve capacity under the lock, but never talk to D3D12 while holding
+/// it. The reservation counts even when a second thread gets here before
+/// CreateHeap returns. On failure or a lost race, Book releases it.
+fn place_outside_lock<H: Clone>(
+    slabs: &Mutex<Slabs<H>>,
+    size: u64,
+    make: impl FnOnce() -> Option<H>,
+) -> Option<(H, u64, Placed)> {
+    if size == 0 || size > LARGEST {
+        return None;
+    }
+    let bytes = size.next_multiple_of(ALIGN);
+    let (book, retired) = {
+        let mut s = slabs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(placed) = s.try_place_in_now(bytes) {
+            return Some(placed);
+        }
+        // Give back the accounting reference now. Drop the actual heap outside.
+        let retired = s.now.take().map(|old| old.heap);
+        let counts = s.counts;
+        let book = may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes).then(|| {
+            counts.kept.fetch_add(HEAP, Relaxed);
+            Arc::new(Book { counts })
+        });
+        (book, retired)
+    };
+    drop(retired);
+    let made = book.and_then(|book| make().map(|heap| (heap, book)));
+    let mut s = slabs.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(placed) = s.try_place_in_now(bytes) {
+        drop(s);
+        drop(made);
+        return Some(placed);
+    }
+    let (heap, book) = made?;
+    let old = s.now.replace(Now { heap, next: 0, book });
+    let placed = s.try_place_in_now(bytes);
+    drop(s);
+    drop(old);
+    placed
 }
 
 static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
@@ -167,10 +183,7 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
 /// `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    SLABS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .place(size, make)
+    place_outside_lock(&SLABS, size, make)
 }
 
 fn make() -> Option<ID3D12Heap> {
@@ -236,23 +249,20 @@ mod tests {
     #[test]
     fn copies_and_heaps_are_counted_until_let_go() {
         let c = counts();
-        let mut slabs = Slabs::<u32> {
-            counts: c,
-            now: None,
-        };
-        let a = slabs.place(1, || Some(1)).unwrap();
-        let b = slabs.place(ALIGN + 1, || unreachable!()).unwrap();
+        let slabs = Mutex::new(Slabs::<u32> { counts: c, now: None });
+        let a = place_outside_lock(&slabs, 1, || Some(1)).unwrap();
+        let b = place_outside_lock(&slabs, ALIGN + 1, || unreachable!()).unwrap();
         assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, ALIGN));
         assert_eq!(
             (c.live.load(Relaxed), c.kept.load(Relaxed)),
             (3 * ALIGN, HEAP)
         );
-        assert!(slabs.place(LARGEST + 1, || unreachable!()).is_none());
+        assert!(place_outside_lock(&slabs, LARGEST + 1, || unreachable!()).is_none());
         drop((a, b));
         assert_eq!(c.live.load(Relaxed), 0);
         // The heap placed in now is still kept.
         assert_eq!(c.kept.load(Relaxed), HEAP);
-        slabs.now = None;
+        slabs.into_inner().unwrap().now = None;
         assert_eq!(c.kept.load(Relaxed), 0);
     }
 
@@ -263,16 +273,13 @@ mod tests {
     /// and the bytes of copies alive and of heaps kept at the end.
     fn churn(life: impl Fn(u32) -> Option<u32>) -> (u32, u32, u64, u64) {
         let c = counts();
-        let mut slabs = Slabs::<u32> {
-            counts: c,
-            now: None,
-        };
+        let slabs = Mutex::new(Slabs::<u32> { counts: c, now: None });
         let mut alive: std::collections::BTreeMap<u32, Vec<Placed>> = Default::default();
         let mut forever = Vec::new();
         let (mut placed, mut committed, mut most) = (0, 0, 0);
         for n in 0..200_000u32 {
             alive.remove(&n);
-            match slabs.place(ALIGN, || Some(n)) {
+            match place_outside_lock(&slabs, ALIGN, || Some(n)) {
                 Some((_, _, p)) => {
                     placed += 1;
                     match life(n) {
@@ -324,5 +331,73 @@ mod tests {
             placed > 0 && committed > 0,
             "placed {placed} committed {committed}"
         );
+    }
+
+    #[test]
+    fn in_progress_growth_reserves_space_and_a_failed_creation_refunds_it() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs::<u32> { counts: c, now: None });
+        c.kept.store(SLACK - HEAP, Relaxed);
+        let failed = place_outside_lock(&slabs, ALIGN, || {
+            assert_eq!(c.kept.load(Relaxed), SLACK);
+            assert!(place_outside_lock(&slabs, ALIGN, || panic!("over budget")).is_none());
+            None
+        });
+        assert!(failed.is_none());
+        assert_eq!(c.kept.load(Relaxed), SLACK - HEAP);
+        assert_eq!(c.live.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn heap_creation_and_drop_run_outside_slabs_mutex() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Barrier;
+
+        #[derive(Clone)]
+        struct GuardedHeap {
+            id: u32,
+            lock: Arc<Mutex<Slabs<GuardedHeap>>>,
+            dropped_unlocked: Arc<AtomicBool>,
+        }
+        impl Drop for GuardedHeap {
+            fn drop(&mut self) {
+                if self.lock.try_lock().is_ok() {
+                    self.dropped_unlocked.store(true, Relaxed);
+                }
+            }
+        }
+
+        let c = counts();
+        let slabs = Arc::new(Mutex::new(Slabs::<GuardedHeap> { counts: c, now: None }));
+        let dropped_unlocked = Arc::new(AtomicBool::new(false));
+        let in_make = Arc::new(Barrier::new(2));
+        let done_race = Arc::new(Barrier::new(2));
+
+        let s1 = slabs.clone();
+        let d1 = dropped_unlocked.clone();
+        let m1 = in_make.clone();
+        let r1 = done_race.clone();
+        let t1 = std::thread::spawn(move || {
+            place_outside_lock(&s1, ALIGN, || {
+                m1.wait();
+                r1.wait();
+                Some(GuardedHeap { id: 99, lock: s1.clone(), dropped_unlocked: d1 })
+            })
+        });
+
+        in_make.wait();
+        // While t1 is inside `make`, the mutex MUST be unlocked so another thread can install a heap.
+        let win = place_outside_lock(&slabs, ALIGN, || {
+            Some(GuardedHeap { id: 7, lock: slabs.clone(), dropped_unlocked: Arc::new(AtomicBool::new(false)) })
+        })
+        .expect("racing thread places");
+        assert_eq!(win.0.id, 7);
+        done_race.wait();
+
+        let got = t1.join().unwrap().expect("t1 places into winning heap");
+        assert_eq!(got.0.id, 7);
+        let retired = slabs.lock().unwrap().now.take();
+        drop(retired);
+        assert!(dropped_unlocked.load(Relaxed), "spare heap must be dropped outside mutex");
     }
 }

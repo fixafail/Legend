@@ -1,3 +1,4 @@
+// Host safety changes adapted from fixafail/Razor 5bc2047 (GPL-3.0-or-later). See CREDITS.md.
 //! Buffer objects of the write-combined and coherent heaps that the CPU
 //! writes and the GPU only reads ("uploaded").
 //!
@@ -949,12 +950,14 @@ pub(crate) enum Closed {
     Sent,
     /// No copy yet: its first use reads title memory.
     BeforeUse,
+    /// Copy exists, but upload staging memory could not be allocated.
+    NoUpload,
 }
 
 /// A close of a write lock on `object` was handled.
 pub(crate) fn closed(object: &Object, how: Closed) {
     match how {
-        Closed::Sent => {}
+        Closed::Sent | Closed::NoUpload => {}
         Closed::BeforeUse => {
             add(CLOSES_BEFORE_USE, 1);
             #[cfg(feature = "diagnostics")]

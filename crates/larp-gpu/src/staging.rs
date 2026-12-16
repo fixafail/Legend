@@ -1,3 +1,4 @@
+// Host safety changes adapted from fixafail/Razor 5bc2047 (GPL-3.0-or-later). See CREDITS.md.
 //! Upload memory for bytes the CPU sends to buffers in the card's memory.
 //! A user cuts a piece of `n` bytes, writes the bytes into it, and queues a
 //! copy out of it; the submission that takes the copy marks the piece taken
@@ -256,11 +257,31 @@ fn allocate_staging<T>(
 }
 
 impl Want {
+    fn bytes(&self) -> u64 {
+        if self.own { self.len.max(1) } else { ARENA }
+    }
+
+    /// A close must capture the bytes now, before the caller reuses them.
+    /// If a whole arena fails under memory pressure, retry just this piece
+    /// as a dedicated upload buffer, still outside any lock.
+    /// Adapted from `skuza-oss/vodka` (GPL-3.0-or-later).
+    pub(crate) fn make_for_close(self) -> Option<Made> {
+        self.make_for_close_with(Self::make)
+    }
+
+    fn make_for_close_with<T>(self, mut make: impl FnMut(Self) -> Option<T>) -> Option<T> {
+        if self.own {
+            return make(self);
+        }
+        let dedicated = Self { own: true, ..self };
+        make(self).or_else(|| make(dedicated))
+    }
+
     /// Makes it on the host, with no lock of the user's held (the host's
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
-        let bytes = if self.own { self.len } else { ARENA };
+        let bytes = self.bytes();
         let (buffer, data) = allocate_staging(
             crate::host::on_wine(),
             || crate::cardmem::may_place(bytes),
@@ -287,6 +308,33 @@ pub(crate) struct Made {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn make_for_close_falls_back_to_dedicated_piece_when_arena_fails() {
+        const SMALL: u64 = 4099;
+        const LARGE: u64 = ARENA_PIECE_MOST + 1;
+        for (len, succeeds_on, expected) in [
+            (0, Some(2), &[(false, ARENA), (true, 1)][..]),
+            (SMALL, Some(1), &[(false, ARENA)][..]),
+            (SMALL, Some(2), &[(false, ARENA), (true, SMALL)][..]),
+            (SMALL, None, &[(false, ARENA), (true, SMALL)][..]),
+            (LARGE, Some(1), &[(true, LARGE)][..]),
+        ] {
+            let want = Want {
+                own: len > ARENA_PIECE_MOST,
+                len,
+                name: "test",
+                made: |_, _| {},
+            };
+            let mut attempts = Vec::new();
+            let made = want.make_for_close_with(|request| {
+                attempts.push((request.own, request.bytes()));
+                (Some(attempts.len()) == succeeds_on).then_some(request.bytes())
+            });
+            assert_eq!(attempts, expected);
+            assert_eq!(made, succeeds_on.map(|i| expected[i - 1].1));
+        }
+    }
 
     #[test]
     fn a_spare_waits_for_every_piece_and_its_last_submission() {
@@ -355,6 +403,22 @@ mod tests {
         assert_eq!(got, Some("upload"));
         assert!(!budget_called, "native Windows path must not query the Wine budget gate");
         assert!(!card_called, "native Windows path must not try card-mapped allocation");
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 upload buffers"]
+    fn dedicated_fallback_keeps_the_entire_payload_in_this_cut() {
+        let mut staging = Staging::new("test fallback", |_, _| {});
+        for n in [1, 15, 16, 17, 4099, ARENA_PIECE_MOST] {
+            let want = Want { len: n, own: false, name: "test fallback", made: |_, _| {} };
+            let made = want.make_for_close_with(|req| if req.own { req.make() } else { None }).unwrap();
+            let cut = staging.cut_with(n, made).ok().unwrap();
+            assert!(cut.arena.is_none());
+            assert_eq!(cut.offset, 0);
+            // SAFETY: this test holds the live, mapped dedicated allocation of exactly n bytes.
+            assert_eq!(unsafe { cut.buffer.GetDesc() }.Width, n);
+        }
+        assert!(staging.arenas.is_empty());
     }
 
     #[test]

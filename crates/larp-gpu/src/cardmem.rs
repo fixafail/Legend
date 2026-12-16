@@ -1,3 +1,4 @@
+// Concurrency fixes adapted from fixafail/Razor c102dfc and skuza-oss/vodka (GPL-3.0-or-later).
 //! The card's memory as one budget for the whole layer: what the system
 //! allows, what the layer aims to stay under, and what each pool may be
 //! asked to give up for it.
@@ -150,24 +151,22 @@ struct Look {
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    /// Bytes reserved via [`may_place`] since the last `video_memory()` refresh,
+    /// kept under [`LOOK`] so check-and-reserve is strictly atomic (`RZ-SAF-06`/`K19`).
+    placed_since: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look {
+    frame: 0,
+    at: None,
+    figures: None,
+    heaps: 0,
+    placed_since: 0,
+});
 
-/// The figures of this frame and the streamed textures' heaps' bytes at the
-/// look that gave them; the system is asked at the first call of a frame
-/// (and after [`HELD`] where none begins). `None`: the system reports none,
-/// or no host is made yet (the frame line's telemetry asks too, and must
-/// not make one).
-fn look() -> (Option<Figures>, u64) {
-    // Before the look is kept: a later caller with a host gets its own.
-    let Some(host) = crate::host::host_if_initialized() else {
-        return (None, 0);
-    };
-    let frame = crate::frame::current();
-    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+fn refresh_look_locked(l: &mut Look, host: &crate::host::Host, frame: u64) {
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+        return;
     }
     let asked = ASKED.load(Relaxed);
     l.figures = host.video_memory().map(|[system, used, ..]| Figures {
@@ -176,12 +175,23 @@ fn look() -> (Option<Figures>, u64) {
         used,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    PLACED_SINCE.store(0, Relaxed);
+    l.placed_since = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
+}
+
+/// First call per frame (or after HELD while loading). Do not initialize
+/// a host just for telemetry.
+fn look() -> (Option<Figures>, u64) {
+    // Before the look is kept: a later caller with a host gets its own.
+    let Some(host) = crate::host::host_if_initialized() else {
+        return (None, 0);
+    };
+    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look_locked(&mut l, host, crate::frame::current());
     (l.figures, l.heaps)
 }
 
@@ -515,19 +525,31 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
     f.used + grown + bytes <= f.target()
 }
 
+fn reserve_placed_in(l: &mut Look, bytes: u64) -> bool {
+    let Some(f) = l.figures else { return true };
+    let limit = f.budget / 10 * 8;
+    let next = f.used.saturating_add(l.placed_since).saturating_add(bytes);
+    if next <= limit {
+        l.placed_since = l.placed_since.saturating_add(bytes);
+        true
+    } else {
+        false
+    }
+}
+
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
 /// under four fifths of the budget. Copies are made as the world loads,
 /// before its textures and targets are on the card: the fifth is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
-/// counted with the use: a load makes many copies between two looks.
+/// reserved atomically under [`LOOK`] so concurrent callers cannot overshoot.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
-    }
-    may
+    let Some(host) = crate::host::host_if_initialized() else {
+        return true;
+    };
+    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look_locked(&mut l, host, crate::frame::current());
+    reserve_placed_in(&mut l, bytes)
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -604,9 +626,6 @@ fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
 /// 16 GB card reports ~14.5 to 15.2 GiB, so 12 GiB covers 8–12 GB cards
 /// without affecting 16+ GB cards.
 pub(crate) const SHARE_UNDER: u64 = 12 << 30;
-
-/// The bytes [`may_place`] allowed since the last look at the system.
-static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
@@ -694,6 +713,51 @@ mod tests {
     use std::ffi::OsStr;
 
     use super::*;
+
+    #[test]
+    fn may_place_reserves_atomically_without_overshooting_budget() {
+        let mut l = Look {
+            frame: 1,
+            at: None,
+            figures: Some(Figures {
+                budget: 1000,
+                system: 1000,
+                used: 500,
+            }),
+            heaps: 0,
+            placed_since: 0,
+        };
+        // Limit is 80% of 1000 = 800 -> 300 bytes of headroom.
+        assert!(reserve_placed_in(&mut l, 200));
+        assert_eq!(l.placed_since, 200);
+        assert!(!reserve_placed_in(&mut l, 150), "must reject overshoot");
+        assert_eq!(l.placed_since, 200);
+        assert!(reserve_placed_in(&mut l, 100));
+        assert_eq!(l.placed_since, 300);
+        assert!(!reserve_placed_in(&mut l, 1));
+    }
+
+    #[test]
+    fn reservations_share_one_budget_even_with_parallel_callers() {
+        let sample = Mutex::new(Look {
+            frame: 1,
+            at: None,
+            figures: Some(Figures { budget: 1000, system: 1000, used: 500 }),
+            heaps: 0,
+            placed_since: 0,
+        });
+        let winners = std::thread::scope(|scope| {
+            let callers: Vec<_> = (0..12)
+                .map(|_| scope.spawn(|| reserve_placed_in(&mut sample.lock().unwrap(), 60)))
+                .collect();
+            callers.into_iter().map(|t| t.join().unwrap()).filter(|&ok| ok).count()
+        });
+        assert_eq!(winners, 5);
+        let mut sample = sample.into_inner().unwrap();
+        assert_eq!(sample.placed_since, 300);
+        assert!(!reserve_placed_in(&mut sample, u64::MAX));
+        assert_eq!(sample.placed_since, 300);
+    }
 
     #[test]
     fn alias_pool_shares_on_8_to_12_gb_budgets_only() {

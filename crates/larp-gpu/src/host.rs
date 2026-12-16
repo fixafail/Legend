@@ -1,3 +1,4 @@
+// Host safety changes adapted from fixafail/Razor 5bc2047 (GPL-3.0-or-later). See CREDITS.md.
 // Placed mip visibility adapted from RicerBoy/DropItLikeItsHot 3cce948 and
 // NoneNameDev/SomeRandomGame 82d9a95 (GPL-3.0-or-later). See CREDITS.md.
 //! The host GPU: one D3D12 device, two queues (`crate::queues`: the title's
@@ -8,7 +9,7 @@
 //! in the timing run every submission is waited for, so CPU and GPU never
 //! overlap there.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Devices::Display::{
@@ -558,6 +559,23 @@ pub(crate) fn submissions() -> (u64, u64) {
 /// A list of ours sent ahead of a submission, open, and the lease of the
 /// allocator it records from (`crate::allocators`).
 type Small = (crate::allocators::Lease, ID3D12GraphicsCommandList);
+
+fn required_submission(
+    closed: windows::core::Result<()>,
+    list: &ID3D12GraphicsCommandList,
+    what: &str,
+) -> ID3D12CommandList {
+    closed
+        .and_then(|()| list.cast())
+        .unwrap_or_else(|e| fail(format_args!("could not finish {what} ({e})")))
+}
+
+static VIEW_UNHELD_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Count an unheld view observed at the title visibility boundary.
+pub fn note_view_unheld() {
+    VIEW_UNHELD_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
 
 /// The graphics queue's lists of the layer's sends ([`Host::small_list`]:
 /// readback objects' bytes up to their copies, [`Host::small_send`]; the
@@ -8447,25 +8465,25 @@ impl Host {
         }
     }
 
-    /// A list of ours with the title's wait for earlier work as
-    /// `crate::barriers::sync_wait` records it, for a title list submitted
-    /// again with no reset since ([`Repeat`]): one of the small lists, kept
-    /// until submission `number` has finished, so that no list is sent
-    /// again while it may be on the card. `None` where no list could be
-    /// had, the wait not be recorded or the list not be closed.
-    fn sync_list(&self, number: u64, compute: bool) -> Option<ID3D12CommandList> {
-        let (lease, list) = self.small_list_for(compute)?;
+    /// Do not consume a barrier or drain pending work until its recording
+    /// list exists. Retry a failed pool reset with a freshly created list
+    /// of the same queue type. A second failure cannot be hidden by
+    /// continuing with a list that depends on the missing work.
+    fn required_small(&self, compute: bool) -> Small {
+        self.small_list_for(compute).unwrap_or_else(|| {
+            crate::allocators::create(crate::queues::allocator_kind(compute), &self.device)
+                .unwrap_or_else(|e| fail(format_args!("could not allocate a required submission list ({e})")))
+        })
+    }
+
+    /// Replay the title's wait for earlier work on a repeated list.
+    fn sync_list(&self, number: u64, compute: bool) -> ID3D12CommandList {
+        let (lease, list) = self.required_small(compute);
         crate::cardzones::layer(&list, false, "layer: title's waits for earlier work, recorded again");
-        let recorded = crate::barriers::sync_on(&list).is_ok();
-        // (A list not sent is not closed for the card's times: they are
-        // not read.)
-        if recorded {
-            crate::cardzones::layer_close(&list);
-        }
-        // SAFETY: an open list of ours; closed also where nothing was
-        // recorded, as a list kept is.
-        let closed = unsafe { list.Close() }.is_ok();
-        let out = if recorded && closed { list.cast().ok() } else { None };
+        crate::barriers::sync_on(&list).unwrap_or_else(|e| fail(format_args!("could not record a repeat wait ({e})")));
+        crate::cardzones::layer_close(&list);
+        // SAFETY: this is our open list, with its allocator still leased.
+        let out = required_submission(unsafe { list.Close() }, &list, "repeat wait");
         keep_small_for(compute, number, (lease, list), Vec::new());
         out
     }
@@ -8473,22 +8491,21 @@ impl Host {
     /// Flushes dirty 4-KiB pages of VRAM-mirrored descriptor tables (`SLOT_STRIDES` /
     /// `SLOT_SHIFTS`) onto the graphics queue ahead of a compute-queue submission so
     /// [`Host::sends_signal`] orders compute lists behind the copy.
-    fn flush_table_mirrors_on_graphics(
-        &self,
-        number: u64,
-        tables: &[(ID3D12Resource, ID3D12Resource, Vec<(u64, u64)>)],
-    ) {
+    fn flush_table_mirrors_on_graphics(&self, number: u64) {
+        let (lease, list) = self.required_small(false);
+        let tables = crate::descriptor::host::take_dirty_mirrors();
         if tables.is_empty() {
+            // SAFETY: closing an unused open command list before returning it to the pool.
+            if unsafe { list.Close() }.is_ok() {
+                keep_small(number, (lease, list), Vec::new());
+            }
             return;
         }
-        let Some((lease, list)) = self.small_list() else {
-            return;
-        };
         crate::cardzones::layer(&list, true, "layer: descriptor table mirrors");
         // SAFETY: an open direct list and live upload/default table buffers.
         let recorded = unsafe {
             let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(tables.len());
-            for (upload, default, spans) in tables {
+            for (upload, default, spans) in &tables {
                 for &(offset, len) in spans {
                     list.CopyBufferRegion(default, offset, upload, offset, len);
                 }
@@ -8504,29 +8521,17 @@ impl Host {
             crate::cardzones::layer_close(&list);
             list.Close()
         };
-        if recorded.is_ok()
-            && let Ok(cl) = list.cast::<ID3D12CommandList>()
-        {
-            self.graphics_send(crate::queues::SEND_COPIES, |_| true);
-            // SAFETY: a closed direct command list on our graphics queue.
-            self.with_queue(crate::queues::GRAPHICS, |q| unsafe { q.ExecuteCommandLists(&[Some(cl)]) });
-            self.card_sent(crate::queues::GRAPHICS);
-            for (upload, default, _) in tables {
-                retire_release(0, (upload.clone(), default.clone()));
-            }
+        let cl = required_submission(recorded, &list, "descriptor table mirrors");
+        self.graphics_send(crate::queues::SEND_COPIES, |_| true);
+        // SAFETY: a closed direct command list on our graphics queue.
+        self.with_queue(crate::queues::GRAPHICS, |q| unsafe { q.ExecuteCommandLists(&[Some(cl)]) });
+        self.card_sent(crate::queues::GRAPHICS);
+        for (upload, default, _) in tables {
+            retire_release(0, (upload, default));
         }
         keep_small(number, (lease, list), Vec::new());
     }
 
-    /// Records a single submission-wide prelude list before `runs[0]` that:
-    /// 1. Mirrors disjoint non-`card_fills` spans `[0..used) \ card_fills` of
-    ///    VRAM-mirrored scratch chunks (`UPLOAD -> DEFAULT`),
-    /// 2. Executes all GPU-order `card_fills` across `runs` behind resource-scoped
-    ///    UAV barriers on their distinct source shadow buffers,
-    /// 3. Mirrors dirty 4-KiB pages of VRAM-mirrored `SLOT_STRIDES` / `SLOT_SHIFTS`
-    ///    tables (inline on `GRAPHICS`, or ordered via `graphics_send` on `COMPUTE`),
-    /// 4. Transitions every touched `DEFAULT` / `GPU_UPLOAD` destination buffer from
-    ///    `COPY_DEST -> GENERIC_READ` in one batched `ResourceBarrier`.
     /// Records coalesced enhanced barriers onto one pooled small command list.
     fn small_barrier_list(
         &self,
@@ -8539,21 +8544,27 @@ impl Host {
             return None;
         }
         let is_compute = queue == crate::queues::COMPUTE && crate::queues::async_compute();
-        let (lease, list) = self.small_list_for(is_compute)?;
+        let (lease, list) = self.required_small(is_compute);
         let recorded = (|| -> windows::core::Result<()> {
             let list7: ID3D12GraphicsCommandList7 = list.cast()?;
             crate::barriers::record_raw(&list7, globals, textures);
             // SAFETY: open pooled command list.
             unsafe { list.Close() }
         })();
-        if let Err(e) = recorded {
-            fail(format_args!("a coalesced barrier list did not record ({e})"));
-        }
-        let out = list.cast().ok();
+        let out = Some(required_submission(recorded, &list, "coalesced barriers"));
         keep_small_for(is_compute, number, (lease, list), Vec::new());
         out
     }
 
+    /// Records a single submission-wide prelude list before `runs[0]` that:
+    /// 1. Mirrors disjoint non-`card_fills` spans `[0..used) \ card_fills` of
+    ///    VRAM-mirrored scratch chunks (`UPLOAD -> DEFAULT`),
+    /// 2. Executes all GPU-order `card_fills` across `runs` behind resource-scoped
+    ///    UAV barriers on their distinct source shadow buffers,
+    /// 3. Mirrors dirty 4-KiB pages of VRAM-mirrored `SLOT_STRIDES` / `SLOT_SHIFTS`
+    ///    tables (inline on `GRAPHICS`, or ordered via `graphics_send` on `COMPUTE`),
+    /// 4. Transitions every touched `DEFAULT` / `GPU_UPLOAD` destination buffer from
+    ///    `COPY_DEST -> GENERIC_READ` in one batched `ResourceBarrier`.
     fn submission_prelude(
         &self,
         number: u64,
@@ -8564,41 +8575,32 @@ impl Host {
         will_run: bool,
         leading_barriers: (&[crate::barriers::Global], &[crate::barriers::Texture]),
     ) -> (Option<ID3D12CommandList>, bool) {
-        let mut fills = Vec::new();
-        for list in runs {
-            list.take_card_fills(&mut fills);
-        }
         if !will_run {
+            let mut discarded = Vec::new();
+            for list in runs {
+                list.take_card_fills(&mut discarded);
+            }
             return (None, false);
         }
-        noted
-            .read
-            .extend(fills.iter().map(|(_, _, shadow, _, _)| std::sync::Arc::as_ptr(shadow) as usize));
+        let any_fills = runs.iter().any(|list| list.has_card_fills());
         let mut mirrored_chunks = Vec::new();
         for list in runs {
             if !list.released() {
                 list.mirrored_chunks(&mut mirrored_chunks);
             }
         }
-        let dirty_tables = crate::descriptor::host::take_dirty_mirrors();
-        let mut inline_table_needs_sends_at = false;
-        let inline_tables = if dirty_tables.is_empty() {
-            Vec::new()
+        let any_dirty_tables = crate::descriptor::host::has_dirty_mirrors();
+        let wants_inline_tables = if !any_dirty_tables {
+            false
         } else if queue == crate::queues::COMPUTE {
-            self.flush_table_mirrors_on_graphics(number, &dirty_tables);
-            Vec::new()
+            self.flush_table_mirrors_on_graphics(number);
+            false
         } else {
-            // Order inline table mirrors behind in-flight COMPUTE without setting
-            // `sends_made` prematurely before `sub_prelude` is actually executed.
-            if self.has_flights(crate::queues::COMPUTE, floor) {
-                self.graphics_wait_compute(crate::queues::SEND_COPIES, |_| true);
-            }
-            inline_table_needs_sends_at = true;
-            dirty_tables
+            true
         };
         if mirrored_chunks.is_empty()
-            && fills.is_empty()
-            && inline_tables.is_empty()
+            && !any_fills
+            && !wants_inline_tables
             && leading_barriers.0.is_empty()
             && leading_barriers.1.is_empty()
         {
@@ -8606,9 +8608,43 @@ impl Host {
         }
         let _zone = larp_tracy::zone!("submission prelude");
         let is_compute = queue == crate::queues::COMPUTE && crate::queues::async_compute();
-        let Some((lease, list)) = self.small_list_for(is_compute) else {
-            return (None, false);
+        // Acquire the prelude command list BEFORE draining fills or dirty
+        // table mirrors so a list allocation failure cannot drop work (F8).
+        let (lease, list) = self.required_small(is_compute);
+        let mut fills = Vec::new();
+        for run in runs {
+            run.take_card_fills(&mut fills);
+        }
+        noted
+            .read
+            .extend(fills.iter().map(|(_, _, shadow, _, _)| std::sync::Arc::as_ptr(shadow) as usize));
+        let mut inline_table_needs_sends_at = false;
+        let inline_tables = if wants_inline_tables {
+            let dirty = crate::descriptor::host::take_dirty_mirrors();
+            if !dirty.is_empty() {
+                // Order inline table mirrors behind in-flight COMPUTE without setting
+                // `sends_made` prematurely before `sub_prelude` is actually executed.
+                if self.has_flights(crate::queues::COMPUTE, floor) {
+                    self.graphics_wait_compute(crate::queues::SEND_COPIES, |_| true);
+                }
+                inline_table_needs_sends_at = true;
+            }
+            dirty
+        } else {
+            Vec::new()
         };
+        if mirrored_chunks.is_empty()
+            && fills.is_empty()
+            && inline_tables.is_empty()
+            && leading_barriers.0.is_empty()
+            && leading_barriers.1.is_empty()
+        {
+            // SAFETY: closing an unused open command list before returning it to the pool.
+            if unsafe { list.Close() }.is_ok() {
+                keep_small_for(is_compute, number, (lease, list), Vec::new());
+            }
+            return (None, false);
+        }
         let mut held_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(fills.len());
         // SAFETY: an open direct command list and live upload/default/shadow buffers.
         let recorded = unsafe {
@@ -8678,21 +8714,18 @@ impl Host {
             }
             // 5. Coalesced leading barriers from barrier-only title lists before `runs[0]`.
             if !leading_barriers.0.is_empty() || !leading_barriers.1.is_empty() {
-                if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
-                    crate::barriers::record_raw(&list7, leading_barriers.0, leading_barriers.1);
-                }
+                let list7 = list
+                    .cast::<ID3D12GraphicsCommandList7>()
+                    .unwrap_or_else(|e| fail(format_args!("could not record leading barriers ({e})")));
+                crate::barriers::record_raw(&list7, leading_barriers.0, leading_barriers.1);
             }
             crate::cardzones::layer_close(&list);
             crate::cardzones::layers_before(0, queue);
             list.Close()
         };
-        if let Err(e) = recorded {
-            fail(format_args!("a submission prelude did not record ({e})"));
-        }
-        let out = list.cast().ok();
-        let needs_sends = inline_table_needs_sends_at && out.is_some();
+        let out = Some(required_submission(recorded, &list, "submission prelude"));
         keep_small_for(is_compute, number, (lease, list), held_shadows);
-        (out, needs_sends)
+        (out, inline_table_needs_sends_at)
     }
 
     /// Ahead of submission `number`'s lists, and of the card's other copies
@@ -12194,12 +12227,10 @@ impl Host {
                 if let Some(tail) = open_tail.take() {
                     tail.finish_close();
                 }
-                if let Some(sync) = self.sync_list(
+                lists.push(Some(self.sync_list(
                     this_submission,
                     queue == crate::queues::COMPUTE && crate::queues::async_compute(),
-                ) {
-                    lists.push(Some(sync));
-                }
+                )));
             }
             crate::cardzones::layers_before(i, queue);
             // A list given back with nothing recorded since (that of a
@@ -14256,7 +14287,12 @@ impl HostList {
         }
     }
 
-    /// Drains any GPU-order `card_fills` queued for this list into `out`.
+    /// Tests for pending fills without taking their resources.
+    fn has_card_fills(&self) -> bool {
+        !self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Transfers pending fills to the prelude recorder.
     fn take_card_fills(
         &self,
         out: &mut Vec<(ID3D12Resource, u64, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
@@ -16811,6 +16847,14 @@ impl Meter {
             crate::reflex::line();
             crate::cardzones::report();
             window_peaks_line(peaks_us, prep_sub_peaks_us, extra_peaks_us, catchup_pairs);
+            tracing::info!(
+                "  integrity: view_unheld_total={} rt_build_clamped_total={} owned_no_upload_total={} \
+                 heap_upload_failed_total={}",
+                VIEW_UNHELD_TOTAL.load(Ordering::Relaxed),
+                crate::rt::build_clamped_total(),
+                crate::shadow::owned_no_upload_total(),
+                crate::heapfeed::upload_failed_total(),
+            );
             crate::descriptor::fill_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();

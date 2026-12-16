@@ -1,3 +1,4 @@
+// Host safety changes adapted from fixafail/Razor 5bc2047 (GPL-3.0-or-later). See CREDITS.md.
 //! Host copies of title buffers (decision 0007, step 3 and "Copies of title
 //! memory"). Title buffers are title memory, which the host GPU cannot
 //! read, so a buffer a draw uses gets a persistent host buffer of its size
@@ -3994,8 +3995,11 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
     };
     match shadow {
         Some(shadow) => {
-            owned_upload(&shadow, Upload::Written);
-            crate::bufobj::Closed::Sent
+            if owned_upload(&shadow, Upload::Written) {
+                crate::bufobj::Closed::Sent
+            } else {
+                crate::bufobj::Closed::NoUpload
+            }
         }
         None => crate::bufobj::Closed::BeforeUse,
     }
@@ -4004,8 +4008,8 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
 /// The taken buffer at `start` (`crate::wcheap`) closed a write lock: the
 /// whole buffer goes up from title memory to its copy, ordered before the
 /// next submission ([`owned_sends`]), or when the copy is made if it is not
-/// yet. Some(true) if it went up now, Some(false) if it waits for the copy,
-/// None if no taken buffer is registered there.
+/// yet. Some(true) if it went up now, Some(false) if it waits for the copy
+/// (or upload memory was unavailable), None if no taken buffer is registered there.
 pub(crate) fn taken_written(start: u64) -> Option<bool> {
     // Its copy made, as at most closes: found with the table left as it is.
     let made = buffers()
@@ -4014,8 +4018,7 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
         .find(|e| e.taken)
         .and_then(|e| e.shadow.clone().filter(|s| s.taken));
     if let Some(shadow) = made {
-        owned_upload(&shadow, Upload::Written);
-        return Some(true);
+        return Some(owned_upload(&shadow, Upload::Written));
     }
     let shadow = {
         let mut map = buffers_mut();
@@ -4028,8 +4031,7 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
             }
         }
     };
-    owned_upload(&shadow, Upload::Written);
-    Some(true)
+    Some(owned_upload(&shadow, Upload::Written))
 }
 
 /// The readback object at `start` (`crate::copyback`) holds a CPU write
@@ -4050,8 +4052,7 @@ pub(crate) fn readback_written(start: u64) -> bool {
             }
         }
     };
-    owned_upload(&shadow, Upload::Readback);
-    true
+    owned_upload(&shadow, Upload::Readback)
 }
 
 /// The taken buffer at `start` is released (`crate::wcheap`): out of the
@@ -4227,7 +4228,7 @@ fn first_sends(
 /// `Host::small_send`). Per-`Shadow` `upload_lock` preserves strict same-buffer
 /// monotonicity while `read_title` runs completely outside global [`OWNED_SENDS`]
 /// so recording threads and `BUFFERS.write()` never convoy on multi-MB copies (F3).
-fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+fn owned_upload(shadow: &Arc<Shadow>, why: Upload) -> bool {
     let _per_shadow = shadow.upload_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut made: Option<crate::staging::Made> = None;
     let (piece, ticket) = loop {
@@ -4242,11 +4243,11 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
             Err(want) => {
                 drop(sends);
                 drop(made.take());
-                match want.make() {
+                match want.make_for_close() {
                     Some(m) => made = Some(m),
                     None => {
                         no_upload(shadow);
-                        return;
+                        return false;
                     }
                 }
             }
@@ -4256,11 +4257,21 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     drop(_per_shadow);
     // (Made for another length: dropped unlocked.)
     drop(made);
+    true
+}
+
+/// Monotonic count of owned/taken buffer uploads dropped because no upload
+/// memory could be allocated (exposed in the integrity line, `RZ-SAF-02`/`F3`).
+static OWNED_NO_UPLOAD_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn owned_no_upload_total() -> u64 {
+    OWNED_NO_UPLOAD_TOTAL.load(Ordering::Relaxed)
 }
 
 /// No upload memory could be made for the copy `shadow`'s upload: its bytes
 /// did not go up (counted; said once).
 fn no_upload(shadow: &Shadow) {
+    OWNED_NO_UPLOAD_TOTAL.fetch_add(1, Ordering::Relaxed);
     if shadow.uploaded.is_some() {
         crate::bufobj::no_upload();
     } else if OWNED_UPLOADS[4].fetch_add(1, Ordering::Relaxed) == 0 {
@@ -5006,7 +5017,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                         drop(copy_upload_lock);
                         drop(map);
                         drop(upload.take());
-                        match want.make() {
+                        match want.make_for_close() {
                             Some(made) => upload = Some(made),
                             None => no_memory = true,
                         }
