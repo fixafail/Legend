@@ -144,3 +144,8 @@ List tracking, view publication and table reuse adapt
 (GPL-3.0-or-later). Legend compares the resolved table contents, keeps
 draw-only fast paths separate from writes and publishes each recent
 texture read as one atomic key.
+
+Bounded submission draws on
+[fixafail/Razor 25234ff](https://github.com/fixafail/Razor/commit/25234ff)
+(GPL-3.0-or-later). Legend keeps signals on the calling thread after
+handing off earlier lists. Midframe generation uses inline submission.

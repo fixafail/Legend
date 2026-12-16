@@ -1,3 +1,4 @@
+// Ordered submission adapted from fixafail/Razor 25234ff (GPL-3.0-or-later). See CREDITS.md.
 //! Frame generation between the title's presented frames, by one of two
 //! generators: NVIDIA's DLSS frame generation, or AMD's FSR frame
 //! generation ([`crate::fsrfg`]). How many frames are generated to each of
@@ -1408,7 +1409,7 @@ static MIDFRAME_TARGET: AtomicUsize = AtomicUsize::new(0);
 /// (`LARP_FG_MIDFRAME`: `1` enables anywhere, `0` disables anywhere;
 /// unset defaults to on under Wine/Proton where drivers such as RADV expose a
 /// single graphics queue, and off on native Windows).
-fn midframe_on() -> bool {
+pub(crate) fn midframe_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var("LARP_FG_MIDFRAME").ok().as_deref().map(str::trim) {
         Some("1") => true,

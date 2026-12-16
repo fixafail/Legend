@@ -1,3 +1,4 @@
+// Ordered submission adapted from fixafail/Razor 25234ff (GPL-3.0-or-later). See CREDITS.md.
 //! Command queues. Submitted lists run on the host GPU and are waited for,
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -322,7 +323,7 @@ fn submit_cut(this: This, lists: &[This]) {
         let q = crate::queues::for_kind(queue(this).kind);
         if !crate::host::sendprep::execute(host, &lists[..first], q) {
             let (taken, order) = crate::list::detach(&lists[..first]);
-            host.execute_late(taken, order, q, [0; 2]);
+            crate::submitahead::enqueue_run(host, taken, order, q, [0; 2], Vec::new(), false);
         }
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
@@ -525,10 +526,6 @@ fn drain_held_with(mut on_pix: impl FnMut(&Queue, PixOp)) -> Option<(usize, Pict
                                 }
                             }
                         }
-                        // Diagnostics: the fed heap's check names the
-                        // lists a released part (`crate::heapfeed::Released`).
-                        #[cfg(feature = "diagnostics")]
-                        let _released = crate::heapfeed::Released::part();
                         #[cfg(feature = "diagnostics")]
                         crate::capture::op(q, || {
                             format!(
@@ -536,21 +533,26 @@ fn drain_held_with(mut on_pix: impl FnMut(&Queue, PixOp)) -> Option<(usize, Pict
                                 order.len()
                             )
                         });
-                        if crate::host::late()
-                            && let Some(host) = crate::host::host()
-                        {
+                        if crate::host::late() && let Some(host) = crate::host::host() {
                             // Not waited for: the host keeps the lists
-                            // until they are settled.
+                            // until they are settled. Enqueued in FIFO order on
+                            // `larp-submit-ahead` (`ABOVE_NORMAL +1`).
                             // SAFETY: a live queue, as above.
                             let kind = unsafe { (*(q as *const Queue)).kind };
-                            host.execute_late_split(
+                            crate::submitahead::enqueue_run(
+                                host,
                                 lists,
                                 order,
                                 crate::queues::for_kind(kind),
                                 after,
-                                &split_after,
+                                split_after,
+                                true,
                             );
                         } else {
+                            // Diagnostics: the fed heap's check names the
+                            // lists a released part (`crate::heapfeed::Released`).
+                            #[cfg(feature = "diagnostics")]
+                            let _released = crate::heapfeed::Released::part();
                             let _ = after;
                             let ran = {
                                 let runs: Vec<&crate::host::HostList> =
@@ -927,6 +929,7 @@ fn pix_op_from(marker: crate::pix::DecodedMarker) -> PixOp {
 }
 
 fn emit_pix_op(q: &Queue, op: PixOp) {
+    crate::submitahead::drain();
     let Some(host) = crate::host::host() else {
         return;
     };
@@ -1028,8 +1031,8 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
         return S_OK;
     }
-    // Behind the submissions sent to the card and not waited for: the
-    // fence is set when they are settled.
+    // Behind any submissions queued on `larp-submit-ahead`, then behind
+    // flights in the air: the fence is set only once they are settled.
     if crate::host::late_signal(fence, value) {
         return S_OK;
     }
@@ -1311,6 +1314,7 @@ extern "system" fn present(
 }
 
 fn present_now(picture: &Picture) {
+    crate::submitahead::drain();
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]

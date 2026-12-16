@@ -1,3 +1,4 @@
+// Ordered submission adapted from fixafail/Razor 25234ff (GPL-3.0-or-later). See CREDITS.md.
 // Recording hot paths adapted from fixafail/Razor 15420c0 (GPL-3.0-or-later). See CREDITS.md.
 // Card constant pool adapted from fixafail/Razor d61a4e9 (GPL-3.0-or-later).
 // Table packing and copy accounting adapted from fixafail/Razor 47dacdd (GPL-3.0-or-later).
@@ -7489,6 +7490,7 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
 /// air, if there are any, and is set when they are settled. Whether it
 /// did; if not the caller sets the fence now.
 pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
+    crate::submitahead::drain();
     if !late() {
         return false;
     }
@@ -7588,6 +7590,7 @@ mod late_signal_tests {
 /// width), they are settled and memory is asked again. If it is met: per
 /// host queue (`crate::queues`) the fence value it waits behind (0: none).
 pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
+    crate::submitahead::drain();
     let (address, bytes) = wait.place();
     {
         let line = line();
@@ -7642,6 +7645,7 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
 /// Settles the flights in the air, if any ([`Host::settle`]), for reason
 /// `why` (one of the `WHY_` places). Not from inside a submission.
 pub(crate) fn settle_now(why: usize) {
+    crate::submitahead::drain();
     if !late() {
         return;
     }
@@ -11291,6 +11295,7 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
+        crate::submitahead::drain();
         let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
     }
 
@@ -12014,6 +12019,7 @@ impl Host {
     /// list and does not reset it before the submission whose number comes
     /// back has finished ([`FINISHED`]).
     fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> u64 {
+        crate::submitahead::drain();
         late_threads();
         self.sweep(true);
         let active = enter_submit_guard();
