@@ -1,3 +1,4 @@
+// Adapted from fixafail/Razor 882a65e and 4684b4b, skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
 // Host safety changes adapted from fixafail/Razor 5bc2047 (GPL-3.0-or-later). See CREDITS.md.
 //! Host copies of title buffers (decision 0007, step 3 and "Copies of title
 //! memory"). Title buffers are title memory, which the host GPU cannot
@@ -2347,6 +2348,15 @@ impl Shadow {
     /// their bytes too, and the layer's readers read them there.
     pub(crate) fn owned(&self) -> bool {
         self.owned && self.uploaded.is_none() && !self.fed
+    }
+
+    /// Whether `self.buffer` was created in the D3D12 Enhanced Barriers model
+    /// (`CreateCommittedResource3` / `CreatePlacedResource2` with
+    /// `D3D12_BARRIER_LAYOUT_UNDEFINED`, i.e. [`Host::owned_title_buffer`]).
+    /// Legacy-created buffers must never be mixed with Enhanced `D3D12_BUFFER_BARRIER`
+    /// while promoted out of `D3D12_RESOURCE_STATE_COMMON`.
+    pub(crate) fn enhanced_barriers(&self) -> bool {
+        self.owned() && !self.pieces
     }
 
     /// The title's graphics heap fed (`crate::heapfeed`): a buffer in the

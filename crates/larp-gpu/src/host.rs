@@ -1,3 +1,4 @@
+// Adapted from fixafail/Razor 882a65e and 4684b4b, skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
 // Memory management adapted from fixafail/Razor 20084a9 (GPL-3.0-or-later). See CREDITS.md.
 // Mip scheduling adapted from fixafail/Razor 10112c7 and skuza-oss/vodka (GPL-3.0-or-later).
 // Ordered submission adapted from fixafail/Razor 25234ff (GPL-3.0-or-later). See CREDITS.md.
@@ -4585,7 +4586,7 @@ fn take_card_const_slab(host: &Host, size: u64) -> Option<ID3D12Resource> {
     {
         return Some(slab);
     }
-    let buffer = host.uav_buffer(Pool::Bind, size)?;
+    let buffer = host.enhanced_buffer(Pool::Bind, size, None)?;
     name(&buffer, || "list constants on the card".into());
     Some(buffer)
 }
@@ -8898,20 +8899,28 @@ impl Host {
                 touch_dst(default);
             }
             // 2. GPU-order `card_fills` (`shadow.buffer -> chunk`) behind resource-scoped
-            //    UAV barriers on their distinct source shadow buffers.
+            //    barriers matching each source shadow's barrier creation model.
             if !fills.is_empty() {
                 FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
                 let mut uavs: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
-                let mut uav_ptrs: Vec<*mut std::ffi::c_void> = Vec::new();
+                let mut enhanced_srcs: Vec<&ID3D12Resource> = Vec::new();
+                let mut seen_ptrs: Vec<*mut std::ffi::c_void> = Vec::new();
                 for (_, _, shadow, _, _) in &fills {
                     let raw = shadow.buffer.as_raw();
-                    if !uav_ptrs.contains(&raw) {
-                        uav_ptrs.push(raw);
-                        uavs.push(uav_barrier_for(&shadow.buffer));
+                    if !seen_ptrs.contains(&raw) {
+                        seen_ptrs.push(raw);
+                        if shadow.enhanced_barriers() {
+                            enhanced_srcs.push(&shadow.buffer);
+                        } else {
+                            uavs.push(uav_barrier_for(&shadow.buffer));
+                        }
                     }
                 }
                 if !uavs.is_empty() {
                     list.ResourceBarrier(&uavs);
+                }
+                if !enhanced_srcs.is_empty() {
+                    crate::barriers::prelude_copy_before(&list, is_compute, &enhanced_srcs);
                 }
                 for (chunk, at, shadow, from, len) in &fills {
                     list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
@@ -14540,33 +14549,16 @@ impl HostList {
         self.mark_dirty(DIRTY_CARD_CONSTANTS);
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         let (buffer, at, was_readable) = c.alloc(host, room)?;
-        // Read as a constant buffer (a root view) and through a raw view (a
-        // table's constants): omit PIXEL_SHADER_RESOURCE on COMPUTE lists.
-        let constants = if self.compute {
-            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-        } else {
-            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
-        };
-        // SAFETY: an open list; both buffers are live and the ranges inside
-        // them (checked above).
+        let source = shadow.enhanced_barriers().then_some(&shadow.buffer);
+        // SAFETY: both resources outlive this open list and the ranges were checked above.
         unsafe {
-            // What shaders of this list wrote to the source shadow copy before, first,
-            // batched with the destination copy-dest transition when already readable.
-            let mut before = [D3D12_RESOURCE_BARRIER::default(), D3D12_RESOURCE_BARRIER::default()];
-            let mut count = 0usize;
-            if was_readable {
-                before[count] = transition(&buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST);
-                count += 1;
-            }
-            before[count] = uav_barrier_for(&shadow.buffer);
-            count += 1;
             self.note_gpu_work();
-            self.list.ResourceBarrier(&before[..count]);
+            if source.is_none() {
+                self.list.ResourceBarrier(&[uav_barrier_for(&shadow.buffer)]);
+            }
+            crate::barriers::card_copy_before(self, source, &buffer, was_readable);
             self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
-            self.list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+            crate::barriers::card_copy_after(self, source, &buffer);
             c.readable = true;
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
                 std::ptr::from_ref(shadow) as usize,
@@ -20447,6 +20439,15 @@ impl Host {
         size: u64,
         placement: Option<(&ID3D12Heap, u64)>,
     ) -> Option<ID3D12Resource> {
+        self.enhanced_buffer(Pool::Copies, size, placement)
+    }
+
+    fn enhanced_buffer(
+        &self,
+        pool: Pool,
+        size: u64,
+        placement: Option<(&ID3D12Heap, u64)>,
+    ) -> Option<ID3D12Resource> {
         let device = self.device.cast::<ID3D12Device10>().ok()?;
         let desc = D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -20480,7 +20481,7 @@ impl Host {
                     &mut buffer,
                 ).map(|()| {
                     if let Some(buffer) = &buffer {
-                        crate::hostmem::committed(Pool::Copies, &heap, buffer);
+                        crate::hostmem::committed(pool, &heap, buffer);
                         crate::residency::set_resource(&self.device, buffer, crate::residency::Priority::Elevated);
                         note_buffer("unordered access", buffer, size);
                     }
@@ -20490,7 +20491,8 @@ impl Host {
         match made {
             Ok(()) => buffer,
             Err(error) => {
-                tracing::warn!(%error, size, placed = placement.is_some(), "host buffers: no GPU-owned title buffer");
+                note_device_removed_err("host::enhanced_buffer", &error);
+                tracing::warn!(%error, size, placed = placement.is_some(), "host buffers: no enhanced buffer");
                 None
             }
         }

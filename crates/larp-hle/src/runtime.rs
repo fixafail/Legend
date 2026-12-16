@@ -1,3 +1,4 @@
+// Adapted from fixafail/Razor 882a65e and 4684b4b, skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
 //! Process-wide state the implementations need.
 
 use std::path::{Path, PathBuf};
@@ -191,32 +192,77 @@ pub fn title() -> Title {
         .unwrap_or_default()
 }
 
-/// Gives the process the console's millisecond timers. Titles pace
-/// themselves with short waits (the title's audio mixer sleeps
-/// about 4 ms per 5.3 ms block) and cannot tune the timer on the console;
-/// a desktop process waits in 15.6 ms ticks unless it asks for finer ones,
-/// and Windows 11 drops that request while the window is hidden unless the
-/// process opts out. Process-wide, for the whole run.
+/// Gives the process the console's millisecond timers and opts the process out
+/// of Windows 11 EcoQoS execution-speed throttling. Titles pace themselves with
+/// short waits (the title's audio mixer sleeps about 4 ms per 5.3 ms block) and
+/// desktop processes drop to 15.6 ms ticks or EcoQoS throttling when occluded
+/// unless opted out. Process-wide, for the whole run (adapted from
+/// `skuza-oss/vodka` `24c529a` + `4d323f0`, GPL-3.0-or-later).
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
+
+    configure_throttling(set_power_throttling);
+    // SAFETY: process-wide timer resolution request.
+    unsafe {
+        timeBeginPeriod(1);
+    }
+}
+
+fn configure_throttling(mut apply: impl FnMut(u32) -> bool) {
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED as SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION as TIMER,
+    };
+    if !apply(SPEED | TIMER) {
+        // If the combined update is rejected (e.g. older Windows 10 build),
+        // apply each opt-out independently so the 1 ms mixer timer opt-out is
+        // never dropped silently.
+        apply(SPEED);
+        apply(TIMER);
+    }
+}
+
+fn set_power_throttling(mask: u32) -> bool {
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-        ProcessPowerThrottling, SetProcessInformation,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
     };
     let keep = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        ControlMask: mask,
         StateMask: 0,
     };
     // SAFETY: plain process settings; `keep` outlives the call.
-    unsafe {
+    let ok = unsafe {
         SetProcessInformation(
             GetCurrentProcess(),
             ProcessPowerThrottling,
             (&raw const keep).cast(),
             size_of_val(&keep) as u32,
-        );
-        timeBeginPeriod(1);
+        )
+    };
+    if ok == 0 {
+        let error = std::io::Error::last_os_error();
+        tracing::debug!(mask, %error, "could not set process power throttling");
     }
+    ok != 0
+}
+
+#[cfg(test)]
+#[test]
+fn ecoqos_opt_out_falls_back_independently_to_preserve_timers() {
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED as SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION as TIMER,
+    };
+    let masks = |success| {
+        let mut calls = Vec::new();
+        configure_throttling(|mask| {
+            calls.push(mask);
+            success
+        });
+        calls
+    };
+    assert_eq!(masks(true), [SPEED | TIMER]);
+    assert_eq!(masks(false), [SPEED | TIMER, SPEED, TIMER]);
 }

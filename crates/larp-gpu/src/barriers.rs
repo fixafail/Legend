@@ -1,3 +1,4 @@
+// Adapted from fixafail/Razor 882a65e and 4684b4b, skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
 // Enhanced barriers adapted from fixafail/Razor e409b7c, skuza-oss/vodka and OceanDrive (GPL-3.0-or-later).
 //! The title's barrier groups and the layer's own waits on host lists.
 //!
@@ -82,8 +83,9 @@
 //! the frame dump's ops file, and the diagnostics report counts them.
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL,
+    D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER,
+    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -110,11 +112,13 @@ pub(crate) const SYNC_COPY: u32 = 0x200;
 const SYNC_RESOLVE: u32 = 0x400;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+const SYNC_CLEAR_UAV: u32 = 0x8000;
 const SYNC_SPLIT: u32 = 0x8000_0000;
 /// `D3D12_TEXTURE_BARRIER_FLAG_DISCARD`.
 const BARRIER_FLAG_DISCARD: u32 = 0x1;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
+const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
 const ACCESS_RENDER_TARGET: u32 = 0x8;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
@@ -1500,6 +1504,187 @@ fn transition_runs(textures: &[Texture]) -> std::borrow::Cow<'_, [Texture]> {
         runs.push(next);
     }
     Cow::Owned(runs)
+}
+
+/// `D3D12_BUFFER_BARRIER` in the layout `ID3D12GraphicsCommandList7::Barrier` reads.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Buffer {
+    sync: [u32; 2],
+    access: [u32; 2],
+    resource: *mut core::ffi::c_void,
+    offset: u64,
+    size: u64,
+}
+
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<Buffer>() == size_of::<D3D12_BUFFER_BARRIER>());
+    assert!(align_of::<Buffer>() == align_of::<D3D12_BUFFER_BARRIER>());
+    assert!(offset_of!(Buffer, sync) == offset_of!(D3D12_BUFFER_BARRIER, SyncBefore));
+    assert!(offset_of!(Buffer, access) == offset_of!(D3D12_BUFFER_BARRIER, AccessBefore));
+    assert!(offset_of!(Buffer, resource) == offset_of!(D3D12_BUFFER_BARRIER, pResource));
+    assert!(offset_of!(Buffer, offset) == offset_of!(D3D12_BUFFER_BARRIER, Offset));
+    assert!(offset_of!(Buffer, size) == offset_of!(D3D12_BUFFER_BARRIER, Size));
+};
+
+fn record_buffers(list: &ID3D12GraphicsCommandList7, barriers: &[Buffer]) {
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: barriers.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: barriers.as_ptr().cast() },
+    };
+    // SAFETY: `Buffer` matches `D3D12_BUFFER_BARRIER` (asserted above). Callers
+    // hold the referenced resources and the slice alive across this call on an
+    // open command list.
+    unsafe { list.Barrier(&[group]) };
+}
+
+fn card_copy_barriers_before(
+    compute: bool,
+    src: Option<*mut core::ffi::c_void>,
+    dst: *mut core::ffi::c_void,
+    dst_was_readable: bool,
+) -> ([Buffer; 2], usize) {
+    let shader_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
+    // Graphics root/table descriptors use DATA_STATIC_WHILE_SET_AT_EXECUTE, which
+    // requires SYNC_DRAW on direct lists in addition to shader/compute stages.
+    let dst_read_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_DRAW | SYNC_ALL_SHADING };
+    // Scope source waits strictly to GPU buffer writers (UAV shaders, ClearUAV,
+    // prior copies) — never SYNC_ALL / ACCESS_COMMON, which drains graphics
+    // RTV/DSV/OM/RT stages and flushes all caches on every snapshot copy.
+    let writer_sync = shader_sync | SYNC_CLEAR_UAV | SYNC_COPY;
+    let writer_access = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
+    let mut barriers = [Buffer {
+        sync: [0, 0],
+        access: [0, 0],
+        resource: std::ptr::null_mut(),
+        offset: 0,
+        size: u64::MAX,
+    }; 2];
+    let mut count = 0;
+    if dst_was_readable {
+        barriers[count] = Buffer {
+            sync: [dst_read_sync, SYNC_COPY],
+            access: [ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST],
+            resource: dst,
+            offset: 0,
+            size: u64::MAX,
+        };
+        count += 1;
+    }
+    if let Some(src) = src {
+        barriers[count] = Buffer {
+            sync: [writer_sync, SYNC_COPY],
+            access: [writer_access, ACCESS_COPY_SOURCE],
+            resource: src,
+            offset: 0,
+            size: u64::MAX,
+        };
+        count += 1;
+    }
+    (barriers, count)
+}
+
+fn card_copy_barriers_after(
+    compute: bool,
+    src: Option<*mut core::ffi::c_void>,
+    dst: *mut core::ffi::c_void,
+) -> ([Buffer; 2], usize) {
+    let shader_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
+    let dst_read_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_DRAW | SYNC_ALL_SHADING };
+    // CopyBufferRegion only reads `src`; only subsequent GPU buffer writes need
+    // WAR ordering after `SYNC_COPY`, never a full-GPU SYNC_ALL / ACCESS_COMMON stall.
+    let writer_sync = shader_sync | SYNC_CLEAR_UAV | SYNC_COPY;
+    let writer_access = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
+    let mut barriers = [Buffer {
+        sync: [SYNC_COPY, dst_read_sync],
+        access: [ACCESS_COPY_DEST, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE],
+        resource: dst,
+        offset: 0,
+        size: u64::MAX,
+    }; 2];
+    let mut count = 1;
+    if let Some(src) = src {
+        barriers[count] = Buffer {
+            sync: [SYNC_COPY, writer_sync],
+            access: [ACCESS_COPY_SOURCE, writer_access],
+            resource: src,
+            offset: 0,
+            size: u64::MAX,
+        };
+        count += 1;
+    }
+    (barriers, count)
+}
+
+/// Scoped enhanced buffer barriers before copying a GPU shadow into the list's
+/// private `card_constants` slab (`HostList::card_constants_at`, adapted from
+/// `skuza-oss/vodka` `7e11294`, GPL-3.0-or-later).
+///
+/// Legacy `D3D12_RESOURCE_BARRIER_TYPE_UAV` only synchronizes UAV <-> UAV and
+/// does not establish `SYNC_COPY` / `ACCESS_COPY_SOURCE` visibility after a
+/// compute UAV write or ClearUAV.
+pub(crate) fn card_copy_before(
+    list: &HostList,
+    src: Option<&ID3D12Resource>,
+    dst: &ID3D12Resource,
+    dst_was_readable: bool,
+) {
+    let (barriers, count) = card_copy_barriers_before(
+        list.is_compute(),
+        src.map(Interface::as_raw),
+        dst.as_raw(),
+        dst_was_readable,
+    );
+    if count > 0 {
+        record_buffers(list.cmd7(), &barriers[..count]);
+    }
+}
+
+/// Scoped enhanced buffer barriers after copying into the list's private
+/// `card_constants` slab: makes the slab readable as a CBV/SRV and orders
+/// subsequent GPU buffer writes to `src` after `SYNC_COPY` (WAR).
+pub(crate) fn card_copy_after(
+    list: &HostList,
+    src: Option<&ID3D12Resource>,
+    dst: &ID3D12Resource,
+) {
+    let (barriers, count) = card_copy_barriers_after(
+        list.is_compute(),
+        src.map(Interface::as_raw),
+        dst.as_raw(),
+    );
+    record_buffers(list.cmd7(), &barriers[..count]);
+}
+
+/// Scoped enhanced buffer barriers before `CopyBufferRegion` in a submission
+/// prelude for Enhanced-created source shadows (`Shadow::enhanced_barriers()`).
+pub(crate) fn prelude_copy_before(
+    list: &ID3D12GraphicsCommandList,
+    compute: bool,
+    sources: &[&ID3D12Resource],
+) {
+    if sources.is_empty() {
+        return;
+    }
+    let list7 = list.cast::<ID3D12GraphicsCommandList7>().unwrap_or_else(|e| {
+        crate::host::fail(format_args!("required prelude buffer barriers are unavailable ({e})"))
+    });
+    let shader_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
+    let writer_sync = shader_sync | SYNC_CLEAR_UAV | SYNC_COPY;
+    let writer_access = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
+    let barriers: Vec<Buffer> = sources
+        .iter()
+        .map(|src| Buffer {
+            sync: [writer_sync, SYNC_COPY],
+            access: [writer_access, ACCESS_COPY_SOURCE],
+            resource: src.as_raw(),
+            offset: 0,
+            size: u64::MAX,
+        })
+        .collect();
+    record_buffers(&list7, &barriers);
 }
 
 /// Public wrapper around [`record`] for flushing/coalescing buffered barriers.
@@ -2888,4 +3073,69 @@ mod tests {
         let whole = [make(0, 0), Texture { sub: WHOLE, ..make(1, 0) }];
         assert_eq!(transition_runs(&whole).len(), 2);
     }
+
+    #[test]
+    fn card_copy_barriers_scope_raw_and_war_without_sync_all_or_common() {
+        let src = 0x1000usize as *mut core::ffi::c_void;
+        let dst = 0x2000usize as *mut core::ffi::c_void;
+
+        // Direct list, first copy into slab (dst_was_readable = false): only src RAW barrier.
+        let (before_direct_first, n) = card_copy_barriers_before(false, Some(src), dst, false);
+        assert_eq!(n, 1);
+        assert_eq!(before_direct_first[0].resource, src);
+        assert_eq!(before_direct_first[0].sync, [SYNC_ALL_SHADING | SYNC_CLEAR_UAV | SYNC_COPY, SYNC_COPY]);
+        assert_eq!(before_direct_first[0].access, [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE]);
+
+        // Direct list, reuse readable slab: dst + src barriers; dst includes SYNC_DRAW.
+        let (before_direct, n) = card_copy_barriers_before(false, Some(src), dst, true);
+        assert_eq!(n, 2);
+        assert_eq!(before_direct[0].resource, dst);
+        assert_eq!(before_direct[0].sync, [SYNC_DRAW | SYNC_ALL_SHADING, SYNC_COPY]);
+        assert_eq!(before_direct[0].access, [ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST]);
+
+        // Direct list after: dst readable + src WAR barrier.
+        let (after_direct, n) = card_copy_barriers_after(false, Some(src), dst);
+        assert_eq!(n, 2);
+        assert_eq!(after_direct[0].sync, [SYNC_COPY, SYNC_DRAW | SYNC_ALL_SHADING]);
+        assert_eq!(after_direct[1].resource, src);
+        assert_eq!(after_direct[1].sync, [SYNC_COPY, SYNC_ALL_SHADING | SYNC_CLEAR_UAV | SYNC_COPY]);
+        assert_eq!(after_direct[1].access, [ACCESS_COPY_SOURCE, ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST]);
+
+        // Compute list: strictly omits SYNC_DRAW and SYNC_ALL_SHADING (uses SYNC_COMPUTE_SHADING).
+        let (before_compute, n) = card_copy_barriers_before(true, Some(src), dst, true);
+        assert_eq!(n, 2);
+        assert_eq!(before_compute[0].sync, [SYNC_COMPUTE_SHADING, SYNC_COPY]);
+        assert_eq!(before_compute[1].sync, [SYNC_COMPUTE_SHADING | SYNC_CLEAR_UAV | SYNC_COPY, SYNC_COPY]);
+        let (after_compute, n) = card_copy_barriers_after(true, Some(src), dst);
+        assert_eq!(n, 2);
+        assert_eq!(after_compute[0].sync, [SYNC_COPY, SYNC_COMPUTE_SHADING]);
+        assert_eq!(after_compute[1].sync, [SYNC_COPY, SYNC_COMPUTE_SHADING | SYNC_CLEAR_UAV | SYNC_COPY]);
+
+        // Legacy-created src passes `src = None`: only enhanced dst barriers are emitted.
+        let (before_dst_only_first, n) = card_copy_barriers_before(false, None, dst, false);
+        assert_eq!(n, 0);
+        let _ = before_dst_only_first;
+        let (before_dst_only_reuse, n) = card_copy_barriers_before(false, None, dst, true);
+        assert_eq!(n, 1);
+        assert_eq!(before_dst_only_reuse[0].resource, dst);
+        let (after_dst_only, n) = card_copy_barriers_after(false, None, dst);
+        assert_eq!(n, 1);
+        assert_eq!(after_dst_only[0].resource, dst);
+
+        // Never emit SYNC_ALL or ACCESS_COMMON on any card-copy barrier.
+        for b in before_direct
+            .iter()
+            .chain(after_direct.iter())
+            .chain(before_compute.iter())
+            .chain(after_compute.iter())
+        {
+            assert_eq!(b.sync[0] & SYNC_ALL, 0);
+            assert_eq!(b.sync[1] & SYNC_ALL, 0);
+            assert_ne!(b.access[0], ACCESS_COMMON);
+            assert_ne!(b.access[1], ACCESS_COMMON);
+        }
+    }
 }
+
+#[cfg(test)]
+mod card_copy_test;

@@ -1,10 +1,13 @@
+// Adapted from fixafail/Razor 882a65e and 4684b4b, skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{Sender, channel};
 use std::time::Duration;
 
 #[derive(Debug, PartialEq)]
 enum Step {
-    Slept { spins: u32, duration: Duration },
+    Yielded { spins: u32 },
+    Parked { spins: u32 },
     Copied,
 }
 
@@ -30,12 +33,19 @@ pub(super) fn spin_loop() {
     SPINS.set(SPINS.get().saturating_add(1));
 }
 
-pub(super) fn sleep(duration: Duration) {
-    std::thread::sleep(duration);
-    pause_at(Step::Slept {
-        spins: SPINS.replace(0),
-        duration,
+pub(super) fn yield_now() {
+    std::thread::yield_now();
+    pause_at(Step::Yielded {
+        spins: SPINS.get().saturating_add(1),
     });
+    SPINS.set(SPINS.get().saturating_add(1));
+}
+
+pub(super) fn wait_for_writer(stripe: &AtomicU64, observed: u64) {
+    pause_at(Step::Parked {
+        spins: SPINS.replace(0),
+    });
+    super::wait_for_writer(stripe, observed);
 }
 
 pub(super) fn read_words<const N: usize>(handle: u64) -> [u32; N] {
@@ -45,7 +55,7 @@ pub(super) fn read_words<const N: usize>(handle: u64) -> [u32; N] {
 }
 
 #[test]
-fn contended_reader_retries_until_the_record_is_published() {
+fn contended_reader_yields_parks_on_address_and_retries_until_published() {
     #[repr(align(32))]
     struct Slot([u32; 8]);
     let mut slot = Slot([0; 8]);
@@ -70,14 +80,14 @@ fn contended_reader_retries_until_the_record_is_published() {
         });
 
         let (step, resume) = next();
-        assert_eq!(
-            step,
-            Step::Slept {
-                spins: super::READ_SPINS,
-                duration: Duration::from_millis(1)
-            }
-        );
-        // SAFETY: the reader is paused after sleeping. Finish the partial record.
+        assert_eq!(step, Step::Yielded { spins: super::READ_RECORD_YIELD });
+        drop(resume);
+
+        let (step, resume) = next();
+        assert_eq!(step, Step::Parked { spins: super::READ_RECORD_SPINS });
+        // SAFETY: the reader is paused right before parking in WaitOnAddress.
+        // Finish the partial record and release the stripe so WaitOnAddress
+        // returns immediately (or wakes via WakeByAddressAll).
         unsafe { record.write(first) };
         drop(writer);
         drop(resume);
@@ -97,4 +107,22 @@ fn contended_reader_retries_until_the_record_is_published() {
         drop(resume);
         assert_eq!(reader.join().unwrap(), last);
     });
+}
+
+#[test]
+fn the_last_writer_clears_the_park_bit_and_both_publish() {
+    use std::sync::atomic::Ordering;
+    static COUNTER: AtomicU64 = AtomicU64::new(super::STRIPE_PARKED | 2);
+    drop(super::Writing(&COUNTER));
+    assert_eq!(COUNTER.load(Ordering::Acquire), super::STRIPE_DONE | super::STRIPE_PARKED | 1);
+    drop(super::Writing(&COUNTER));
+    assert_eq!(COUNTER.load(Ordering::Acquire), 2 * super::STRIPE_DONE);
+}
+
+#[test]
+fn view_handles_2k_apart_use_distinct_stripes() {
+    for base in [0x10000, 0x7fff_ff10_0020, 0xe000_0000] {
+        assert!(!std::ptr::eq(super::stripe(base), super::stripe(base + 2048)));
+        assert!(std::ptr::eq(super::stripe(base), super::stripe(base + 16)));
+    }
 }
