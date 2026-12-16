@@ -1,3 +1,4 @@
+// Adapted from fixafail/Razor 3591259 + 4684b4b and skuza-oss/vodka v0.7.4–v0.7.5 (GPL-3.0-or-later).
 // Memory management adapted from fixafail/Razor 20084a9 (GPL-3.0-or-later). See CREDITS.md.
 //! Host buffers cut from heaps of ours, for the buffers a frame makes and
 //! lets go.
@@ -43,7 +44,7 @@
 //! buffer, and a [`Tiles`] only once no tile is mapped to it and no
 //! submission may use it.
 //!
-//! **The lock.** `POOLS` protects the table of heaps and their free pieces.
+//! **Locks.** Each pool kind protects its own heaps and free pieces.
 //! The driver call that makes a heap is made outside POOLS. The heap is
 //! installed under the lock afterwards, its number looked for again there
 //! ([`take`]). A heap is released after the lock is let go ([`put_back`]).
@@ -290,13 +291,13 @@ impl Pool {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; KINDS]> = Mutex::new([
-    Pool { heaps: Vec::new(), refusal: Refusal::new() },
-    Pool { heaps: Vec::new(), refusal: Refusal::new() },
-    Pool { heaps: Vec::new(), refusal: Refusal::new() },
-    Pool { heaps: Vec::new(), refusal: Refusal::new() },
-    Pool { heaps: Vec::new(), refusal: Refusal::new() },
-]);
+static POOLS: [Mutex<Pool>; KINDS] = [
+    Mutex::new(Pool { heaps: Vec::new(), refusal: Refusal::new() }),
+    Mutex::new(Pool { heaps: Vec::new(), refusal: Refusal::new() }),
+    Mutex::new(Pool { heaps: Vec::new(), refusal: Refusal::new() }),
+    Mutex::new(Pool { heaps: Vec::new(), refusal: Refusal::new() }),
+    Mutex::new(Pool { heaps: Vec::new(), refusal: Refusal::new() }),
+];
 
 /// Per-kind single-flight growth locks so concurrent misses on recording
 /// threads never race redundant 64/128 MiB `CreateHeap` calls into the driver.
@@ -308,8 +309,12 @@ static LOW_RAM: AtomicBool = AtomicBool::new(false);
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
-    POOLS.lock().unwrap_or_else(|e| e.into_inner())
+fn pool(kind: Kind) -> std::sync::MutexGuard<'static, Pool> {
+    pool_index(kind as usize)
+}
+
+fn pool_index(kind: usize) -> std::sync::MutexGuard<'static, Pool> {
+    POOLS[kind].lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Hysteresis for host RAM/commit pressure: triggers below 2 GiB headroom,
@@ -360,34 +365,31 @@ pub(crate) fn trim_idle_card_spare() {
         return;
     };
     let now = Instant::now();
-    let released = {
-        let mut pools = pools();
-        CARD_KINDS.map(|kind| {
-            let pool = &mut pools[kind as usize];
-            if pool.refusal_active(now) {
-                return (kind, None);
-            }
-            let spare = pool
-                .heaps
-                .iter_mut()
-                .find(|slot| {
-                    slot.as_ref().is_some_and(|h| {
-                        h.empty()
-                            && h.emptied_at
-                                .is_some_and(|t| now.saturating_duration_since(t) >= idle_dur)
-                    })
+    let released = CARD_KINDS.map(|kind| {
+        let mut pool = pool(kind);
+        if pool.refusal_active(now) {
+            return (kind, None);
+        }
+        let spare = pool
+            .heaps
+            .iter_mut()
+            .find(|slot| {
+                slot.as_ref().is_some_and(|h| {
+                    h.empty()
+                        && h.emptied_at
+                            .is_some_and(|t| now.saturating_duration_since(t) >= idle_dur)
                 })
-                .and_then(Option::take);
-            (kind, spare)
-        })
-    };
+            })
+            .and_then(Option::take);
+        (kind, spare)
+    });
     for (kind, spare) in released {
         if let Some(h) = spare {
             crate::hostmem::heap_of_pieces_gone(kind.place(), h.size);
             COUNT[3].fetch_add(1, Ordering::Relaxed);
             // Under VRAM pressure, release inline instead of deferring to reaper.
             drop(h);
-            pools()[kind as usize].clear_refusal();
+            pool(kind).clear_refusal();
         }
     }
 }
@@ -420,8 +422,7 @@ fn create_buffer_heap_with<T>(
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     // Some(None) = refusal cooldown active; None = miss, grow a heap.
     let available = || {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
+        let mut pool = pool(kind);
         let fullest = pool
             .heaps
             .iter()
@@ -488,8 +489,7 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         crate::host::note_device_removed_err("heaps::take(CreateHeap)", e);
     }
     let Some(heap) = made.ok().flatten() else {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
+        let mut pool = pool(kind);
         if pool.record_refusal(Instant::now()) {
             tracing::warn!(
                 kind = kind as usize,
@@ -514,8 +514,7 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         free: Free::first_taken(size, len),
         emptied_at: None,
     };
-    let mut pools = pools();
-    let pool = &mut pools[kind as usize];
+    let mut pool = pool(kind);
     pool.clear_refusal();
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
@@ -567,8 +566,7 @@ fn choose_empty_eviction(
 fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     let released = {
         let now = Instant::now();
-        let mut pools = pools();
-        let pool = &mut pools[kind];
+        let mut pool = pool_index(kind);
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
         if h.empty() {
@@ -604,7 +602,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
             crate::host::reap_now(size as usize, h);
         }
         // Memory is being returned to the host: lift any OOM cooldown immediately.
-        pools()[kind].clear_refusal();
+        pool_index(kind).clear_refusal();
     }
 }
 
@@ -806,7 +804,10 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
 /// For the line of `crate::made`: buffers placed and given back since the
 /// start, pieces lost, heaps held, heaps released since the start.
 pub(crate) fn counts() -> [u64; 5] {
-    let heaps = pools().iter().map(|p| p.heaps.iter().flatten().count() as u64).sum();
+    let heaps = POOLS
+        .iter()
+        .map(|p| p.lock().unwrap_or_else(|e| e.into_inner()).heaps.iter().flatten().count() as u64)
+        .sum();
     [
         COUNT[0].load(Ordering::Relaxed),
         COUNT[1].load(Ordering::Relaxed),
@@ -969,5 +970,15 @@ mod tests {
         assert!(!should_bypass_reaper(false, Some(Figures { used: f.target() - 1, ..f })));
         assert!(should_bypass_reaper(true, Some(Figures { used: 0, ..f })));
         assert!(should_bypass_reaper(false, Some(Figures { used: f.target(), ..f })));
+    }
+
+    #[test]
+    fn kinds_lock_independently() {
+        let kinds = [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::CardTilesFixed];
+        let guards: Vec<_> = kinds
+            .iter()
+            .map(|&kind| POOLS[kind as usize].try_lock().expect("independent pool mutex"))
+            .collect();
+        assert_eq!(guards.len(), KINDS);
     }
 }

@@ -5251,7 +5251,7 @@ struct Deferred {
     /// Host objects the list's commands name (pipelines, root signatures,
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
-    kept: Vec<windows::core::IUnknown>,
+    kept: Vec<ID3D12Object>,
     /// The objects of `kept`, by interface pointer: each is kept once
     /// however often the list's commands name it.
     kept_ids: FastSet<usize>,
@@ -15230,14 +15230,14 @@ impl HostList {
     }
 
     /// Keeps `object` alive until the list is reset.
-    pub(crate) fn keep(&self, object: &impl Interface) {
+    pub(crate) fn keep(&self, object: &ID3D12Object) {
         let mut deferred = self.deferred_mut();
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them.
-        if deferred.kept_ids.insert(object.as_raw() as usize)
-            && let Ok(object) = object.cast::<windows::core::IUnknown>()
-        {
-            deferred.kept.push(object);
+        // Retain a typed, free-threaded D3D12 reference. This infallible
+        // AddRef also keeps a closed list shareable across submitters.
+        if deferred.kept_ids.insert(object.as_raw() as usize) {
+            deferred.kept.push(object.clone());
         }
     }
 

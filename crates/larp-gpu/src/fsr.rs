@@ -461,7 +461,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         return ffx::ERROR;
     };
     let mut code = ffx::ERROR;
-    let Some(list) = crate::list::host_list(title_list) else {
+    let Some(list) = crate::list::recording_host(title_list) else {
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
     };
@@ -579,17 +579,17 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         crate::barriers::title_transition(title_list, named[i] as usize, u32::MAX, to, from);
     }
     if !post_common.is_empty() {
-        let list = crate::list::host_list(title_list).expect("upscaler continuation");
+        let list = crate::list::recording_host(title_list).expect("upscaler continuation");
         crate::barriers::record_raw(list.cmd7(), &[], &post_common);
     }
     if code == ffx::OK {
         // Input copies require the title layouts restored above. The
         // transitions may have moved recording to a new command list.
-        let list = crate::list::host_list(title_list).expect("upscaler input copies");
+        let list = crate::list::recording_host(title_list).expect("upscaler input copies");
         // The frame's depth, motion vectors and camera, for the frame
         // generated at its present.
         crate::dlssfg::dispatched(
-            list,
+            &list,
             title_list,
             &crate::dlssfg::Dispatched {
                 depth: named[1],
@@ -606,7 +606,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
             },
         );
-        crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
+        crate::cardzones::own(&list, crate::cardzones::AFTER_UPSCALER);
     }
     code
 }

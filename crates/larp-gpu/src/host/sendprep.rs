@@ -309,7 +309,7 @@ struct Plan {
     summaries: Vec<Summary>,
 }
 
-/// Fast zero-allocation lower-bound weight estimate so small submissions
+/// Quick lower-bound weight estimate so small submissions
 /// (~85%+ of calls) skip `FastSet`, `line()` cloning, and `Summary` allocations.
 fn quick_weight(lists: &[This], threshold: u64) -> u64 {
     use super::Step;
@@ -349,7 +349,7 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
         add(CUT_TWICE, 1);
         return Plan { bounds: vec![0, n], hosts: Vec::new(), summaries: Vec::new() };
     }
-    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
+    let hosts: Vec<Vec<std::sync::Arc<crate::list::HostLease>>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
     let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
     let (written, by_copy) = {
         let line = super::line();
@@ -359,7 +359,8 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
         .iter()
         .zip(&hosts)
         .map(|(&list, hosts)| {
-            let mut summary = summary(hosts, Some((&written, &by_copy)));
+            let refs: Vec<&super::HostList> = hosts.iter().map(|h| &***h).collect();
+            let mut summary = summary(&refs, Some((&written, &by_copy)));
             // Keep setup syncs in the first group because they order the whole
             // submission behind earlier work on the other queue.
             summary.run |= crate::list::has_setup_sync(list);

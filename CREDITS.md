@@ -188,3 +188,9 @@ with [4684b4b](https://github.com/fixafail/Razor/commit/4684b4b),
 skuza-oss/vodka v0.7.4–v0.7.5 and readmet3xt-lab/Beer-by-Foxhound b001b2f
 (GPL-3.0-or-later). Legend keeps the conflicting mip transfers ordered
 and suppresses tearing after fullscreen retry exhaustion.
+
+Per-kind heap locks, descriptor slot sets and command-list recording adapt
+[fixafail/Razor 3591259](https://github.com/fixafail/Razor/commit/3591259),
+[4684b4b](https://github.com/fixafail/Razor/commit/4684b4b), skuza-oss/vodka
+v0.7.4–v0.7.5 and larpcity/larp #888 and #6453 (GPL-3.0-or-later).
+Legend uses typed D3D12 lifetime holds and scopes open-list access too.

@@ -328,7 +328,7 @@ fn submit_cut(this: This, lists: &[This]) {
         let named: Vec<String> = lists
             .iter()
             .map(|&l| match crate::list::host_list(l) {
-                Some(h) => format!("{:#x}", std::ptr::from_ref(h) as usize),
+                Some(h) => format!("{:#x}", std::ptr::from_ref(&**h) as usize),
                 None => format!("title {l:?}"),
             })
             .collect();
@@ -348,10 +348,11 @@ fn submit_cut(this: This, lists: &[This]) {
             crate::submitahead::enqueue_run(host, taken, order, q, [0; 2], Vec::new(), false);
         }
     } else if first > 0 {
-        let now: Vec<_> = lists[..first]
+        let leases: Vec<_> = lists[..first]
             .iter()
             .flat_map(|&l| crate::list::host_lists_of(l))
             .collect();
+        let now: Vec<&crate::host::HostList> = leases.iter().map(|h| &***h).collect();
         host.execute(&now);
         // They have run: their descriptor tables' slots are free again, as
         // on the path without cuts ([`execute`]). This path replaced that
@@ -883,7 +884,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             let named: Vec<String> = lists
                 .iter()
                 .map(|&l| match crate::list::host_list(l) {
-                    Some(h) => format!("{:#x}", std::ptr::from_ref(h) as usize),
+                    Some(h) => format!("{:#x}", std::ptr::from_ref(&**h) as usize),
                     None => format!("title {l:?}"),
                 })
                 .collect();
@@ -892,10 +893,11 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         if kept {
             return;
         }
-        let host_lists: Vec<_> = lists
+        let leases: Vec<_> = lists
             .iter()
             .flat_map(|&l| crate::list::host_lists_of(l))
             .collect();
+        let host_lists: Vec<&crate::host::HostList> = leases.iter().map(|h| &***h).collect();
         host.execute(&host_lists);
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence

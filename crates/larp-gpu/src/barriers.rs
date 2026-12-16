@@ -1772,7 +1772,7 @@ pub(crate) fn title_groups(this: crate::object::This, count: u32, groups: *const
         read.widen();
         read.host_access();
         read.dedup_kept();
-        let Some(list) = crate::list::host_list(this) else { return false };
+        let Some(list) = crate::list::recording_host(this) else { return false };
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1789,7 +1789,7 @@ pub(crate) fn title_groups(this: crate::object::This, count: u32, groups: *const
             describe(count, groups, read, &recorded)
         });
         #[cfg(feature = "diagnostics")]
-        stated(list, read);
+        stated(&list, read);
         let is_compute = list.is_compute();
         let copy_out = |target: &HostList| {
             for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
@@ -1800,9 +1800,9 @@ pub(crate) fn title_groups(this: crate::object::This, count: u32, groups: *const
         // transition must be on the continuation, after the graphics draw.
         let list = if is_compute && read.twins.iter().any(|(into, _, twin, _)| !into && twin.plane.is_some()) {
             crate::list::bridge_planes(this, copy_out);
-            crate::list::host_list(this).expect("compute continuation")
+            crate::list::recording_host(this).expect("compute continuation")
         } else {
-            copy_out(list);
+            copy_out(&list);
             list
         };
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
@@ -1819,7 +1819,7 @@ pub(crate) fn title_groups(this: crate::object::This, count: u32, groups: *const
                 record(list.cmd7(), &read.kept, &read.textures);
             }
             #[cfg(feature = "diagnostics")]
-            recorded(list, stats::SITE_TITLE);
+            recorded(&list, stats::SITE_TITLE);
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);

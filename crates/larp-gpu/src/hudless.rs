@@ -194,7 +194,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
         list.cmd().ResourceBarrier(&[transition(&copy, D3D12_RESOURCE_STATE_COPY_DEST, REST_STATE)]);
     }
     crate::barriers::record_textures(list.cmd(), std::slice::from_ref(&back));
-    list.keep(&*copy);
+    list.keep(&copy);
     // Keep the `Arc` reference until the recording list has finished on the GPU
     // so `hudless_texture`'s `Arc::strong_count` check never recycles this slot early.
     list.hold(Box::new(Arc::clone(&copy)));
