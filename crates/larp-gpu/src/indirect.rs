@@ -98,6 +98,18 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint was;
             if (max(given.x, max(given.y, given.z)) > 65535u) {
                 InterlockedAdd(budget[7], 1u, was);
+#ifdef TRACE_U2
+                // The independent maxima in words 8 and 9 need not concern
+                // the same program. Keep up to nine complete records per
+                // list. The atomic above reserves a unique slot.
+                if (was < 9u) {
+                    uint start = 25u + 4u * was;
+                    budget[start] = count_offset;
+                    budget[start + 1u] = given.x;
+                    budget[start + 2u] = given.y;
+                    budget[start + 3u] = given.z;
+                }
+#endif
                 InterlockedMax(budget[9], count_offset, was);
             }
             InterlockedMax(budget[8], given.x, was);
@@ -681,7 +693,11 @@ const U2: [&str; 5] = [
 ];
 
 #[cfg(feature = "diagnostics")]
-pub(crate) const BUDGET_WORDS: usize = 10 + U2.len() * 3;
+const EVENT_START: usize = 10 + U2.len() * 3;
+#[cfg(feature = "diagnostics")]
+const EVENT_SLOTS: usize = 9;
+#[cfg(feature = "diagnostics")]
+pub(crate) const BUDGET_WORDS: usize = EVENT_START + 4 * EVENT_SLOTS;
 #[cfg(not(feature = "diagnostics"))]
 pub(crate) const BUDGET_WORDS: usize = 10;
 const _: () = assert!(BUDGET_WORDS * 4 <= 256);
@@ -695,6 +711,15 @@ fn check_flags(hash: &str) -> u32 {
 pub(crate) fn report_u2(read: impl Fn(usize) -> u32) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static COUNTS: [[AtomicU64; 3]; U2.len()] = [const { [const { AtomicU64::new(0) }; 3] }; U2.len()];
+    let events = read(7) as usize;
+    for i in 0..events.min(EVENT_SLOTS) {
+        let start = EVENT_START + i * 4;
+        let [tag, x, y, z] = [0, 1, 2, 3].map(|j| read(start + j));
+        tracing::debug!(prefix = format_args!("{tag:08x}"), x, y, z, "oversized indirect record");
+    }
+    if events > EVENT_SLOTS {
+        tracing::debug!(omitted = events - EVENT_SLOTS, "oversized indirect records beyond trace capacity");
+    }
     for (i, hash) in U2.iter().enumerate() {
         let first = 10 + i * 3;
         let n = u64::from(read(first));
@@ -1161,6 +1186,15 @@ mod clamp_shader_tests {
             {
                 assert_eq!(*trace, 0);
                 assert_eq!(*trace.add(7), 3);
+                // GPU execution order is unspecified. Keep each complete XYZ triple together.
+                assert_eq!(super::EVENT_START, 25);
+                assert_eq!(super::EVENT_SLOTS, 9);
+                let mut actual = [0, 1, 2].map(|i| {
+                    let at = trace.add(25 + 4 * i);
+                    [*at.add(1), *at.add(2), *at.add(3)]
+                });
+                actual.sort_unstable();
+                assert_eq!(actual, [[65533, 1, 65536], [65536, 1, 1], [65537, 1, 1]]);
                 for i in 0..5 {
                     let row = trace.add(10 + i * 3);
                     let peak = if i == 0 { 65536 } else { 65533 + i as u32 };
