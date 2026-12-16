@@ -3265,8 +3265,8 @@ fn say_drained() {
 }
 
 /// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
-/// shader compiler on RX 9060 XT / 9070 XT (RDNA 3/4). Skipped automatically
-/// on AMD GPUs unless `LARP_AMD_GLASS_PREPASS=1`.
+/// shader compiler on RX 9060 XT / 9070 XT. Only on native Windows AMD,
+/// unless `LARP_AMD_GLASS_PREPASS=1`.
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
 
 /// Parses `LARP_LEAVE_OUT` hashes (with an optional `0x` prefix) and invalid entries.
@@ -3311,14 +3311,20 @@ fn leave_out() -> &'static [String] {
     })
 }
 
+fn amd_glass_driver(amd: bool, wine: bool) -> bool {
+    amd && !wine
+}
+
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
     if *KEEP.get_or_init(|| std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
         return false;
     }
-    static IS_AMD: OnceLock<bool> = OnceLock::new();
-    let is_amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()));
-    is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+    static AFFECTED: OnceLock<bool> = OnceLock::new();
+    let affected = *AFFECTED.get_or_init(|| {
+        amd_glass_driver(crate::host::host().is_some_and(|h| h.is_amd()), crate::host::on_wine())
+    });
+    affected && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
 }
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
@@ -3379,6 +3385,14 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn amd_glass_workaround_only_covers_the_native_windows_driver() {
+        assert!(amd_glass_driver(true, false));
+        assert!(!amd_glass_driver(true, true));
+        assert!(!amd_glass_driver(false, false));
+        assert!(!amd_glass_driver(false, true));
+    }
 
     #[test]
     fn a_paused_guard_is_sampled_with_every_retention_setting_off() {
