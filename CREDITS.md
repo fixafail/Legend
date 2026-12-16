@@ -194,3 +194,9 @@ Per-kind heap locks, descriptor slot sets and command-list recording adapt
 [4684b4b](https://github.com/fixafail/Razor/commit/4684b4b), skuza-oss/vodka
 v0.7.4–v0.7.5 and larpcity/larp #888 and #6453 (GPL-3.0-or-later).
 Legend uses typed D3D12 lifetime holds and scopes open-list access too.
+
+Mapping indexes, write-watch page sets, diagnostic copy steps and replay
+specialization adapt [fixafail/Razor c5d0e1b](https://github.com/fixafail/Razor/commit/c5d0e1b)
+with [4684b4b](https://github.com/fixafail/Razor/commit/4684b4b), skuza-oss/vodka
+v0.7.4–v0.7.5 and larpcity/larp #1260 (GPL-3.0-or-later). Legend retains
+the replay counter in all builds and checks remaps against a scalar index.
