@@ -1,3 +1,4 @@
+// Submit and streaming changes adapted from fixafail/Razor f7792a1 through 5877a47 (GPL-3.0-or-later).
 // Streaming and allocation work adapted from fixafail/Razor a64bf95 + a63a53d (GPL-3.0-or-later).
 // Adapted from fixafail/Razor 9a53a31, 4684b4b and skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
 // Mip scheduling adapted from fixafail/Razor 10112c7 and skuza-oss/vodka (GPL-3.0-or-later).
@@ -580,7 +581,7 @@ pub(crate) enum Op {
     /// `hosted` is the handle's texture from now on: the copies before
     /// this go ahead of the submission whose drain has it, and the slots
     /// showing the handle are made again after them.
-    Shows { handle: u64, hosted: Arc<Hosted> },
+    Shows { handle: u64, hosted: Arc<Hosted>, loaded: Option<LoadedHandle> },
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
@@ -626,7 +627,7 @@ impl QueuedOp {
             Op::Upload { into, .. } => (0, [Arc::as_ptr(into) as usize, 0]),
             Op::GpuDetile(g) => (0, [Arc::as_ptr(&g.into) as usize, 0]),
             Op::Copy { from, into, .. } => (0, [Arc::as_ptr(from) as usize, Arc::as_ptr(into) as usize]),
-            Op::Shows { handle, hosted } => (*handle, [Arc::as_ptr(hosted) as usize, 0]),
+            Op::Shows { handle, hosted, .. } => (*handle, [Arc::as_ptr(hosted) as usize, 0]),
         }
     }
 }
@@ -1110,13 +1111,16 @@ fn mip_record_ref(m: &Mips, handle: u64) -> Result<&Record, usize> {
 /// (`crate::texevents::handle_released`, under the handles' lock: a change
 /// that completes on a worker finds the record gone, and shows nothing at
 /// the handle again).
-fn free(m: &mut Mips, handle: u64) {
-    let Some((index, _)) = parts(handle) else { return };
-    let Some(slot) = m.slots.get_mut(index as usize) else { return };
-    slot.record = None;
+/// Releases the slot for `handle` inside `MIPS` and returns the dropped
+/// record (so the caller drops it and calls `texevents::handle_released`
+/// strictly outside `MIPS.write()`).
+fn free(m: &mut Mips, handle: u64) -> Option<Record> {
+    let (index, _) = parts(handle)?;
+    let slot = m.slots.get_mut(index as usize)?;
+    let removed = slot.record.take();
     slot.generation = slot.generation.wrapping_add(1).max(1);
     m.free.push_back(index);
-    crate::texevents::handle_released(handle);
+    removed
 }
 
 /// The in-place handle's level set becomes the levels from `first` on
@@ -1249,6 +1253,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
 /// ([`read_into`]): the change is complete when they have all landed, at
 /// once if there is none.
 pub fn issued(handle: u64) {
+    let mut told = Vec::new();
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
             return premise(kind, || format!("issued({handle:#x})"));
@@ -1258,8 +1263,9 @@ pub fn issued(handle: u64) {
             Some(c) => c.issued = true,
             None => return premise(NO_CHANGE, || format!("issued({handle:#x}) with no change open")),
         }
-        advance(&mut m.store, handle, r);
+        advance(&mut m.store, handle, r, &mut told);
     });
+    crate::texevents::told_batch(&told);
 }
 
 /// Whether a read into the handle is still to land (the title's question
@@ -1278,10 +1284,13 @@ pub fn reads_pending(handle: u64) -> bool {
 /// The handle is the title's no longer. Its texture is freed when no
 /// submission in flight can read it and no slot shows it.
 pub fn release(handle: u64) {
-    with_mips(|m| {
+    let removed = with_mips(|m| {
         let pending = match mip_record(m, handle) {
             Ok(r) => r.changes.iter().any(|c| c.open > 0),
-            Err(kind) => return premise(kind, || format!("release({handle:#x})")),
+            Err(kind) => {
+                premise(kind, || format!("release({handle:#x})"));
+                return None;
+            }
         };
         if pending {
             premise(UNLANDED, || format!("handle {handle:#x} released with reads still to land (dropped as they land)"));
@@ -1290,8 +1299,12 @@ pub fn release(handle: u64) {
         if let Ok(r) = record_in(&mut m.slots, handle) {
             let_go(&mut m.store, r);
         }
-        free(m, handle);
+        free(m, handle)
     });
+    if removed.is_some() {
+        drop(removed);
+        crate::texevents::handle_released(handle);
+    }
 }
 
 /// The store's textures `r` uses (its found changes', the one it shows) are
@@ -1446,6 +1459,7 @@ pub fn landed(into: Destination, ok: bool) {
         Check(Box<Check>, Image),
     }
     type Image = Option<(Option<larp_formats::texture::Layout>, u32)>;
+    let mut told = Vec::new();
     let complete = with_mips(|m| {
         // The hold keeps the memory, so no other buffer starts at its
         // address: the entry there, if any, is the hold's buffer. None: every
@@ -1509,9 +1523,10 @@ pub fn landed(into: Destination, ok: bool) {
         }
         // (Nothing to detile: the change goes on without it.)
         c.open -= 1;
-        advance(&mut m.store, handle, r);
+        advance(&mut m.store, handle, r, &mut told);
         None
     });
+    crate::texevents::told_batch(&told);
     let Some((b, work)) = complete else { return };
     let handle = b.handle;
     let shifted_image = |image: Image| match image {
@@ -1571,6 +1586,7 @@ pub fn landed(into: Destination, ok: bool) {
     // to its memory with it, which the memory outlives while a request still
     // holds it.
     drop(b);
+    let mut told = Vec::new();
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
@@ -1587,8 +1603,9 @@ pub fn landed(into: Destination, ok: bool) {
         c.done.extend(d.done);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
-        advance(&mut m.store, handle, r);
+        advance(&mut m.store, handle, r, &mut told);
     });
+    crate::texevents::told_batch(&told);
 }
 
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
@@ -1943,10 +1960,10 @@ fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
 
 /// Completes `r`'s changes that are complete, oldest first: each only once
 /// the one before it is.
-fn advance(store: &mut Store, handle: u64, r: &mut Record) {
+fn advance(store: &mut Store, handle: u64, r: &mut Record, told: &mut Vec<u64>) {
     while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
         let Some(c) = r.changes.pop_front() else { break };
-        complete(store, handle, r, c);
+        complete(store, handle, r, c, told);
     }
 }
 
@@ -1957,7 +1974,7 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
 /// holds every piece of its levels; the texture shown before is let go
 /// ([`Store::release`]). A change found in the store shows its texture with
 /// no copy (module comment, "Kept textures": the order).
-fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
+fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change, told: &mut Vec<u64>) {
     let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
     if c.found {
         let Some(name) = c.name else { return };
@@ -1966,7 +1983,9 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             store.release(name, &hosted);
             return;
         }
-        exchange(handle, r, c.first, shape.clone(), hosted.clone(), Vec::new(), r.shown.is_none());
+        if exchange(handle, r, c.first, shape.clone(), hosted.clone(), Vec::new(), r.shown.is_none()) {
+            told.push(handle);
+        }
         if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
             store.release(old_name, old);
         }
@@ -2042,7 +2061,9 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             }
         }
     }
-    exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops, urgent);
+    if exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops, urgent) {
+        told.push(handle);
+    }
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
         Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone()).then_some(name),
@@ -2062,6 +2083,9 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 /// behind the handle's entry until the drain that takes these ops has
 /// sent them (`crate::texevents::handle_shows`, `handle_sent`): that drain
 /// finds it waiting, as the registry has it before the ops are queued.
+///
+/// Returns `true` when `handle`'s active registry entry was replaced at once
+/// and the caller must call `texevents::told_batch` after releasing `MIPS`.
 fn exchange(
     handle: u64,
     r: &Record,
@@ -2070,12 +2094,13 @@ fn exchange(
     hosted: Arc<Hosted>,
     mut ops: Vec<QueuedOp>,
     urgent: bool,
-) {
-    ops.push(QueuedOp::new(Op::Shows { handle, hosted: hosted.clone() }, 0, urgent));
+) -> bool {
+    ops.push(QueuedOp::new(Op::Shows { handle, hosted: hosted.clone(), loaded: None }, 0, urgent));
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-    crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
+    let replaced = crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
     queued.extend(ops);
+    replaced
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -2230,7 +2255,15 @@ impl Store {
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
-        self.trim(None);
+        // Enforce the kept-byte ceiling immediately without calling DXGI
+        // `QueryVideoMemoryInfo` under `MIPS.write()`; once-per-frame budget
+        // refreshes happen strictly off-lock in `submission()` -> `try_trim`.
+        if self.looked.is_none()
+            && let Some(f) = crate::cardmem::last_figures()
+        {
+            self.limit = kept_limit(Some(f.target()), kept_cap());
+        }
+        self.trim_to_limit(crate::frame::current());
     }
 
     /// Drops kept textures, least recently kept first, until the host
@@ -2458,6 +2491,8 @@ pub(crate) fn kept_bytes() -> u64 {
     KEPT_BYTES.load(Relaxed)
 }
 
+const TRIM_FALLBACK_US: u64 = 250_000;
+
 /// Never queue the submit thread behind a storage worker just to trim the
 /// kept-texture cache: split submissions within the same frame skip the lock
 /// completely, and a contended `try_write()` retries on the next submission
@@ -2465,35 +2500,44 @@ pub(crate) fn kept_bytes() -> u64 {
 fn try_trim(
     mips: &RwLock<Option<Mips>>,
     last: &AtomicU64,
+    last_us: &AtomicU64,
     frame: u64,
+    now_us: u64,
     prefetch: impl FnOnce() -> Option<crate::cardmem::Figures>,
-) -> bool {
+) -> Option<Option<crate::cardmem::Figures>> {
     let already_trimmed = || {
         let seen = last.load(Relaxed);
-        seen != u64::MAX && seen >= frame
+        seen != u64::MAX
+            && (seen > frame || (seen == frame && now_us.saturating_sub(last_us.load(Relaxed)) < TRIM_FALLBACK_US))
     };
     if already_trimmed() {
-        return false;
+        return None;
     }
     let figures = prefetch();
     let mut guard = match mips.try_write() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return false,
+        Err(std::sync::TryLockError::WouldBlock) => return None,
     };
     // The prefetch may have spanned another submission or a keep().
     // Never let an older sample move either frame marker backwards.
     if already_trimmed() || guard.as_ref().and_then(|m| m.store.looked).is_some_and(|f| f > frame) {
-        return false;
+        return None;
     }
+    last_us.store(now_us, Relaxed);
     last.store(frame, Relaxed);
     if let Some(m) = guard.as_mut() {
+        // The retry must reconsider the actual budget even when the frame
+        // counter stays fixed throughout a long loading screen.
+        if m.store.looked == Some(frame) {
+            m.store.looked = None;
+        }
         m.store.trim(Some((frame, figures)));
         if std::ptr::eq(mips, &MIPS) {
             sync_kept_bytes(m);
         }
     }
-    true
+    Some(figures)
 }
 
 /// The store's look at the card's memory once per frame (`Host::mips_send`),
@@ -2501,8 +2545,11 @@ fn try_trim(
 /// on split submissions within the same frame.
 pub(crate) fn submission() {
     static LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-    try_trim(&MIPS, &LAST_FRAME, crate::frame::current(), crate::cardmem::figures);
-    crate::detile_gpu::trim(crate::host::finished());
+    static LAST_US: AtomicU64 = AtomicU64::new(0);
+    let frame = crate::frame::current();
+    if let Some(figures) = try_trim(&MIPS, &LAST_FRAME, &LAST_US, frame, crate::host::now_us(), crate::cardmem::figures) {
+        crate::detile_gpu::trim(crate::host::finished(), figures.is_some_and(|f| f.over_budget()));
+    }
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
@@ -2573,6 +2620,16 @@ pub struct Loaded {
     pub row_prefix_len: usize,
 }
 
+/// Per-loaded-handle upload/sent state kept in its own leaf mutex so
+/// `Host::mips_send` can mark loaded uploads sent without ever touching
+/// global `MIPS.write()`.
+pub(crate) struct LoadedState {
+    unsent: Option<Unsent>,
+    sent: bool,
+}
+
+pub(crate) type LoadedHandle = Arc<Mutex<LoadedState>>;
+
 /// A loaded handle's own part of its record.
 struct Loading {
     /// The texture's memory field names the handle ([`field_names`]), and
@@ -2586,11 +2643,10 @@ struct Loading {
     /// Original bytes, including tile padding that no GPU readback can supply.
     /// Discarded when a resource object can start changing the texture.
     row_prefix: Option<Arc<[u8]>>,
-    /// Its upload while the drain has not sent it ([`sent`]): where
+    /// Its upload while the drain has not sent it ([`mark_loaded_sent`]): where
     /// [`level_image`] reads its levels; and whether the drain has sent its
     /// upload and exchange (its texture is in its resting state from then).
-    unsent: Option<Unsent>,
-    sent: bool,
+    state: LoadedHandle,
 }
 
 /// A loaded handle's upload memory, kept until its upload is on the queue.
@@ -2649,6 +2705,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         shifted: false,
         content: None,
     };
+    let loaded_state = Arc::new(Mutex::new(LoadedState { unsent: None, sent: false }));
     let mut record = Record {
         range,
         key,
@@ -2661,7 +2718,13 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         next_change: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
-        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, row_prefix, unsent: None, sent: false })),
+        loaded: Some(Box::new(Loading {
+            field: false,
+            told: false,
+            objects: 0,
+            row_prefix,
+            state: Arc::clone(&loaded_state),
+        })),
     };
     let mut ops = Vec::new();
     match (&shape, &hosted) {
@@ -2686,15 +2749,18 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                     )
                 });
             }
-            if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
-                && let Some(loading) = record.loaded.as_mut()
-            {
-                loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
+            if let Some(Op::Upload { buffer, copies, .. }) = &d.upload {
+                loaded_state.lock().unwrap_or_else(|e| e.into_inner()).unsent =
+                    Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
             }
             if let Some(upload) = d.upload {
                 ops.push(QueuedOp::new(upload, d.upload_bytes, true));
             }
-            ops.push(QueuedOp::new(Op::Shows { handle: 0, hosted: hosted.clone() }, 0, true));
+            ops.push(QueuedOp::new(
+                Op::Shows { handle: 0, hosted: hosted.clone(), loaded: Some(loaded_state) },
+                0,
+                true,
+            ));
             record.shown = Some((0, shape.clone(), hosted.clone()));
         }
         _ => premise(PLACE, || {
@@ -2704,23 +2770,27 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             )
         }),
     }
-    let handle = with_mips(|m| {
+    let (handle, replaced) = with_mips(|m| {
         let handle = insert(m, record);
         if handle == HANDLE {
-            return handle;
+            return (handle, false);
         }
         // The entry and the ops under the queue's lock, as at a change's
         // completion: a drain takes both or neither.
+        let mut replaced = false;
         if let (Some(shape), Some(hosted)) = (&shape, &hosted)
             && let Some(QueuedOp { op: Op::Shows { handle: h, .. }, .. }) = ops.last_mut()
         {
             *h = handle;
             let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-            crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
+            replaced = crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
             queued.extend(ops);
         }
-        handle
+        (handle, replaced)
     });
+    if replaced {
+        crate::texevents::told_batch(&[handle]);
+    }
     if handle != HANDLE {
         NOTES.with(|n| n.borrow_mut().push((handle, l.memory, l.size as usize)));
     }
@@ -2740,21 +2810,25 @@ pub fn is_loaded(handle: u64) -> bool {
 /// when the front end first says is counted. Idempotent; a handle of the
 /// other kind, or one not known, is left alone.
 pub fn field_names(handle: u64, names: bool) {
-    with_mips(|m| {
-        let Ok(r) = record(m, handle) else { return };
-        let Some(l) = r.loaded.as_mut() else { return };
+    let removed = with_mips(|m| {
+        let Ok(r) = record(m, handle) else { return None };
+        let l = r.loaded.as_mut()?;
         let first = !l.told;
         l.told = true;
         l.field = names;
         if l.field || l.objects > 0 {
-            return;
+            return None;
         }
         if first {
             add(UNNAMED, 1);
         }
         add(LOADED_RELEASED, 1);
-        free(m, handle);
+        free(m, handle)
     });
+    if removed.is_some() {
+        drop(removed);
+        crate::texevents::handle_released(handle);
+    }
 }
 
 /// The answer to an object asked for at a handle (`crate::resource`
@@ -2863,16 +2937,20 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
 /// Release landed, or the object was refused): it names the handle no
 /// more.
 pub(crate) fn object_gone(handle: u64) {
-    with_mips(|m| {
-        let Ok(r) = record(m, handle) else { return };
-        let Some(l) = r.loaded.as_mut() else { return };
+    let removed = with_mips(|m| {
+        let Ok(r) = record(m, handle) else { return None };
+        let l = r.loaded.as_mut()?;
         l.objects = l.objects.saturating_sub(1);
         if !l.told || l.field || l.objects > 0 {
-            return;
+            return None;
         }
         add(LOADED_RELEASED, 1);
-        free(m, handle);
+        free(m, handle)
     });
+    if removed.is_some() {
+        drop(removed);
+        crate::texevents::handle_released(handle);
+    }
 }
 
 /// The title mapped the layer's object at loaded handle `handle`: it is
@@ -2953,25 +3031,18 @@ thread_local! {
         const { std::cell::RefCell::new(VecDeque::new()) };
 }
 
-/// The drain sent the uploads queued ahead of `handle`'s exchange
-/// (`Host::mips_send`, after its list is on the graphics queue): a loaded
-/// Batched notification for `Host::mips_send`: marks every handle in `handles`
-/// as sent under a single [`MIPS`] lock acquisition. Its levels are read on the
-/// card from here on ([`level_image`]), and its upload memory goes.
-pub(crate) fn sent_batch(handles: &[u64]) {
-    if handles.is_empty() {
-        return;
+/// Marks every loaded handle drained by `Host::mips_send` as sent and releases
+/// its upload memory without acquiring global [`MIPS`]. Streamed mip handles
+/// carry `loaded: None` and skip this completely.
+pub(crate) fn mark_loaded_sent(states: Vec<LoadedHandle>) {
+    for state in states {
+        let dropped = {
+            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+            g.sent = true;
+            g.unsent.take()
+        };
+        drop(dropped);
     }
-    with_mips(|m| {
-        for &handle in handles {
-            if let Ok(r) = record(m, handle)
-                && let Some(l) = r.loaded.as_mut()
-            {
-                l.unsent = None;
-                l.sent = true;
-            }
-        }
-    });
 }
 
 /// A reader's plain image of title level `level` of loaded handle
@@ -2989,8 +3060,8 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         Image(CpuImage),
         Card(Arc<Hosted>, Plan),
     }
-    let got = with_mips(|m| {
-        let r = match record(m, handle) {
+    let (hosted, plan, state) = with_mips_read(|m| {
+        let r = match m.map_or(Err(UNKNOWN), |m| record_ref(m, handle)) {
             Ok(r) => r,
             Err(kind) => {
                 premise(kind, || format!("level_image({handle:#x}, {level})"));
@@ -3016,7 +3087,11 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
             premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it does not hold it"));
             return None;
         };
-        match &l.unsent {
+        Some((hosted, plan, Arc::clone(&l.state)))
+    })?;
+    let got = {
+        let g = state.lock().unwrap_or_else(|e| e.into_inner());
+        match &g.unsent {
             Some(u) => {
                 // Each piece where the detiling put it.
                 let mut at = Vec::with_capacity(plan.parts.len());
@@ -3030,18 +3105,18 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
                     at.push((sub, f));
                 }
                 // SAFETY: the upload memory's mapping holds each footprint
-                // (the buffer is kept under the lock held here).
+                // (the buffer is kept under `state`'s lock held here).
                 let bytes = unsafe { tight(u.base, &at, plan.rows, plan.row_bytes) };
                 add(IMAGES_UPLOAD, 1);
                 Some(Got::Image(plan.image(bytes)))
             }
-            None if l.sent => Some(Got::Card(hosted, plan)),
+            None if g.sent => Some(Got::Card(hosted, plan)),
             None => {
                 premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it had no upload memory"));
                 None
             }
         }
-    })?;
+    }?;
     let (hosted, plan) = match got {
         Got::Image(image) => return Some(image),
         Got::Card(hosted, plan) => (hosted, plan),
@@ -3554,26 +3629,41 @@ mod rwlock_trim_tests {
         let mips = RwLock::new(Some(Mips::default()));
         let last = AtomicU64::new(u64::MAX);
         // Contended read lock must not block or advance `last`.
+        let us = AtomicU64::new(0);
         let guard = mips.read().unwrap();
-        assert!(!try_trim(&mips, &last, 11, || None));
+        assert!(try_trim(&mips, &last, &us, 11, 100, || None).is_none());
         assert_eq!(last.load(Relaxed), u64::MAX);
         drop(guard);
         // Uncontended call succeeds once for frame 11, then skips repeat on frame 11.
-        assert!(try_trim(&mips, &last, 11, || None));
+        assert!(try_trim(&mips, &last, &us, 11, 100, || None).is_some());
         assert_eq!(last.load(Relaxed), 11);
-        assert!(!try_trim(&mips, &last, 11, || panic!("same frame must not prefetch")));
+        assert!(try_trim(&mips, &last, &us, 11, 100 + super::TRIM_FALLBACK_US - 1, || panic!("same frame must not prefetch")).is_none());
         // Next frame trims again.
-        assert!(try_trim(&mips, &last, 12, || None));
+        assert!(try_trim(&mips, &last, &us, 11, 100 + super::TRIM_FALLBACK_US, || None).is_some());
+        assert!(try_trim(&mips, &last, &us, 12, 100, || None).is_some());
         assert_eq!(last.load(Relaxed), 12);
         // A prefetch started in an earlier frame may complete late.
-        assert!(!try_trim(&mips, &last, 11, || None));
+        assert!(try_trim(&mips, &last, &us, 11, 100, || None).is_none());
         assert_eq!(last.load(Relaxed), 12);
-        assert!(!try_trim(&mips, &last, 13, || {
-            assert!(try_trim(&mips, &last, 14, || None));
+        assert!(try_trim(&mips, &last, &us, 13, 100, || {
+            assert!(try_trim(&mips, &last, &us, 14, 100, || None).is_some());
             None
-        }));
+        }).is_none());
         assert_eq!(last.load(Relaxed), 14);
         mips.write().unwrap().as_mut().unwrap().store.looked = Some(16);
-        assert!(!try_trim(&mips, &last, 15, || None));
+        assert!(try_trim(&mips, &last, &us, 15, 100, || None).is_none());
+    }
+
+    #[test]
+    fn mark_loaded_sent_does_not_block_on_mips_write_lock() {
+        use std::sync::{Arc, Mutex};
+        use super::{LoadedState, MIPS, mark_loaded_sent};
+
+        let state = Arc::new(Mutex::new(LoadedState { unsent: None, sent: false }));
+        // Hold global `MIPS.write()` on the current thread: if `mark_loaded_sent`
+        // ever touched `MIPS`, this would immediately deadlock.
+        let _guard = MIPS.write().unwrap_or_else(|e| e.into_inner());
+        mark_loaded_sent(vec![Arc::clone(&state)]);
+        assert!(state.lock().unwrap().sent);
     }
 }

@@ -244,3 +244,8 @@ Command recording, carried descriptors and heap span collection adapt
 [fixafail/Razor](https://github.com/fixafail/Razor) 4ac3f04, cc91739, 1f4dd76
 and f2751b2 (GPL-3.0-or-later). Legend retains serialized writes, separate
 root lifetimes, exact counters and validation of constant-buffer aliases.
+
+Submission, sparse geometry, buffer generations and streamed textures adapt
+[fixafail/Razor](https://github.com/fixafail/Razor) f7792a1, d6a7e27, a061471,
+87f3d38 and 5877a47 (GPL-3.0-or-later). Legend separates in-progress upload
+reservations from queued bytes and requires successful invalidation before reuse.

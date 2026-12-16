@@ -1,3 +1,4 @@
+// Submit and streaming changes adapted from fixafail/Razor f7792a1 through 5877a47 (GPL-3.0-or-later).
 // Reader sequencing adapted from fixafail/Razor ad8a2e4 and skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
 // Placed mip visibility adapted from RicerBoy/DropItLikeItsHot 3cce948 and
 // NoneNameDev/SomeRandomGame 82d9a95 (GPL-3.0-or-later). See CREDITS.md.
@@ -1651,7 +1652,15 @@ pub(crate) fn left(view: &View) {
 /// The entry at `address` is another's, or none, from now on: a staged view
 /// of it (`crate::descriptor::stage`) is made again at its next use.
 fn told(address: u64) {
-    crate::descriptor::stage::changed(address, address + 1);
+    crate::descriptor::stage::texture_changed(address);
+}
+
+/// Notifies staged views for multiple changed addresses/handles strictly
+/// outside `REGISTRY`, `OPS`, and `MIPS`.
+pub(crate) fn told_batch(addresses: &[u64]) {
+    for &a in addresses {
+        told(a);
+    }
 }
 
 /// Why [`lookup`] found no host texture for a record.
@@ -2400,10 +2409,23 @@ const LINGER_FRAMES: u64 = 2;
 /// held on it until its copy runs before every reader), or else until
 /// submission `number` and every one before it have finished and
 /// [`LINGER_FRAMES`] frames have gone by ([`lingered`]).
-pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
-    add(LINGER_BEGUN, 1);
-    LINGER.lock().unwrap_or_else(|e| e.into_inner()).push((number, crate::frame::current(), handle, hosted));
-    LINGERING.fetch_add(1, Relaxed);
+/// Batched [`linger`] for `Host::texture_drain`: acquires `LINGER` once and
+/// reads `frame::current()` once for all released slots in the drain.
+pub(crate) fn linger_batch(entries: Vec<(u64, Arc<Hosted>)>, number: u64) {
+    if entries.is_empty() {
+        return;
+    }
+    let count = entries.len() as u64;
+    add(LINGER_BEGUN, count);
+    let frame = crate::frame::current();
+    {
+        let mut all = LINGER.lock().unwrap_or_else(|e| e.into_inner());
+        all.reserve(entries.len());
+        for (handle, hosted) in entries {
+            all.push((number, frame, handle, hosted));
+        }
+    }
+    LINGERING.fetch_add(count, Relaxed);
 }
 
 /// The slots of [`linger`] whose time is over (`finished`: the last
@@ -2709,10 +2731,13 @@ pub(crate) fn handle_released(handle: u64) {
 /// texture at a handle with no entry yet (its first: no older texture to
 /// show; the records written before it are its creation view, null).
 /// Either way a staged view of the handle is made again at its next use.
-pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>) {
+/// Returns `true` when `handle`'s active entry was replaced immediately and
+/// the caller must notify staged views via [`told_batch`] once it has dropped
+/// its outer locks (`OPS`, `MIPS`).
+pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>) -> bool {
     let serial = SERIAL.fetch_add(1, Relaxed);
     let frame = crate::frame::current();
-    let replaced = with_registry(|r| {
+    with_registry(|r| {
         let waits = hosted.sent.load(Relaxed) == 0 && r.entries.contains_key(&handle);
         hosted.enter();
         let entry = Entry {
@@ -2742,10 +2767,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
             }
         }
         true
-    });
-    if replaced {
-        told(handle);
-    }
+    })
 }
 
 /// A drain sent each `hosted`'s copies ahead of its submission's lists
@@ -2779,9 +2801,7 @@ pub(crate) fn handle_sent_batch(shows: &[(u64, Arc<Hosted>)]) {
         }
         out
     });
-    for handle in told_handles {
-        told(handle);
-    }
+    told_batch(&told_handles);
 }
 
 /// Collects every distinct title slot showing a texture at any of `addresses`,
@@ -2836,11 +2856,10 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
     // The staged views' entries of every view written of the range end,
     // whether or not the registry has an entry there.
     crate::descriptor::stage::left(start, end);
-    with_registry(|r| {
+    let gone: Vec<u64> = with_registry(|r| {
         let gone: Vec<u64> = r.entries.range(start..end).map(|(a, _)| *a).collect();
         for a in &gone {
             r.remove_entry(*a);
-            told(*a);
         }
         add(REMOVED, gone.len() as u64);
         if r.entries.range(..start).next_back().is_some_and(|(a, e)| e.shape.meets(*a, start, end)) {
@@ -2878,8 +2897,12 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             q.bytes = q.bytes.saturating_sub(freed);
             q.unbind.extend(unbind);
         });
-        gone.len() as u64
-    })
+        gone
+    });
+    let count = gone.len() as u64;
+    // Notify staged views strictly outside `REGISTRY` (and in one batched pass).
+    told_batch(&gone);
+    count
 }
 
 /// A write of the layer's own into title memory `[at, at + len)`

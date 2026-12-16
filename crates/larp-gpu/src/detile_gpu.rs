@@ -1,3 +1,4 @@
+// Submit and streaming changes adapted from fixafail/Razor f7792a1 through 5877a47 (GPL-3.0-or-later).
 // Streaming and allocation work adapted from fixafail/Razor a64bf95 + a63a53d (GPL-3.0-or-later).
 //! GPU compute texture detiling for large streamed BC1–BC7 2D mips (`RZ-CPU-04`).
 //!
@@ -351,6 +352,8 @@ struct Arena {
 unsafe impl Send for Arena {}
 
 static POOL: Mutex<Vec<Arena>> = Mutex::new(Vec::new());
+/// Lock-free mirror of `POOL.len()` so `trim()` skips locking when empty.
+static POOL_LEN: AtomicUsize = AtomicUsize::new(0);
 
 /// Pure selection helper for unit tests: picks an idle arena, requests
 /// allocation if below `cap`, or falls back to the oldest in-flight arena
@@ -445,6 +448,7 @@ fn ensure_ready() -> bool {
                 sent_in: 0,
                 last_used: Instant::now(),
             });
+            POOL_LEN.store(pool.len(), Ordering::Release);
         } else {
             if let Some(first) = pool.first_mut() {
                 first.last_used = Instant::now();
@@ -497,6 +501,7 @@ pub(crate) fn acquire_scratch(number: u64) -> Option<ID3D12Resource> {
                     sent_in: number,
                     last_used: now,
                 });
+                POOL_LEN.store(pool.len(), Ordering::Release);
                 Some(out)
             } else {
                 spare = Some(buffer);
@@ -531,8 +536,10 @@ pub(crate) fn acquire_scratch(number: u64) -> Option<ID3D12Resource> {
 
 /// Trims completed idle scratch arenas once per submission (`crate::mips::submission`).
 /// Drops evicted `ID3D12Resource` handles strictly outside the pool mutex.
-pub(crate) fn trim(finished: u64) {
-    let over_budget = crate::cardmem::figures().is_some_and(|f| f.over_budget());
+pub(crate) fn trim(finished: u64, over_budget: bool) {
+    if POOL_LEN.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let now = Instant::now();
     let evicted: Vec<ID3D12Resource> = {
         let mut pool = POOL
@@ -556,6 +563,7 @@ pub(crate) fn trim(finished: u64) {
         for idx in indices.into_iter().rev() {
             out.push(pool.swap_remove(idx).buffer);
         }
+        POOL_LEN.store(pool.len(), Ordering::Release);
         out
     };
     drop(evicted);

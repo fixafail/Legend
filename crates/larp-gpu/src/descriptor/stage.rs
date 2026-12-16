@@ -1,3 +1,4 @@
+// Submit and streaming changes adapted from fixafail/Razor f7792a1 through 5877a47 (GPL-3.0-or-later).
 // Recording changes adapted from fixafail/Razor 4ac3f04, cc91739, 1f4dd76 and f2751b2 (GPL-3.0-or-later).
 // Concurrency fixes adapted from fixafail/Razor c102dfc and skuza-oss/vodka (GPL-3.0-or-later).
 //! Host views made once per record, for the lists of view slots a draw's
@@ -586,26 +587,54 @@ impl Drop for Live {
     }
 }
 
-/// Changes of the host copies buffer views find by address: a count, and
-/// the last [`LOG`] of them as (count after it, start, end).
+/// Changes of the host copies views find by address: a count (`SEQ`, covering
+/// both buffer copies and texture/mip-handle registry entries for `CHANGES`),
+/// a buffer-only count (`BUFFER_SEQ`, incremented only by [`changed`], never
+/// by [`texture_changed`]), and the last [`LOG`] changes as (count, start, end).
 static SEQ: AtomicU64 = AtomicU64::new(0);
+static BUFFER_SEQ: AtomicU64 = AtomicU64::new(0);
 static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 
 /// The host copy that answers for addresses in `[start, end)` may be
-/// another from now on (`crate::shadow`): the staged buffer views there
-/// answer no more and are made again at their next use, and the answers
-/// the draw states keep (`crate::draw`'s `Memo`) are dropped. Called with
-/// the copies' table locked: it takes no lock a making holds while it
-/// finds a copy.
+/// another from now on (`crate::shadow`, `crate::bufobj`, `crate::pieces`):
+/// the staged views there answer no more and are made again at their next use,
+/// and buffer-only lookup caches (`State::memo`, `COPY_MEMO`,
+/// `State::byte_views`, `State::own_table_cache`) are invalidated via
+/// [`buffer_seq`]. Called with the copies' table locked: it takes no lock a
+/// making holds while it finds a copy.
 pub(crate) fn changed(start: u64, end: u64) {
     if end <= start {
         return;
     }
+    changed_inner(start, end, true);
+}
+
+/// Texture-registry / mip-handle / texture-object change at `address`
+/// (`crate::texevents::told`, `crate::resource::object_changed`): invalidates
+/// staged views at `[address, address + 1)` and advances [`seq`] for
+/// [`met_since`] / `CHANGES` identically to [`changed`], without advancing
+/// [`buffer_seq`] so buffer-only caches on recording threads are not flushed
+/// ~120 times per frame by streamed texture churn.
+pub(crate) fn texture_changed(address: u64) {
+    let Some(end) = address.checked_add(1) else {
+        return;
+    };
+    changed_inner(address, end, false);
+}
+
+fn next_change(all: &AtomicU64, buffers: &AtomicU64, buffer_copy: bool) -> u64 {
+    if buffer_copy {
+        buffers.fetch_add(1, SeqCst);
+    }
+    all.fetch_add(1, SeqCst) + 1
+}
+
+fn changed_inner(start: u64, end: u64, buffer_copy: bool) {
     {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
-        let seq = SEQ.fetch_add(1, SeqCst) + 1;
+        let seq = next_change(&SEQ, &BUFFER_SEQ, buffer_copy);
         if log.len() == LOG {
             log.pop_front();
         }
@@ -704,11 +733,18 @@ pub(crate) fn moved() -> u64 {
     MOVED.load(Acquire)
 }
 
-/// The count of changes told ([`changed`]): an answer of `crate::shadow`'s
-/// `find` taken while it was this count is what `find` gives while it still
-/// is.
+/// The count of changes told ([`changed`] and [`texture_changed`]): indexes
+/// `CHANGES` for [`met_since`] and [`changes_in`].
 pub(crate) fn seq() -> u64 {
     SEQ.load(SeqCst)
+}
+
+/// The count of buffer-copy changes told ([`changed`] only): an answer of
+/// `crate::shadow::find` (and `BYTES_IN_HEAP` buffer caches) taken while it
+/// was this count remains valid while it still is, unaffected by streamed
+/// texture / mip-handle notifications ([`texture_changed`]).
+pub(crate) fn buffer_seq() -> u64 {
+    BUFFER_SEQ.load(SeqCst)
 }
 
 /// The changes told with counts in `(after, upto]` as (start, end); `None`
@@ -1049,25 +1085,47 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
 /// no lock a making holds: the view an entry holds goes at the next
 /// [`sweep`], or when the entry's next view is made.
 pub(crate) fn left(start: u64, end: u64) {
-    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(named) = named.as_mut() else { return };
-    let places: Vec<u64> = named.by_place.range(start..end).map(|(place, _)| *place).collect();
-    for place in places {
-        for (i, key) in named.by_place.remove(&place).unwrap_or_default() {
-            named.by_record.remove(&key);
-            if let Some(e) = PLACED_TABLE.made(i) {
-                // The generation first: a making that stores its view after
-                // this looks at it again and clears what it stored
-                // ([`take_entry`]).
-                let generation = e.generation.load(Acquire);
-                e.generation.store(if generation >= super::GENERATIONS { 1 } else { generation + 1 }, Release);
-                if e.key.swap(0, AcqRel) != 0 {
-                    moved_now();
+    left_batch(&[(start, end)]);
+}
+
+/// Batched [`left`] for multiple released ranges: acquires `NAMED` once and
+/// bumps `MOVED` at most once across the entire batch.
+pub(crate) fn left_batch(ranges: &[(u64, u64)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    let mut moved = false;
+    {
+        let mut guard = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(named) = guard.as_mut() else { return };
+        let mut places = Vec::new();
+        for &(start, end) in ranges {
+            if start >= end {
+                continue;
+            }
+            places.clear();
+            places.extend(named.by_place.range(start..end).map(|(place, _)| *place));
+            for &place in &places {
+                for (i, key) in named.by_place.remove(&place).unwrap_or_default() {
+                    named.by_record.remove(&key);
+                    if let Some(e) = PLACED_TABLE.made(i) {
+                        // The generation first: a making that stores its view after
+                        // this looks at it again and clears what it stored
+                        // ([`take_entry`]).
+                        let generation = e.generation.load(Acquire);
+                        e.generation.store(if generation >= super::GENERATIONS { 1 } else { generation + 1 }, Release);
+                        if e.key.swap(0, AcqRel) != 0 {
+                            moved = true;
+                        }
+                    }
+                    named.free.push(i);
+                    count(N::NamedEnded);
                 }
             }
-            named.free.push(i);
-            count(N::NamedEnded);
         }
+    }
+    if moved {
+        moved_now();
     }
 }
 
@@ -3133,5 +3191,22 @@ mod tests {
         let mut r_zero_serial = base;
         r_zero_serial.carried = carried_words(&base, &Carried { index: 0, slot: 5, serial: 0, position: 3 });
         assert_eq!(decode_carried(&r_zero_serial), DecodedCarried::None);
+    }
+
+    #[test]
+    fn texture_changed_advances_seq_without_flushing_buffer_seq() {
+        // Keep equality checks independent of other tests publishing ranges.
+        let all = AtomicU64::new(0);
+        let buffers = AtomicU64::new(0);
+        for i in 1..=128 {
+            assert_eq!(next_change(&all, &buffers, i % 4 == 0), i);
+            assert_eq!(buffers.load(SeqCst), i / 4);
+        }
+        let s0 = seq();
+        texture_changed(0x8000_0000_0000_1234);
+        assert!(seq() > s0);
+        let b0 = buffer_seq();
+        changed(0x1000, 0x2000);
+        assert!(buffer_seq() > b0);
     }
 }

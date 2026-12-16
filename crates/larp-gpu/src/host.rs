@@ -1,3 +1,4 @@
+// Submit and streaming changes adapted from fixafail/Razor f7792a1 through 5877a47 (GPL-3.0-or-later).
 // Recording changes adapted from fixafail/Razor 4ac3f04, cc91739, 1f4dd76 and f2751b2 (GPL-3.0-or-later).
 // Per-queue descriptor tables adapted from fixafail/Razor f62581f + e5db685 (GPL-3.0-or-later).
 // Streaming and allocation work adapted from fixafail/Razor a64bf95 + a63a53d (GPL-3.0-or-later).
@@ -8990,11 +8991,13 @@ impl Host {
     /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
     /// `small_send` (non-readback), and `heapfeed` copies into a single
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
-    /// True when sending `pieces` would require a graphics-queue sparse tile
-    /// update or a `copy_queue.Wait(&tiles_fence)` barrier (8–12 GB sparse GPUs).
+    /// True when sending `pieces` would require a `copy_queue.Wait(&tiles_fence)`
+    /// barrier (after a graphics-queue geometry unmap, or whenever pending
+    /// `Class::Geometry` tile mappings will execute on `GRAPHICS` — Wine, AMD,
+    /// or `gpu_written` reserved buffers).
     fn tiles_wait_needed(&self) -> bool {
-        crate::sparse::has_pending()
-            || self.tiles_sent.load(Ordering::Acquire) > self.tiles_waited.load(Ordering::Acquire)
+        self.tiles_sent.load(Ordering::Acquire) > self.tiles_waited.load(Ordering::Acquire)
+            || crate::sparse::has_graphics_geometry_maps(self)
     }
 
     /// Dispatches `pieces`, non-readback `owned_sends` (`up`), and `heapfeed`
@@ -9514,11 +9517,12 @@ impl Host {
         number: u64,
         flush_all_mips: bool,
         mut defer_to: Option<&mut Vec<ID3D12CommandList>>,
-    ) -> (bool, bool) {
+    ) -> (bool, bool, Vec<crate::mips::LoadedHandle>) {
         let _zone = larp_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
-        let (mut needs_sends_at, private_upload) = self.mips_send(number, flush_all_mips, defer_to.as_deref_mut());
+        let (mut needs_sends_at, private_upload, deferred_loaded) =
+            self.mips_send(number, flush_all_mips, defer_to.as_deref_mut());
         if let Some(drained) = crate::texevents::take() {
             needs_sends_at |= self.texture_drain(number, drained, defer_to);
         }
@@ -9547,7 +9551,7 @@ impl Host {
                 crate::texevents::nulled();
             }
         }
-        (needs_sends_at, private_upload)
+        (needs_sends_at, private_upload, deferred_loaded)
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
@@ -9559,10 +9563,8 @@ impl Host {
     ) -> bool {
         let mut needs_sends_at = false;
         // Slots showing a texture whose memory was released keep it for
-        // the lists that may still read them (`crate::texevents::linger`).
-        for (handle, hosted) in drained.unbind {
-            crate::texevents::linger(handle, hosted, number);
-        }
+        // the lists that may still read them (`crate::texevents::linger_batch`).
+        crate::texevents::linger_batch(drained.unbind, number);
         if !drained.uploads.is_empty() {
             // (Its textures are the title's streamed ones, named by views
             // in heaps: not tracked per flight.)
@@ -9659,8 +9661,18 @@ impl Host {
         retire_unique_upload_buffers(
             drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
         );
-        for handle in drained.mirrors {
-            crate::descriptor::mirror_now(handle);
+        if drained.mirrors.len() <= 1 {
+            for handle in drained.mirrors {
+                crate::descriptor::mirror_now(handle);
+            }
+        } else {
+            let mut seen_mirrors = FastSet::default();
+            seen_mirrors.reserve(drained.mirrors.len());
+            for handle in drained.mirrors {
+                if seen_mirrors.insert(handle) {
+                    crate::descriptor::mirror_now(handle);
+                }
+            }
         }
         needs_sends_at
     }
@@ -9684,14 +9696,14 @@ impl Host {
         number: u64,
         flush_all: bool,
         defer_to: Option<&mut Vec<ID3D12CommandList>>,
-    ) -> (bool, bool) {
+    ) -> (bool, bool, Vec<crate::mips::LoadedHandle>) {
         use crate::mips::Op;
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
         let ops = if flush_all { crate::mips::take_all() } else { crate::mips::take() };
         if ops.is_empty() {
-            return (false, false);
+            return (false, false, Vec::new());
         }
         let _zone = larp_tracy::zone!("mips: the handles' copies");
         struct Seen {
@@ -9771,6 +9783,7 @@ impl Host {
         let mut seen: Vec<Seen> = Vec::new();
         let mut seen_idx: FastMap<usize, usize> = FastMap::default();
         let mut shows = Vec::new();
+        let mut loaded_states = Vec::new();
         let mut buffers = Vec::new();
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
@@ -9933,7 +9946,10 @@ impl Host {
                             seen[i].last_wave = wave;
                             pending.push(Transfer::Copy { f, i, subresources });
                         }
-                        Op::Shows { handle, hosted } => {
+                        Op::Shows { handle, hosted, loaded } => {
+                            if let Some(state) = loaded {
+                                loaded_states.push(std::sync::Arc::clone(state));
+                            }
                             let _ = find(&mut seen, &mut seen_idx, hosted);
                             shows.push((*handle, hosted.clone()));
                         }
@@ -9975,7 +9991,16 @@ impl Host {
         }
         crate::texevents::handle_sent_batch(&shows);
         let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
-        crate::mips::sent_batch(&handles);
+        // When `defer_to` batched the upload + transition list into `deferred_tex_cmds`,
+        // keep `LoadedState.unsent` readable and `sent == false` until `send_groups`
+        // actually submits `deferred_tex_cmds` to `GRAPHICS` (preventing concurrent
+        // `mips::level_image` -> `Host::read_now` from jumping ahead on `GRAPHICS`).
+        let deferred_loaded = if deferred {
+            loaded_states
+        } else {
+            crate::mips::mark_loaded_sent(loaded_states);
+            Vec::new()
+        };
         keep_small(number, (lease, list), Vec::new());
         if !deferred {
             self.card_sent(crate::queues::GRAPHICS);
@@ -9989,7 +10014,7 @@ impl Host {
         for slot in slots {
             crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
         }
-        (needs_sends_at, !deferred && !sync_plan.signal_for_compute)
+        (needs_sends_at, !deferred && !sync_plan.signal_for_compute, deferred_loaded)
     }
 
     /// Ahead of submission `number`'s lists: the uploads of
@@ -11795,6 +11820,18 @@ impl Host {
         send();
     }
 
+    /// Executes sparse `Class::Geometry` tile mappings directly on `copy_queue`
+    /// (FIFO-ordered behind earlier copy writes and ahead of following piece
+    /// copies), waiting first on `tiles_fence` only if a prior graphics-queue
+    /// geometry unmap has not been waited on yet. Marks `COPIES_UNSIGNALLED` so
+    /// `behind_copies(queue)` orders every subsequent GRAPHICS and COMPUTE
+    /// submission behind these tile mappings.
+    pub(crate) fn copy_tiles_send(&self, send: impl FnOnce(&ID3D12CommandQueue)) {
+        self.copies_behind_tiles();
+        crate::submitzones::host(|| send(&self.copy_queue));
+        COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+    }
+
     /// A send mapped chunks of the pieces' buffers on the graphics queue
     /// (`crate::sparse::send`, under the submission lock): a fence of
     /// their own is signalled behind them there, for the copy queue
@@ -12406,7 +12443,7 @@ impl Host {
             } else {
                 None
             };
-            let early_pieces = if !self.tiles_wait_needed() {
+            let early_pieces = if !crate::sparse::has_pending() && !self.tiles_wait_needed() {
                 crate::pieces::take()
             } else {
                 Vec::new()
@@ -12777,7 +12814,7 @@ impl Host {
                 deferred_needs_sends_at = false;
             }
         }
-        let (texture_sends, private_upload) = self.texture_send(
+        let (texture_sends, private_upload, deferred_loaded) = self.texture_send(
             this_submission,
             !late || settled > std::time::Duration::ZERO,
             can_defer_tex.then_some(&mut deferred_tex_cmds),
@@ -12974,6 +13011,9 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            if !deferred_loaded.is_empty() {
+                crate::mips::mark_loaded_sent(deferred_loaded);
+            }
             if deferred_needs_sends_at {
                 let sends_mark = pre_mark_idx
                     .and_then(|idx| marks.get(idx).copied())
@@ -13042,6 +13082,7 @@ impl Host {
             work_guard.finish();
             return Some((submitted, sent));
         }
+        debug_assert!(deferred_loaded.is_empty());
         // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
         let groups: Vec<&[Option<ID3D12CommandList>]> = if timing_on() {

@@ -1,3 +1,4 @@
+// Submit and streaming changes adapted from fixafail/Razor f7792a1 through 5877a47 (GPL-3.0-or-later).
 // Recording changes adapted from fixafail/Razor 4ac3f04, cc91739, 1f4dd76 and f2751b2 (GPL-3.0-or-later).
 // Per-queue descriptor tables adapted from fixafail/Razor f62581f + e5db685 (GPL-3.0-or-later).
 // Submission and RT work adapted from fixafail/Razor a3d0d6e and skuza-oss/vodka v0.7.5 (GPL-3.0-or-later).
@@ -691,7 +692,7 @@ impl Memo {
             #[cfg(feature = "diagnostics")]
             {
                 drawstat::add(drawstat::RESOLVED_FED, 1);
-                let stamp = crate::descriptor::stage::seq();
+                let stamp = crate::descriptor::stage::buffer_seq();
                 let fresh = crate::shadow::find(address, len);
                 resolved_check::compare(
                     asker.words(),
@@ -706,7 +707,7 @@ impl Memo {
             }
             return Some(fed);
         }
-        let seq = crate::descriptor::stage::seq();
+        let seq = crate::descriptor::stage::buffer_seq();
         let frame = crate::frame::current();
         if seq != self.seq || frame != self.frame {
             self.clear();
@@ -850,7 +851,11 @@ mod resolved_check {
         // kept answer may be one a change on another thread replaced
         // meanwhile. None: a change of the answer was not told (the
         // premise of the kept answers).
-        let now = crate::descriptor::stage::seq();
+        let now = if range.is_some() {
+            crate::descriptor::stage::seq()
+        } else {
+            crate::descriptor::stage::buffer_seq()
+        };
         let told = match range {
             Some(range) => crate::descriptor::stage::met_since(stamp, range),
             None => now != stamp,
@@ -1399,6 +1404,7 @@ fn steady_still_valid(
         Steady::Held { writes } => !writes,
         Steady::Object => saved.2 == now.2,
         Steady::Texture => saved.1 == now.1,
+        Steady::StreamedTexture => kind == ResourceType::Srv,
     }
 }
 
@@ -1495,6 +1501,10 @@ struct Seen {
     owned_write: Bits,
     /// Buffer views of a buffer object's copy ready for a read.
     object_read: Bits,
+    /// Staged read-only streamed/placed texture views with no `HostTexture`
+    /// tracking (`Steady::StreamedTexture`): ready for SRV reads for the whole
+    /// list until `empty_list_bits` or `stage::moved`.
+    owned_texture: Bits,
     /// How often the buffer views' bits (`read`, `write`), the texture
     /// views' (`texture`) and the buffer objects' (`object_read`) were
     /// emptied, each with `named` too: while one stands, every bit of its
@@ -1520,13 +1530,18 @@ enum Steady {
     Held { writes: bool },
     Object,
     Texture,
+    /// Staged read-only texture view (`View::Placed` or no-copy `View::Shader`)
+    /// with no `HostTexture` tracking: steady for SRV reads across the whole
+    /// list (invalidated via `stage::changed` / `moved_now()` if an object or
+    /// cast view ever appears at its address).
+    StreamedTexture,
 }
 
 impl Steady {
     fn lasts(self) -> Lasts {
         match self {
             Steady::Read | Steady::Any | Steady::Texture => Lasts::Counts,
-            Steady::Held { .. } => Lasts::List,
+            Steady::Held { .. } | Steady::StreamedTexture => Lasts::List,
             Steady::Object => Lasts::Opening,
         }
     }
@@ -1547,6 +1562,7 @@ impl Seen {
         self.owned_read.clear();
         self.owned_write.clear();
         self.object_read.clear();
+        self.owned_texture.clear();
         self.buffers_emptied += 1;
         self.textures_emptied += 1;
         self.objects_emptied += 1;
@@ -1572,11 +1588,14 @@ impl Seen {
     /// `texture`: it views a texture.
     fn ready(&mut self, list: &HostList, n: usize, kind: ResourceType, texture: bool) -> Option<Lasts> {
         if texture {
-            (kind == ResourceType::Srv && {
-                self.textures_now(list);
-                self.texture.test(n)
-            })
-            .then_some(Lasts::Counts)
+            if kind != ResourceType::Srv {
+                return None;
+            }
+            if self.owned_texture.test(n) {
+                return Some(Lasts::List);
+            }
+            self.textures_now(list);
+            self.texture.test(n).then_some(Lasts::Counts)
         } else if kind == ResourceType::Uav {
             if self.owned_write.test(n) {
                 return Some(Lasts::List);
@@ -1618,6 +1637,9 @@ impl Seen {
             Steady::Texture => {
                 self.textures_now(list);
                 self.texture.set(n);
+            }
+            Steady::StreamedTexture => {
+                self.owned_texture.set(n);
             }
         }
     }
@@ -5933,7 +5955,7 @@ impl State {
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
-        let own_scope = (list.id(), self.part, live, crate::descriptor::stage::seq());
+        let own_scope = (list.id(), self.part, live, crate::descriptor::stage::buffer_seq());
         if self.own_table_scope != own_scope {
             self.own_table_cache.clear();
             self.own_table_entries.clear();
@@ -6582,7 +6604,7 @@ impl State {
             let i = usize::from(built.at[k as usize]) - 1;
             let e = built.entries[i];
             worked += 1;
-            if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e)) {
+            if let Some(lasts) = state.read_entry(list, title(k), built.records[i], built.words[k as usize], handle(k), entry_kind(e)) {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
                 built.owed -= 1;
                 built.owing[k as usize / 64] &= !(1 << (k % 64));
@@ -6681,6 +6703,7 @@ impl State {
         &mut self,
         list: &HostList,
         title: Option<u32>,
+        cached_record: Option<[u32; 8]>,
         word: u32,
         handle: u64,
         kind: ResourceType,
@@ -6695,7 +6718,7 @@ impl State {
             None
         };
         if let Some(slot) = slot
-            && let Some(r) = crate::descriptor::staged_record(handle)
+            && let Some(r) = cached_record.and_then(crate::descriptor::staged_record_from_words)
         {
             let decoded = stage::decode_carried(&r);
             if let Some(q) = stage::quick_decoded(&r, decoded)
@@ -6963,19 +6986,18 @@ impl State {
                             }
                         }
                     }
-                    let texture = crate::descriptor::host::is_texture_view(taken.view());
+                    let texture = taken.texture().is_some() || crate::descriptor::host::is_texture_view(taken.view());
                     // (A view whose making noted something is made
                     // readable at every use: the note is counted so.)
-                    if !n.is_some_and(|n| self.seen.ready(list, n, kind, texture).is_some())
+                    let mut ready = n.and_then(|n| self.seen.ready(list, n, kind, texture));
+                    if ready.is_none()
                         && let Some(steady) = after(taken.view(), Some(&taken))
                         && let Some(n) = n
                         && why == 0
                     {
                         self.seen.made_ready(list, n, steady);
+                        ready = self.seen.ready(list, n, kind, texture);
                     }
-                    // Owed at its next read unless the list's bits say the
-                    // slot is ready for the kind.
-                    let ready = n.and_then(|n| self.seen.ready(list, n, kind, texture));
                     count(staged_kind);
                     as_constants();
                     let lasts = ready.unwrap_or(Lasts::Counts);
@@ -7102,7 +7124,7 @@ impl State {
         kind: ResourceType,
     ) -> Option<u32> {
         use crate::descriptor::stage;
-        let scope = (list.id(), self.part, stage::seq(), stage::moved());
+        let scope = (list.id(), self.part, stage::buffer_seq(), stage::moved());
         if self.byte_views_scope != scope {
             self.byte_views.clear();
             self.byte_views_scope = scope;
@@ -8475,6 +8497,8 @@ fn readable(
                 if placed.is_none() && alias.is_none() && copy.flags() & DEPTH_STENCIL == 0 {
                     steady = Some(Steady::Texture);
                 }
+            } else if kept.is_some() && placed.is_none() && alias.is_none() {
+                steady = Some(Steady::StreamedTexture);
             }
             #[cfg(feature = "diagnostics")]
             if let Some(copy) = &side.copy {
@@ -8489,6 +8513,15 @@ fn readable(
                     );
                 }
             }
+        }
+        (View::Placed(false, resource, _), ResourceType::Srv)
+            if resource[0] != 1 && kept.is_some() && placed.is_none() =>
+        {
+            // Staged streamed/registry placed texture (`texevents` or mip handle):
+            // no `HostTexture` list-use tracking is needed, and its address range
+            // is registered in `stage` so any object/cast appearing there bumps
+            // `stage::moved()` and invalidates the table.
+            steady = Some(Steady::StreamedTexture);
         }
         (View::Unordered(resource, _, _), ResourceType::Uav) => {
             #[cfg(feature = "diagnostics")]
@@ -9751,6 +9784,7 @@ mod table_word_tests {
             Steady::Held { writes: false },
             Steady::Object,
             Steady::Texture,
+            Steady::StreamedTexture,
         ] {
             assert!(!steady_still_valid(steady, ResourceType::Uav, saved, saved));
         }
@@ -9767,6 +9801,7 @@ mod table_word_tests {
             assert!(steady_still_valid(Steady::Object, kind, saved, (99, 99, 30)));
             assert!(!steady_still_valid(Steady::Object, kind, saved, (10, 20, 31)));
             assert!(steady_still_valid(Steady::Held { writes: false }, kind, saved, (99, 99, 99)));
+            assert_eq!(steady_still_valid(Steady::StreamedTexture, kind, saved, (99, 99, 99)), kind == ResourceType::Srv);
         }
 
         // Viewed-entries hash differentiates both slot index and ResourceType.
@@ -9832,5 +9867,21 @@ mod table_word_tests {
         assert_eq!(heap_view_offset(full, 1 << 35, 16), None); // reserved kind bit
         assert_eq!(heap_view_offset(full, 1 << 36, 16), None); // u32 truncation
         assert_eq!(heap_view_offset(full, (1 << 35) - 16, 16), Some(0x7fff_ffff));
+    }
+
+    #[test]
+    fn streamed_texture_steady_persists_across_texture_writes_until_list_reset() {
+        use super::{Lasts, Seen, Steady};
+        assert_eq!(Steady::StreamedTexture.lasts() as u8, Lasts::List as u8);
+        let mut seen = Seen::default();
+        seen.owned_texture.set(42);
+        assert!(seen.owned_texture.test(42));
+        // Clearing `texture` on texture_writes must NOT clear `owned_texture`.
+        seen.texture.set(42);
+        seen.texture.clear();
+        assert!(seen.owned_texture.test(42));
+        // Resetting list bits clears `owned_texture` cleanly.
+        seen.empty_list_bits();
+        assert!(!seen.owned_texture.test(42));
     }
 }

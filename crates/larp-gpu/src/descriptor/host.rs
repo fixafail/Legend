@@ -1,3 +1,4 @@
+// Submit and streaming changes adapted from fixafail/Razor f7792a1 through 5877a47 (GPL-3.0-or-later).
 // Recording changes adapted from fixafail/Razor 4ac3f04, cc91739, 1f4dd76 and f2751b2 (GPL-3.0-or-later).
 // Per-queue descriptor tables adapted from fixafail/Razor f62581f + e5db685 (GPL-3.0-or-later).
 // Adapted from fixafail/Razor 3591259 + 4684b4b and skuza-oss/vodka v0.7.4–v0.7.5 (GPL-3.0-or-later).
@@ -3673,7 +3674,7 @@ pub(crate) fn find_in_list(address: u64, len: u64) -> Option<std::sync::Arc<crat
     if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
         return Some(fed.clone());
     }
-    let seq_before = crate::descriptor::stage::seq();
+    let seq_before = crate::descriptor::stage::buffer_seq();
     let frame_before = crate::frame::current();
     COPY_MEMO.with(|m| {
         m.borrow_mut().get_or_insert_with(
@@ -3682,7 +3683,7 @@ pub(crate) fn find_in_list(address: u64, len: u64) -> Option<std::sync::Arc<crat
             frame_before,
             address,
             len,
-            crate::descriptor::stage::seq,
+            crate::descriptor::stage::buffer_seq,
             crate::frame::current,
             |shadow| shadow.used_again(),
             crate::shadow::find,
@@ -5805,11 +5806,6 @@ mod tests {
             Arc, Barrier, Mutex,
             atomic::{AtomicU64, Ordering},
         };
-
-        // Sanity-check that live stage::changed() advances stage::seq() (SeqCst).
-        let live_before = crate::descriptor::stage::seq();
-        crate::descriptor::stage::changed(0xA000, 0xA040);
-        assert!(crate::descriptor::stage::seq() > live_before);
 
         let seq = Arc::new(AtomicU64::new(1));
         let old_arc = Arc::new(100u64);

@@ -1,3 +1,4 @@
+// Submit and streaming changes adapted from fixafail/Razor f7792a1 through 5877a47 (GPL-3.0-or-later).
 //! Buffers whose card memory follows their use: ray tracing's structure memory and positions'
 //! pool (`crate::rt`) and the buffers of streamed geometry's pieces (`crate::pieces`), named by
 //! addresses that must not change but used in a part of their size.
@@ -123,6 +124,9 @@ pub(crate) struct Sparse {
     /// A chunk's bytes: whole tiles.
     chunk: u64,
     class: Class,
+    /// Latched once a shader UAV write is declared on this reserved buffer
+    /// (`pieces::gpu_written`), avoiding repeated `SPARSE` lock acquisitions.
+    gpu_written: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -154,6 +158,10 @@ struct Entry {
     chunk: u64,
     width: u64,
     class: Class,
+    /// True once a shader UAV write has been declared on this reserved buffer.
+    /// Keeps future `Class::Geometry` tile mappings on `GRAPHICS` (ordered
+    /// behind GPU UAV writes) instead of `copy_queue`.
+    gpu_written: bool,
     chunks: BTreeMap<u32, Chunk>,
     dead: bool,
 }
@@ -179,12 +187,81 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
     SPARSE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether [`send`] has work: set under [`SPARSE`]'s lock, read without it.
-static PENDING: AtomicBool = AtomicBool::new(false);
+/// Lock-free readiness mirrors updated under [`SPARSE`]:
+/// - `HAS_IMMEDIATE`: `!to_map.is_empty() || !dead.is_empty()`
+/// - `HAS_GEOMETRY_MAPS`: `to_map` contains at least one `Class::Geometry` chunk
+/// - `HAS_GPU_WRITTEN_GEOMETRY_MAPS`: `to_map` contains at least one `Class::Geometry`
+///   chunk on a `gpu_written` reserved buffer (which always maps on `GRAPHICS`)
+/// - `NEXT_IDLE_US`: earliest `idle.front().0 + IDLE_US` (`u64::MAX` when empty)
+static HAS_IMMEDIATE: AtomicBool = AtomicBool::new(false);
+static HAS_GEOMETRY_MAPS: AtomicBool = AtomicBool::new(false);
+static HAS_GPU_WRITTEN_GEOMETRY_MAPS: AtomicBool = AtomicBool::new(false);
+static NEXT_IDLE_US: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// Lock-free check for pending sparse tile mappings or unmappings.
+/// Whether read-only `Class::Geometry` tile mappings may execute directly on
+/// `copy_queue`. Wine/vkd3d and Windows AMD (R5: keep AMD gated until verified
+/// with D3D12 Debug Layer on RDNA 2/3/4 8-12 GB hardware) stay on `GRAPHICS`.
+#[inline]
+fn geo_maps_use_copy_queue(on_wine: bool, is_amd: bool) -> bool {
+    !on_wine && !is_amd
+}
+
+/// Whether a single `to_map` entry should be routed onto `copy_queue` rather
+/// than `GRAPHICS`. Reserved geometry buffers that shaders UAV-write stay on
+/// `GRAPHICS` (ordered behind UAV writes) to uphold D3D12 simultaneous-write
+/// validity across queues.
+#[inline]
+fn route_geometry_map_to_copy(geo_maps_on_copy: bool, class: Class, gpu_written: bool) -> bool {
+    geo_maps_on_copy && class == Class::Geometry && !gpu_written
+}
+
+fn sync_pending(r: &Registry) {
+    let immediate = !r.to_map.is_empty() || !r.dead.is_empty();
+    let mut geo_maps = false;
+    let mut gpu_written_geo_maps = false;
+    for &(id, _) in &r.to_map {
+        if let Some(e) = r.buffers.get(&id)
+            && e.class == Class::Geometry
+        {
+            geo_maps = true;
+            if e.gpu_written {
+                gpu_written_geo_maps = true;
+                break;
+            }
+        }
+    }
+    let next_idle = r.idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(IDLE_US));
+    HAS_GEOMETRY_MAPS.store(geo_maps, Ordering::Release);
+    HAS_GPU_WRITTEN_GEOMETRY_MAPS.store(gpu_written_geo_maps, Ordering::Release);
+    NEXT_IDLE_US.store(next_idle, Ordering::Release);
+    HAS_IMMEDIATE.store(immediate, Ordering::Release);
+}
+
+#[inline]
+fn pending_ready(immediate: bool, next_idle: u64, now_us: u64) -> bool {
+    immediate || now_us >= next_idle
+}
+
+/// Lock-free check for sparse tile mappings, dead buffers, or expired idle unmaps.
 pub(crate) fn has_pending() -> bool {
-    PENDING.load(Ordering::Acquire)
+    let immediate = HAS_IMMEDIATE.load(Ordering::Acquire);
+    if immediate {
+        return true;
+    }
+    let next_idle = NEXT_IDLE_US.load(Ordering::Acquire);
+    next_idle != u64::MAX && pending_ready(false, next_idle, crate::host::now_us())
+}
+
+/// Lock-free check for pending `Class::Geometry` tile mappings that will
+/// execute on `GRAPHICS` (and therefore require `copy_queue.Wait(&tiles_fence)`
+/// before subsequent piece uploads): all geometry maps on Wine/AMD, and
+/// `gpu_written` geometry maps on native Windows non-AMD GPUs.
+pub(crate) fn has_graphics_geometry_maps(host: &crate::host::Host) -> bool {
+    if geo_maps_use_copy_queue(crate::host::on_wine(), host.is_amd()) {
+        HAS_GPU_WRITTEN_GEOMETRY_MAPS.load(Ordering::Acquire)
+    } else {
+        HAS_GEOMETRY_MAPS.load(Ordering::Acquire)
+    }
 }
 
 /// The device's tiled resources tier, asked once (-1: not yet).
@@ -409,13 +486,35 @@ impl Sparse {
             r.next += 1;
             r.buffers.insert(
                 id,
-                Entry { resource: resource.clone(), chunk, width, class, chunks: BTreeMap::new(), dead: false },
+                Entry {
+                    resource: resource.clone(),
+                    chunk,
+                    width,
+                    class,
+                    gpu_written: false,
+                    chunks: BTreeMap::new(),
+                    dead: false,
+                },
             );
             id
         };
         BUFFERS[class as usize].fetch_add(1, Ordering::Relaxed);
         RESERVED[class as usize].fetch_add(width, Ordering::Relaxed);
-        Some(Arc::new(Sparse { id, resource, width, chunk, class }))
+        Some(Arc::new(Sparse { id, resource, width, chunk, class, gpu_written: AtomicBool::new(false) }))
+    }
+
+    /// Marks this reserved buffer as shader-writable (`pieces::gpu_written`),
+    /// locking `SPARSE` at most once for the lifetime of the buffer so future
+    /// `Class::Geometry` tile mappings stay on `GRAPHICS` (ordered behind
+    /// `GRAPHICS`/`COMPUTE` UAV writes) instead of racing on `copy_queue`.
+    pub(crate) fn mark_gpu_written(&self) {
+        if !self.gpu_written.swap(true, Ordering::AcqRel) {
+            let mut r = registry();
+            if let Some(e) = r.buffers.get_mut(&self.id) {
+                e.gpu_written = true;
+                sync_pending(&r);
+            }
+        }
     }
 
     /// The buffer (its width the size asked for, on its chunk).
@@ -456,9 +555,7 @@ impl Sparse {
                         HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
                     }
                 }
-                if !r.to_map.is_empty() {
-                    PENDING.store(true, Ordering::Release);
-                }
+                sync_pending(r);
                 Ok(true)
             },
             || crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk),
@@ -494,16 +591,18 @@ impl Drop for Sparse {
             entry.chunks.retain(|_, k| k.mapped);
             let freed = before - entry.chunks.len() as u64;
             HELD[self.class as usize].fetch_sub(freed * self.chunk, Ordering::Relaxed);
-            if entry.chunks.is_empty() {
+            let ended_res = if entry.chunks.is_empty() {
                 RESERVED[self.class as usize].fetch_sub(self.width, Ordering::Relaxed);
                 BUFFERS[self.class as usize].fetch_sub(1, Ordering::Relaxed);
                 r.buffers.remove(&self.id).map(|e| e.resource)
             } else {
                 entry.dead = true;
                 r.dead.push(self.id);
-                PENDING.store(true, Ordering::Release);
                 None
-            }
+            };
+            r.to_map.retain(|&(id, _)| id != self.id);
+            sync_pending(&r);
+            ended_res
         };
         // (a submission running now may have used it)
         if let Some(resource) = ended {
@@ -541,13 +640,13 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
         if k.mapped {
             k.idle_at = Some(now);
             idle.push_back((now, id, c));
-            PENDING.store(true, Ordering::Release);
         } else {
             entry.chunks.remove(&c);
             to_map.remove(&(id, c));
             HELD[entry.class as usize].fetch_sub(entry.chunk, Ordering::Relaxed);
         }
     }
+    sync_pending(r);
 }
 
 /// A mapping to send: tiles of `resource` from `tile`, `tiles` of them, to a heap's tiles from
@@ -564,15 +663,21 @@ struct Op {
 /// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
-    if !PENDING.load(Ordering::Acquire) {
+    if !has_pending() {
         return;
     }
     let now = crate::host::now_us();
-    let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
-    // Whether a chunk of the pieces' buffers is among those mapped (module comment).
-    let mut geometry = false;
-    // Whether any geometry chunk is mapped or unmapped (needs ordering behind copy queue).
-    let mut geometry_any = false;
+    let geo_maps_on_copy = geo_maps_use_copy_queue(crate::host::on_wine(), host.is_amd());
+    let (mut gfx_maps, mut geo_copy_maps, mut unmaps) = (Vec::new(), Vec::new(), Vec::new());
+    // Whether a geometry chunk is mapped on GRAPHICS (Wine, AMD, or gpu_written buffer).
+    let mut geometry_gfx_map = false;
+    // Whether a `gpu_written` geometry buffer is being mapped on GRAPHICS (must
+    // also order behind in-flight COMPUTE UAV writes before `UpdateTileMappings`).
+    let mut geometry_gpu_written_map = false;
+    // Whether a geometry chunk is unmapped on GRAPHICS.
+    let mut geometry_unmap = false;
+    // Whether any geometry chunk is updated on GRAPHICS (needs ordering behind copy queue).
+    let mut geometry_gfx_any = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     {
@@ -585,15 +690,21 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             k.mapped = true;
-            geometry |= e.class == Class::Geometry;
-            geometry_any |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
-            maps.push(Op {
+            let op = Op {
                 resource: e.resource.clone(),
                 tile: c * tiles,
                 tiles,
                 heap: Some((k.tiles.heap().clone(), (k.tiles.at() / TILE) as u32)),
-            });
+            };
+            if route_geometry_map_to_copy(geo_maps_on_copy, e.class, e.gpu_written) {
+                geo_copy_maps.push(op);
+            } else {
+                geometry_gfx_map |= e.class == Class::Geometry;
+                geometry_gfx_any |= e.class == Class::Geometry;
+                geometry_gpu_written_map |= e.class == Class::Geometry && e.gpu_written;
+                gfx_maps.push(op);
+            }
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
@@ -607,7 +718,8 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
-            geometry_any |= e.class == Class::Geometry;
+            geometry_unmap |= e.class == Class::Geometry;
+            geometry_gfx_any |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
@@ -620,7 +732,8 @@ pub(crate) fn send(host: &crate::host::Host) {
             let Some(e) = buffers.remove(&id) else { continue };
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             if !e.chunks.is_empty() {
-                geometry_any |= e.class == Class::Geometry;
+                geometry_unmap |= e.class == Class::Geometry;
+                geometry_gfx_any |= e.class == Class::Geometry;
             }
             for (c, k) in e.chunks {
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
@@ -633,23 +746,29 @@ pub(crate) fn send(host: &crate::host::Host) {
             BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
             ended.push(e.resource);
         }
-        PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
+        sync_pending(&r);
     }
-    // Order sparse geometry tile updates behind earlier copy-queue writes to the same
-    // reserved buffers (D3D12 Debug Layer message 1047; adapted from `iceboerg00/larp-amd`
-    // `be97eb5`, GPL-3.0-or-later). Acyclic with `copies_behind_tiles`: older copies ->
-    // `copy_fence` -> `UpdateTileMappings` -> `tiles_fence` -> newer piece uploads.
-    if geometry_any && tiles_after_copies() {
+    // Order graphics-queue sparse geometry updates behind earlier copy-queue
+    // writes to the same reserved buffers (D3D12 Debug Layer message 1047).
+    if geometry_gfx_any && tiles_after_copies() {
         host.tiles_behind_copies();
     }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
     }
-    if !maps.is_empty() {
-        host.tiles_send(false, |queue| update(queue, &mut maps));
+    if !gfx_maps.is_empty() {
+        host.tiles_send(geometry_gpu_written_map, |queue| update(queue, &mut gfx_maps));
     }
-    if geometry {
+    // Signal `tiles_fence` on GRAPHICS after Wine-path geometry maps OR native
+    // Windows geometry unmaps so subsequent copy-queue maps/copies run after them.
+    if geometry_gfx_map || (geo_maps_on_copy && geometry_unmap) {
         host.geometry_tiles_sent();
+    }
+    // On native Windows, map streamed geometry tiles directly on `copy_queue`:
+    // FIFO-ordered behind earlier copy writes and ahead of following piece copies
+    // with zero GRAPHICS->COPY->GRAPHICS ping-pong stall.
+    if !geo_copy_maps.is_empty() {
+        host.copy_tiles_send(|queue| update(queue, &mut geo_copy_maps));
     }
     // The buffers before their pieces: no buffer left maps a piece given back.
     if !back.is_empty() || !ended.is_empty() {
@@ -959,5 +1078,231 @@ mod span_tests {
         assert_eq!(oom, None);
         assert!(empty.lock().unwrap().is_empty());
         assert_eq!(dropped_unlocked.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn pending_ready_ignores_unexpired_idle_chunks() {
+        use super::{IDLE_US, pending_ready};
+        assert!(!pending_ready(false, u64::MAX, 100));
+        assert!(!pending_ready(false, 100 + IDLE_US, 100 + IDLE_US - 1));
+        assert!(pending_ready(false, 100 + IDLE_US, 100 + IDLE_US));
+        assert!(pending_ready(false, 100 + IDLE_US, 100 + IDLE_US + 50));
+        assert!(pending_ready(true, u64::MAX, 0));
+    }
+
+    #[test]
+    fn geometry_copy_queue_routing_gates_wine_amd_and_gpu_written_buffers() {
+        use super::{Class, geo_maps_use_copy_queue, route_geometry_map_to_copy};
+        // Only native Windows non-AMD enables copy-queue geometry tile maps.
+        assert!(geo_maps_use_copy_queue(false, false));
+        assert!(!geo_maps_use_copy_queue(true, false));
+        assert!(!geo_maps_use_copy_queue(false, true));
+        assert!(!geo_maps_use_copy_queue(true, true));
+        // Read-only Class::Geometry uses copy_queue; UAV-written geometry and RT classes stay on GRAPHICS.
+        assert!(route_geometry_map_to_copy(true, Class::Geometry, false));
+        assert!(!route_geometry_map_to_copy(true, Class::Geometry, true));
+        assert!(!route_geometry_map_to_copy(false, Class::Geometry, false));
+        assert!(!route_geometry_map_to_copy(true, Class::Positions, false));
+        assert!(!route_geometry_map_to_copy(true, Class::Structures, false));
+    }
+
+    #[test]
+    #[ignore = "isolated D3D12 hardware with debug layer and tiled resources tier 2"]
+    fn copy_queue_update_tile_mappings_maps_reserved_buffer_and_copies_bytes() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows::Win32::System::Threading::{CreateEventA, WaitForSingleObject};
+        use windows::core::Interface;
+
+        use windows::Win32::Graphics::Dxgi::*;
+
+        // SAFETY: this test must be run alone to enable debug before device creation.
+        unsafe {
+            let mut layer: Option<ID3D12Debug> = None;
+            D3D12GetDebugInterface(&mut layer).unwrap();
+            layer.unwrap().EnableDebugLayer();
+        }
+        // SAFETY: the default adapter selection matches the host, and the DXGI
+        // lookup uses the LUID of that device.
+        let (device, _adapter, desc) = unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter: IDXGIAdapter3 = factory.EnumAdapterByLuid(device.GetAdapterLuid()).unwrap();
+            let desc = adapter.GetDesc1().unwrap();
+            (device, adapter, desc)
+        };
+        assert_eq!(
+            desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32,
+            0,
+            "the selected adapter must be hardware"
+        );
+        let description = String::from_utf16_lossy(&desc.Description);
+        eprintln!("D3D12 adapter: {}", description.trim_end_matches('\0'));
+
+        let info: ID3D12InfoQueue = device.cast().unwrap();
+        let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        // SAFETY: the buffer matches the queried feature size.
+        unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS,
+                (&raw mut opts).cast(),
+                size_of_val(&opts) as u32,
+            )
+        }.unwrap();
+        assert!(opts.TiledResourcesTier.0 >= D3D12_TILED_RESOURCES_TIER_2.0);
+        // SAFETY: one mapped tile, live resources and allocators through fence completion.
+        unsafe {
+            let copy_queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                    ..Default::default()
+                })
+                .expect("create copy queue");
+            let tile_bytes = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
+            let buf_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: tile_bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut reserved: Option<ID3D12Resource> = None;
+            device
+                .CreateReservedResource(&buf_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut reserved)
+                .expect("create reserved buffer");
+            let reserved = reserved.unwrap();
+
+            let mut heap: Option<ID3D12Heap> = None;
+            device
+                .CreateHeap(
+                    &D3D12_HEAP_DESC {
+                        SizeInBytes: tile_bytes,
+                        Properties: D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        Alignment: tile_bytes,
+                        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                    },
+                    &mut heap,
+                )
+                .expect("create default heap");
+            let heap = heap.unwrap();
+
+            let mut upload: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..buf_desc },
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut upload,
+                )
+                .expect("create upload");
+            let upload = upload.unwrap();
+            let mut readback: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..buf_desc },
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut readback,
+                )
+                .expect("create readback");
+            let readback = readback.unwrap();
+
+            let mut up_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+            upload.Map(0, None, Some(&mut up_ptr)).expect("map upload");
+            let pattern: [u8; 256] = core::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(11));
+            core::ptr::copy_nonoverlapping(pattern.as_ptr(), up_ptr.cast::<u8>(), pattern.len());
+            upload.Unmap(0, None);
+
+            // Map tile directly on COPY queue, then copy upload -> reserved -> readback on the same queue.
+            let coord = D3D12_TILED_RESOURCE_COORDINATE { X: 0, Y: 0, Z: 0, Subresource: 0 };
+            let size = D3D12_TILE_REGION_SIZE { NumTiles: 1, UseBox: false.into(), ..Default::default() };
+            let flag = D3D12_TILE_RANGE_FLAG_NONE;
+            let offset = 0u32;
+            let count = 1u32;
+            copy_queue.UpdateTileMappings(
+                &reserved,
+                1,
+                Some(&coord),
+                Some(&size),
+                Some(&heap),
+                1,
+                Some(&flag),
+                Some(&offset),
+                Some(&count),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+
+            let alloc: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)
+                .expect("create copy alloc");
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &alloc, None)
+                .expect("create copy list");
+            list.CopyBufferRegion(&reserved, 0, &upload, 0, pattern.len() as u64);
+            list.Close().expect("close copy list 1");
+            copy_queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+
+            // Second copy list reads back from the mapped reserved buffer.
+            let alloc2: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)
+                .expect("create copy alloc 2");
+            let list2: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &alloc2, None)
+                .expect("create copy list 2");
+            list2.CopyBufferRegion(&readback, 0, &reserved, 0, pattern.len() as u64);
+            list2.Close().expect("close copy list 2");
+            copy_queue.ExecuteCommandLists(&[Some(list2.cast().unwrap())]);
+
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            let event = CreateEventA(None, false, false, None).expect("event");
+            copy_queue.Signal(&fence, 1).expect("signal");
+            fence.SetEventOnCompletion(1, event).expect("set event");
+            let wait = WaitForSingleObject(event, 30_000);
+            windows::Win32::Foundation::CloseHandle(event).unwrap();
+            assert_eq!(wait, windows::Win32::Foundation::WAIT_OBJECT_0);
+
+            let mut rb_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+            readback.Map(0, None, Some(&mut rb_ptr)).expect("map readback");
+            let got = core::slice::from_raw_parts(rb_ptr.cast::<u8>(), pattern.len());
+            assert_eq!(got, &pattern[..], "copy_queue UpdateTileMappings + CopyBufferRegion mismatch");
+            readback.Unmap(0, None);
+        }
+        let mut errors = Vec::new();
+        // SAFETY: snapshot reads into a sufficiently sized, aligned message buffer.
+        unsafe {
+            for i in 0..info.GetNumStoredMessages() {
+                let mut size = 0;
+                info.GetMessage(i, None, &mut size).unwrap();
+                let mut buf = vec![0u64; size.div_ceil(8)];
+                let ptr = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                info.GetMessage(i, Some(ptr), &mut size).unwrap();
+                let m = &*ptr;
+                let bytes = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength);
+                eprintln!(
+                    "severity={} id={} {}",
+                    m.Severity.0,
+                    m.ID.0,
+                    String::from_utf8_lossy(bytes)
+                );
+                if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 {
+                    errors.push(m.ID.0);
+                }
+            }
+        }
+        assert!(errors.is_empty(), "{errors:?}");
     }
 }
