@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Legend (Legend[FAC]) — Fidelity first. Portable Xbox Series X|S Compatibility Layer</title>
+  <meta name="description" content="Legend — Fidelity first. Portable all-in-one launcher and Xbox Series X|S compatibility layer for Windows and Linux/Proton (NVIDIA, AMD, Intel Arc). Unstripped visuals, zero draw drops, steady frame pacing, tested on 8 GB and 16+ GB GPUs. GPL-3.0, no game files.">
+  <link rel="canonical" href="https://fixafail.github.io/Legend/">
+  <meta name="robots" content="index, follow">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://fixafail.github.io/Legend/">
+  <meta property="og:title" content="Legend (Legend[FAC]) — Fidelity first.">
+  <meta property="og:description" content="Portable all-in-one launcher &amp; Xbox Series X|S compatibility layer for Windows &amp; Linux (NVIDIA, AMD, Arc). Full visuals, zero graphics shortcuts, smooth frame pacing, 8 GB &amp; 16+ GB ready. GPL-3.0, no game files.">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="Legend (Legend[FAC]) — Fidelity first.">
+  <meta name="twitter:description" content="Portable Windows &amp; Linux compatibility layer (NVIDIA, AMD, Arc): full visuals, zero draw drops, steady frame pacing, 8 GB+ tested. GPL-3.0, no game files.">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "Legend (Legend[FAC])",
+    "operatingSystem": "Windows 10, Windows 11, Linux (Proton)",
+    "applicationCategory": "UtilitiesApplication",
+    "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+    "url": "https://fixafail.github.io/Legend/",
+    "downloadUrl": "https://github.com/fixafail/Legend/releases/latest",
+    "codeRepository": "https://github.com/fixafail/Legend",
+    "description": "Portable all-in-one Xbox Series X|S compatibility layer and launcher focused on unstripped graphics, zero draw drops, steady frame pacing, and 8 GB + 16 GB GPU stability."
+  }
+  </script>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --panel: #121722;
+      --panel-border: #232c3d;
+      --text: #e6ecf5;
+      --muted: #9aa7bd;
+      --accent: #f59e0b;
+      --accent-soft: rgba(245, 158, 11, 0.14);
+      --blue: #60a5fa;
+      --green: #34d399;
+      --maxw: 980px;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: radial-gradient(1200px 600px at 50% -120px, #172133 0%, var(--bg) 62%);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+      line-height: 1.6;
+    }
+    a { color: var(--blue); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .wrap {
+      max-width: var(--maxw);
+      margin: 0 auto;
+      padding: 40px 20px 72px;
+    }
+    header {
+      text-align: center;
+      padding: 28px 0 36px;
+    }
+    .badge {
+      display: inline-block;
+      font-size: 0.82rem;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--accent);
+      background: var(--accent-soft);
+      border: 1px solid rgba(245, 158, 11, 0.35);
+      padding: 4px 12px;
+      border-radius: 999px;
+      margin-bottom: 16px;
+    }
+    h1 {
+      margin: 0 0 10px;
+      font-size: clamp(2rem, 5vw, 3.1rem);
+      line-height: 1.15;
+      letter-spacing: -0.02em;
+    }
+    .tagline {
+      font-size: clamp(1.05rem, 2.4vw, 1.3rem);
+      color: var(--muted);
+      max-width: 720px;
+      margin: 0 auto 28px;
+    }
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 12px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 12px 22px;
+      border-radius: 10px;
+      font-weight: 600;
+      font-size: 0.98rem;
+      border: 1px solid var(--panel-border);
+      background: var(--panel);
+      color: var(--text);
+      transition: transform 0.12s ease, border-color 0.12s ease, background 0.12s ease;
+    }
+    .btn:hover {
+      text-decoration: none;
+      transform: translateY(-1px);
+      border-color: #3b4a66;
+    }
+    .btn-primary {
+      background: var(--accent);
+      color: #0b0e14;
+      border-color: var(--accent);
+    }
+    .btn-primary:hover {
+      background: #fbbf24;
+      border-color: #fbbf24;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));
+      gap: 16px;
+      margin: 28px 0 36px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--panel-border);
+      border-radius: 14px;
+      padding: 20px 22px;
+    }
+    .card h2 {
+      margin: 0 0 8px;
+      font-size: 1.08rem;
+      color: var(--text);
+    }
+    .card p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.95rem;
+    }
+    .section {
+      background: var(--panel);
+      border: 1px solid var(--panel-border);
+      border-radius: 14px;
+      padding: 24px;
+      margin-bottom: 20px;
+    }
+    .section h2 {
+      margin: 0 0 12px;
+      font-size: 1.25rem;
+    }
+    ul.clean {
+      margin: 0;
+      padding-left: 20px;
+      color: var(--muted);
+    }
+    ul.clean li { margin-bottom: 8px; }
+    ul.clean strong { color: var(--text); }
+    .pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 12px;
+    }
+    .pill {
+      font-size: 0.85rem;
+      color: var(--text);
+      background: #1a2233;
+      border: 1px solid var(--panel-border);
+      border-radius: 8px;
+      padding: 5px 11px;
+    }
+    .pill.ok { border-color: rgba(52, 211, 153, 0.35); color: var(--green); }
+    .notice {
+      font-size: 0.9rem;
+      color: var(--muted);
+      border-left: 3px solid var(--accent);
+      padding: 12px 16px;
+      background: rgba(255, 255, 255, 0.02);
+      border-radius: 0 10px 10px 0;
+      margin-top: 28px;
+    }
+    footer {
+      margin-top: 40px;
+      padding-top: 20px;
+      border-top: 1px solid var(--panel-border);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+      color: var(--muted);
+      font-size: 0.88rem;
+    }
+    footer nav { display: flex; flex-wrap: wrap; gap: 16px; }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <header>
+      <div class="badge">Fidelity first &middot; GPL-3.0-or-later</div>
+      <h1>Legend (Legend[FAC])</h1>
+      <p class="tagline">
+        Portable all-in-one Xbox Series X|S compatibility layer &amp; launcher for Windows and Linux/Proton.
+        Full visuals without graphics shortcuts, steady frame pacing, and real engine fixes — built and tested for both 8 GB and 16+ GB GPUs.
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="https://github.com/fixafail/Legend/releases/latest">Download Latest Release</a>
+        <a class="btn" href="https://github.com/fixafail/Legend">GitHub Source &amp; Docs</a>
+        <a class="btn" href="https://fluxer.fixafail.dev">Community (Fluxer)</a>
+      </div>
+    </header>
+
+    <section class="grid" aria-label="Core Highlights">
+      <article class="card">
+        <h2>Unstripped Visuals — Zero Shortcuts</h2>
+        <p>Performance never comes from disabling denoisers, hiding Series S downgrades inside Series X presets, or dropping draw calls. Bugs are fixed at the root — with 0 DXIL validator errors across the full shader corpus.</p>
+      </article>
+      <article class="card">
+        <h2>Smooth Frame Pacing</h2>
+        <p>Background mip-buffer priming, lock-striped copy-queue batching, streaming-pause synchronization, and built-in F9 telemetry (FPS, 1% / 0.1% lows, frametime graph, live <code>drops / misses</code>).</p>
+      </article>
+      <article class="card">
+        <h2>Tested on 8 GB &amp; 16+ GB GPUs</h2>
+        <p>Dedicated Series S (8 GB VRAM / 16 GB RAM) and Series X (16+ GB VRAM) verification with auto-protected presets, sharper nearby textures, and full hair &amp; ray-traced shadow fidelity.</p>
+      </article>
+      <article class="card">
+        <h2>One Portable Binary</h2>
+        <p><code>Legend-FAC.exe</code> combines the native launcher, lossless <code>settings.ini</code> editor, byte-verified save importer, SHA-256 auto-updater, and runtime — no Electron or background bloat.</p>
+      </article>
+      <article class="card">
+        <h2>NVIDIA, AMD &amp; Intel Arc</h2>
+        <p>Supports Windows 10/11 x64 and Linux/Proton (<code>vkd3d-proton</code>) with dedicated AMD RDNA 2/3/4 Wave64 fixes, 1-click NVIDIA 2 GB shader heap setup, DLSS/FSR/DittoSR, HDR10, and Ultrawide.</p>
+      </article>
+      <article class="card">
+        <h2>Safe by Design</h2>
+        <p>Your game folder is treated as strictly read-only. Before modifying any settings or importing saves, Legend creates a timestamped backup and verifies every file byte-for-byte.</p>
+      </article>
+    </section>
+
+    <section class="section">
+      <h2>Quick Start</h2>
+      <ul class="clean">
+        <li><strong>1. Download &amp; extract</strong> the latest release zip from <a href="https://github.com/fixafail/Legend/releases/latest">GitHub Releases</a> into its own folder (outside your game folder).</li>
+        <li><strong>2. Launch <code>Legend-FAC.exe</code></strong> and point it to your game executable. Use <em>Import Saves &amp; Settings</em> if migrating from an existing setup.</li>
+        <li><strong>3. Click <code>PLAY</code></strong> — shaders pre-translate once with a live progress bar; subsequent launches start immediately.</li>
+      </ul>
+      <div class="pills">
+        <span class="pill ok">Windows 10 / 11 x64</span>
+        <span class="pill ok">Linux / Proton</span>
+        <span class="pill">NVIDIA RTX 20 / 30 / 40 / 50</span>
+        <span class="pill">AMD RX 6000 / 7000 / 9000</span>
+        <span class="pill">Intel Arc B-Series</span>
+        <span class="pill">DX12 SM 6.6 + SV_Barycentrics</span>
+      </div>
+    </section>
+
+    <section class="section">
+      <h2>Documentation &amp; Guides</h2>
+      <ul class="clean">
+        <li><a href="https://github.com/fixafail/Legend/blob/main/README.md">Full README &amp; Verified Measurements</a></li>
+        <li><a href="https://github.com/fixafail/Legend/blob/main/docs/setup-and-quickstart.md">Setup, Quick Start &amp; Save Migration</a></li>
+        <li><a href="https://github.com/fixafail/Legend/blob/main/docs/troubleshooting-and-crashes.md">Troubleshooting, Exit Codes &amp; Crash Diagnostics</a></li>
+        <li><a href="https://github.com/fixafail/Legend/blob/main/docs/controls-and-input.md">Controls, Mouse &amp; Keyboard, DualSense &amp; Mods</a></li>
+        <li><a href="https://github.com/fixafail/Legend/blob/main/docs/faq.md">Architecture FAQ &amp; Building from Source</a></li>
+      </ul>
+    </section>
+
+    <div class="notice">
+      <strong>Legal Notice:</strong> Legend is an independent open-source project licensed under <strong>GPL-3.0-or-later</strong>.
+      It contains <strong>no game files, game code, game assets, saves, caches, or proprietary SDK binaries</strong>.
+      You must supply your own lawfully obtained copy of any title. Legend is not affiliated with or endorsed by Rockstar Games, Take-Two Interactive, or Microsoft.
+    </div>
+
+    <footer>
+      <span>Legend (Legend[FAC]) &middot; Fidelity first. &middot; GPL-3.0-or-later</span>
+      <nav aria-label="Links">
+        <a href="https://github.com/fixafail/Legend">Repository</a>
+        <a href="https://github.com/fixafail/Legend/releases">Releases</a>
+        <a href="https://github.com/fixafail/Legend/blob/main/CREDITS.md">Credits</a>
+        <a href="https://github.com/fixafail/Legend/blob/main/LICENSE">License</a>
+      </nav>
+    </footer>
+  </main>
+</body>
+</html>
