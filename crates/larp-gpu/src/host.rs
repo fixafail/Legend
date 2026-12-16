@@ -1,3 +1,5 @@
+// Card constant pool adapted from fixafail/Razor d61a4e9 (GPL-3.0-or-later).
+// Table packing and copy accounting adapted from fixafail/Razor 47dacdd (GPL-3.0-or-later).
 // Host safety changes adapted from fixafail/Razor 5bc2047 (GPL-3.0-or-later). See CREDITS.md.
 // Placed mip visibility adapted from RicerBoy/DropItLikeItsHot 3cce948 and
 // NoneNameDev/SomeRandomGame 82d9a95 (GPL-3.0-or-later). See CREDITS.md.
@@ -639,6 +641,32 @@ static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// was put on the queue).
 static COPY_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Latest copy-queue fence value carrying work of each [`CopyClass`],
+/// used by [`Host::behind_copies`] to attribute real GPU waits to classes
+/// that still have unfinished copies in flight (`class_fence > completed`).
+static COPY_CLASS_FENCE: [std::sync::atomic::AtomicU64; COPY_CLASSES] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; COPY_CLASSES];
+
+/// Since the last frame line: how many unreached copy-queue waits had at
+/// least one unfinished copy of each [`CopyClass`] still in flight.
+static COPY_WAIT_BY_CLASS: [std::sync::atomic::AtomicU64; COPY_CLASSES] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; COPY_CLASSES];
+
+/// Returns the bitmask of [`CopyClass`]es whose latest fence value is still
+/// ahead of the copy queue's completed fence `done`.
+#[inline]
+fn unfinished_copy_classes(class_fences: [u64; COPY_CLASSES], done: u64) -> u8 {
+    let mut mask = 0u8;
+    let mut i = 0;
+    while i < COPY_CLASSES {
+        if class_fences[i] > done {
+            mask |= 1u8 << i;
+        }
+        i += 1;
+    }
+    mask
+}
+
 /// Since the last frame line: per [`CopyClass`], the copies the copy queue
 /// was sent and their bytes; then its lists (each an `ExecuteCommandLists`
 /// call of its own) and its fence signals.
@@ -914,6 +942,7 @@ mod copy_span_tests {
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let wait_by_class = COPY_WAIT_BY_CLASS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     crate::record_stats::report(frames, &c[..2 * COPY_CLASSES]);
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
         return;
@@ -931,7 +960,8 @@ pub(crate) fn copy_line(frames: f64) {
     copy_say!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
-         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
+         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached \
+         (in-flight classes: heap {:.1}, obj {:.1}, taken {:.1}, pieces {:.1})",
         h.0,
         h.1,
         o.0,
@@ -944,6 +974,10 @@ pub(crate) fn copy_line(frames: f64) {
         n(c[COPY_SIGNAL_COUNT]),
         n(waits[0]),
         n(waits[1]),
+        n(wait_by_class[CopyClass::Heap as usize]),
+        n(wait_by_class[CopyClass::Object as usize]),
+        n(wait_by_class[CopyClass::Taken as usize]),
+        n(wait_by_class[CopyClass::Pieces as usize]),
     );
 }
 
@@ -3310,10 +3344,10 @@ pub(crate) struct HostList {
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
-    /// A device-local buffer constant buffer views of the list read, filled by copies on the card ([`HostList::card_constants`]):
-    /// the buffer, the bytes used, and whether it is in the constant buffer
-    /// state (it decays to the common state when a submission has run).
-    card_constants: Mutex<Option<(ID3D12Resource, u64, bool)>>,
+    /// Globally pooled device-local slab(s) for card-side constant copies
+    /// ([`HostList::card_constants`]); taken from [`CARD_CONST_SPARE`] on
+    /// first use and returned on reset and drop (zero VRAM pinned on idle lists).
+    card_constants: Mutex<CardConstants>,
     /// What those copies read: the host copy (its pointer) and the title
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
@@ -4441,6 +4475,141 @@ impl<T> Spare<T> {
         self.bytes += size;
         self.kept.push((thing, size));
         None
+    }
+}
+
+/// Initial slab size for `HostList::card_constants` (`256 KiB`), avoiding a
+/// permanent 1 MiB per-list allocation for lists with a few constant copies.
+const CARD_CONST_FIRST: u64 = 256 << 10;
+/// Overflow slab size for `HostList::card_constants` (`1 MiB`).
+const CARD_CONST_FULL: u64 = 1 << 20;
+/// Global spare VRAM cap for pooled `card_constants` slabs (`32 MiB`).
+/// Excess slabs returned on `HostList::clear()` / `Drop` are released outside
+/// the pool lock instead of hoarded.
+const CARD_CONST_SPARE_MOST: u64 = 32 << 20;
+
+/// Global spare pool for `card_constants` device-local `Pool::Bind` slabs,
+/// mirroring [`Spare`] with a tight [`CARD_CONST_SPARE_MOST`] VRAM cap.
+struct CardConstPool<T> {
+    first: Vec<T>,
+    full: Vec<T>,
+    bytes: u64,
+}
+
+impl<T> CardConstPool<T> {
+    fn new() -> Self {
+        Self {
+            first: Vec::with_capacity((CARD_CONST_SPARE_MOST / CARD_CONST_FIRST) as usize),
+            full: Vec::with_capacity((CARD_CONST_SPARE_MOST / CARD_CONST_FULL) as usize),
+            bytes: 0,
+        }
+    }
+
+    fn take(&mut self, size: u64) -> Option<T> {
+        let slab = match size {
+            CARD_CONST_FIRST => self.first.pop()?,
+            CARD_CONST_FULL => self.full.pop()?,
+            _ => return None,
+        };
+        self.bytes -= size;
+        Some(slab)
+    }
+
+    /// Admits returned slabs up to [`CARD_CONST_SPARE_MOST`]. Excess slabs
+    /// remain in `slabs` so the caller drops their COM resources outside the lock.
+    fn give(&mut self, slabs: &mut Vec<(T, u64)>) {
+        let kept = slabs.extract_if(.., |&mut (_, size)| {
+            if !matches!(size, CARD_CONST_FIRST | CARD_CONST_FULL)
+                || size > CARD_CONST_SPARE_MOST - self.bytes
+            {
+                return false;
+            }
+            self.bytes += size;
+            true
+        });
+        for (slab, size) in kept {
+            if size == CARD_CONST_FIRST {
+                self.first.push(slab);
+            } else {
+                self.full.push(slab);
+            }
+        }
+    }
+}
+
+static CARD_CONST_SPARE: std::sync::LazyLock<Mutex<CardConstPool<ID3D12Resource>>> =
+    std::sync::LazyLock::new(|| Mutex::new(CardConstPool::new()));
+
+fn take_card_const_slab(host: &Host, size: u64) -> Option<ID3D12Resource> {
+    if let Some(slab) = CARD_CONST_SPARE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take(size)
+    {
+        return Some(slab);
+    }
+    let buffer = host.uav_buffer(Pool::Bind, size)?;
+    name(&buffer, || "list constants on the card".into());
+    Some(buffer)
+}
+
+/// Detach active slabs before taking the global pool lock or releasing COM
+/// references.
+fn return_card_constants(constants: &Mutex<CardConstants>) {
+    let mut slabs = {
+        let mut active = constants.lock().unwrap_or_else(|e| e.into_inner());
+        active.used = 0;
+        active.readable = false;
+        std::mem::take(&mut active.slabs)
+    };
+    if !slabs.is_empty() {
+        CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner()).give(&mut slabs);
+    }
+    // Excess buffers drop here, outside both locks.
+}
+
+/// Per-list active `card_constants` slabs. Returns all slabs to
+/// [`CARD_CONST_SPARE`] on `clear()` and `Drop` (zero pinned VRAM on idle lists).
+#[derive(Default)]
+struct CardConstants {
+    slabs: Vec<(ID3D12Resource, u64)>,
+    used: u64,
+    readable: bool,
+}
+
+impl Drop for CardConstants {
+    fn drop(&mut self) {
+        let mut slabs = std::mem::take(&mut self.slabs);
+        if !slabs.is_empty() {
+            CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner()).give(&mut slabs);
+        }
+        // Excess buffers drop here, outside the pool lock.
+    }
+}
+
+impl CardConstants {
+    fn alloc(&mut self, host: &Host, room: u64) -> Option<(ID3D12Resource, u64, bool)> {
+        if let Some((buf, cap)) = self.slabs.last()
+            && room <= cap.saturating_sub(self.used)
+        {
+            let at = self.used;
+            self.used += room;
+            let was_readable = self.readable;
+            return Some((buf.clone(), at, was_readable));
+        }
+        let size = if self.slabs.is_empty() && room <= CARD_CONST_FIRST {
+            CARD_CONST_FIRST
+        } else if room <= CARD_CONST_FULL {
+            CARD_CONST_FULL
+        } else {
+            return None;
+        };
+        let slab = take_card_const_slab(host, size)?;
+        let out = slab.clone();
+        self.slabs.push((slab, size));
+        self.used = room;
+        self.readable = false;
+        Some((out, 0, false))
     }
 }
 
@@ -9086,12 +9255,10 @@ impl Host {
     }
 
     /// Ahead of submission `number`'s lists, under the submission lock:
-    /// `copies` go to the copy queue in the order given, which is the order
-    /// their bytes were taken ([`copy_runs`]: a copy all of whose bytes
-    /// later ones write is left out; each run is a list of its own and an
-    /// `ExecuteCommandLists` call of its own, in order, its copies writing no
-    /// byte another copy of the run writes; a byte two runs write is written
-    /// by the later run last, the calls finishing in order on the queue).
+    /// `copies` go to the copy queue in last-writer-wins order
+    /// (`copy_stream::prepare` resolves every byte to its latest writer so
+    /// all emitted `CopyBufferRegion` spans are strictly disjoint and record
+    /// into a single copy command list with zero intra-list barriers).
     /// The copy queue's fence is signalled behind them where the next host
     /// submission's queue goes behind them ([`Host::behind_copies`]), so
     /// that one submission's sends of every class take one signal. The lists
@@ -9153,6 +9320,12 @@ impl Host {
             fail(format_args!("copies could not be sent on the copy queue ({e})"));
         }
         keep_copy(number, (lease, list));
+        let next_fence = self.copy_sent.load(Ordering::Acquire) + 1;
+        for k in 0..COPY_CLASSES {
+            if local[2 * k] != 0 {
+                COPY_CLASS_FENCE[k].store(next_fence, Ordering::Relaxed);
+            }
+        }
         for (idx, val) in local.into_iter().enumerate() {
             if val != 0 {
                 COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -9197,7 +9370,8 @@ impl Host {
         waited[queue] = value;
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: a plain query.
-        if unsafe { self.copy_fence.GetCompletedValue() } >= value {
+        let done = unsafe { self.copy_fence.GetCompletedValue() };
+        if done >= value {
             return;
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
@@ -9206,6 +9380,13 @@ impl Host {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
+        let class_fences = COPY_CLASS_FENCE.each_ref().map(|f| f.load(Ordering::Relaxed));
+        let mut mask = unfinished_copy_classes(class_fences, done);
+        while mask != 0 {
+            let k = mask.trailing_zeros() as usize;
+            COPY_WAIT_BY_CLASS[k].fetch_add(1, Ordering::Relaxed);
+            mask &= mask - 1;
+        }
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
     }
 
@@ -13491,11 +13672,9 @@ impl HostList {
         self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
-        if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            // Every submission of the list has run: the buffer is free, and
-            // in the common state again.
-            (c.1, c.2) = (0, false);
-        }
+        // Every submission of the list has run: return pooled card_constants
+        // slabs to CARD_CONST_SPARE (buffers decay back to COMMON on GPU completion).
+        return_card_constants(&self.card_constants);
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pix_depth.store(0, Ordering::Relaxed);
         {
@@ -14168,26 +14347,14 @@ impl HostList {
         address: u64,
         len: u64,
     ) -> Option<(ID3D12Resource, u64)> {
-        const SIZE: u64 = 1 << 20;
         let host = host()?;
         let offset = shadow.offset_in(address)?;
         if len == 0 || shadow.left(address) < len {
             return None;
         }
-        let room = len.next_multiple_of(256);
+        let room = len.checked_next_multiple_of(256)?;
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
-        if c.is_none() {
-            let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
-            name(&buffer, || "list constants on the card".into());
-            *c = Some((buffer, 0, false));
-        }
-        let (buffer, used, readable) = c.as_mut()?;
-        let buffer: &ID3D12Resource = buffer;
-        if *used + room > SIZE {
-            return None;
-        }
-        let at = *used;
-        *used += room;
+        let (buffer, at, was_readable) = c.alloc(host, room)?;
         // Read as a constant buffer (a root view) and through a raw view (a
         // table's constants): omit PIXEL_SHADER_RESOURCE on COMPUTE lists.
         let constants = if self.compute {
@@ -14205,23 +14372,23 @@ impl HostList {
             // batched with the destination copy-dest transition when already readable.
             let mut before = [D3D12_RESOURCE_BARRIER::default(), D3D12_RESOURCE_BARRIER::default()];
             let mut count = 0usize;
-            if *readable {
-                before[count] = transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST);
+            if was_readable {
+                before[count] = transition(&buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST);
                 count += 1;
             }
             before[count] = uav_barrier_for(&shadow.buffer);
             count += 1;
             self.note_gpu_work();
             self.list.ResourceBarrier(&before[..count]);
-            self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
-            self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
-            *readable = true;
+            self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
+            self.list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+            c.readable = true;
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
                 std::ptr::from_ref(shadow) as usize,
                 address as usize,
                 (address + len) as usize,
             ));
-            Some((buffer.clone(), at))
+            Some((buffer, at))
         }
     }
 
@@ -14496,11 +14663,12 @@ impl HostList {
     /// `len` bytes of upload memory (256-byte aligned) until the list is
     /// reset: the host GPU address and the CPU pointer.
     pub(crate) fn scratch(&self, len: u64) -> Option<(u64, *mut u8)> {
-        self.scratch_at(len, false).map(|(_, gpu, data)| (gpu, data))
+        self.scratch_at(len, false, 256).map(|(_, gpu, data)| (gpu, data))
     }
 
-    /// As [`Self::scratch`], for a view of the bytes: the buffer they are
-    /// in and their offset there, the host GPU address and the CPU pointer.
+    /// As [`Self::scratch`], for a view of the bytes (256-byte aligned): the
+    /// buffer they are in and their offset there, the host GPU address and the
+    /// CPU pointer.
     ///
     /// The buffer is lent, not counted (no AddRef, and no Release when the
     /// caller is done: a count every recording thread's binds changed
@@ -14512,15 +14680,25 @@ impl HostList {
     /// takes a count of its own (`InterfaceRef::to_owned`).
     #[allow(clippy::type_complexity)]
     pub(crate) fn scratch_view(&self, len: u64) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, u64, *mut u8)> {
-        let (place, gpu, data) = self.scratch_at(len, true)?;
+        let (place, gpu, data) = self.scratch_at(len, true, 256)?;
+        let (buffer, offset) = place?;
+        Some((buffer, offset, gpu, data))
+    }
+
+    /// As [`Self::scratch_view`], packed on 16-byte
+    /// (`D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT`) boundaries for small descriptor
+    /// table lists read via raw SRVs (`t<SLOT_TABLES>`) and fixed-list rebasing.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn scratch_view_packed(&self, len: u64) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, u64, *mut u8)> {
+        let (place, gpu, data) = self.scratch_at(len, true, 16)?;
         let (buffer, offset) = place?;
         Some((buffer, offset, gpu, data))
     }
 
     /// [`Self::scratch`]; with `place`, also the buffer, lent as
-    /// [`Self::scratch_view`] says, and the offset in it.
+    /// [`Self::scratch_view`] says, and the offset in it, aligned to `align`.
     #[allow(clippy::type_complexity)]
-    fn scratch_at(&self, len: u64, place: bool) -> Option<(Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64)>, u64, *mut u8)> {
+    fn scratch_at(&self, len: u64, place: bool, align: u64) -> Option<(Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64)>, u64, *mut u8)> {
         // SAFETY: a buffer the list holds until its reset or release, which
         // a recording call that borrows the list does not see happen
         // ([`Self::scratch_view`]).
@@ -14529,19 +14707,20 @@ impl HostList {
         };
         let host = host()?;
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        let len = len.max(1).next_multiple_of(256);
+        let len = len.max(1).checked_next_multiple_of(align)?;
         if len > SCRATCH_CHUNK {
-            let (buffer, data, _) = scratch_buffer(host, len)?;
-            name(&buffer, || format!("list scratch {len:#x}"));
+            let alloc_len = len.checked_next_multiple_of(256)?;
+            let (buffer, data, _) = scratch_buffer(host, alloc_len)?;
+            name(&buffer, || format!("list scratch {alloc_len:#x}"));
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             let place = place.then(|| (lent(&buffer), 0));
-            self.deferred().hold_upload(buffer, len);
+            self.deferred().hold_upload(buffer, alloc_len);
             return Some((place, gpu, data));
         }
-        // The chunk in use while `len` fits in what is left of it, else the
-        // next one (a list's first chunk may be a small one).
-        while s.current < s.chunks.len() && s.used + len > s.chunks[s.current].1 {
+        // The chunk in use while `len` fits at `align` in what is left of it,
+        // else the next one (a list's first chunk may be a small one).
+        while s.current < s.chunks.len() && scratch_fit(s.used, s.chunks[s.current].1, len, align).is_none() {
             (s.current, s.used) = (s.current + 1, 0);
         }
         if s.current == s.chunks.len() {
@@ -14556,8 +14735,7 @@ impl HostList {
         }
         let cur = s.current;
         let (data, gpu) = (s.chunks[cur].0.data, s.chunks[cur].0.gpu);
-        let at = s.used;
-        let next_used = at + len;
+        let (at, next_used) = scratch_fit(s.used, s.chunks[cur].1, len, align)?;
         s.used = next_used;
         s.chunks[cur].2 = next_used;
         let place = place.then(|| (lent(s.chunks[cur].0.gpu_buffer()), at));
@@ -22211,6 +22389,16 @@ mod graphics_queue_lock_tests {
     }
 }
 
+/// Computes the next `align`-byte aligned `(offset, next_used)` inside a
+/// scratch chunk of `cap` bytes, returning `None` if `len` does not fit.
+#[inline]
+fn scratch_fit(used: u64, cap: u64, len: u64, align: u64) -> Option<(u64, u64)> {
+    let len = len.max(1).checked_next_multiple_of(align)?;
+    let at = used.checked_next_multiple_of(align)?;
+    let next = at.checked_add(len)?;
+    (next <= cap).then_some((at, next))
+}
+
 #[cfg(test)]
 mod scratch_mirror_tests {
     use super::{should_mirror_scratch, subtract_intervals};
@@ -22370,5 +22558,84 @@ mod scratch_mirror_tests {
         ));
         // Empty earlier writes never conflict (fast path).
         assert!(!steps_conflict_with_writes(&[], &[], &[Step::Run(Box::new(|| {}))]));
+    }
+
+    #[test]
+    fn scratch_fails_closed_on_rounding_overflow() {
+        use super::scratch_fit;
+        assert_eq!(scratch_fit(u64::MAX - 2, u64::MAX, 1, 16), None);
+        assert_eq!(scratch_fit(0, u64::MAX, u64::MAX, 256), None);
+        assert_eq!(scratch_fit(0, 256, 1, 0), None);
+    }
+
+    #[test]
+    fn scratch_fit_packs_16b_table_lists_and_realigns_256b_cbvs() {
+        use super::scratch_fit;
+        // Two 32-byte descriptor lists pack back-to-back at 0 and 32 instead of 0 and 256.
+        assert_eq!(scratch_fit(0, 1024, 32, 16), Some((0, 32)));
+        assert_eq!(scratch_fit(32, 1024, 20, 16), Some((32, 64)));
+        // A 1-byte packed allocation rounds to 16 bytes (raw SRV alignment).
+        assert_eq!(scratch_fit(64, 1024, 1, 16), Some((64, 80)));
+        // Mixing a 256-byte CBV advances cleanly to the next 256-byte boundary.
+        assert_eq!(scratch_fit(80, 1024, 64, 256), Some((256, 512)));
+        // Packed allocation right after a 256-byte block resumes at 512.
+        assert_eq!(scratch_fit(512, 1024, 48, 16), Some((512, 560)));
+        // Overflow past chunk capacity forces rollover to next chunk.
+        assert_eq!(scratch_fit(1008, 1024, 32, 16), None);
+        assert_eq!(scratch_fit(1008, 1024, 16, 16), Some((1008, 1024)));
+    }
+
+    #[test]
+    fn unfinished_copy_classes_attributes_only_inflight_fences() {
+        use super::{CopyClass, unfinished_copy_classes};
+        let fences = [10, 5, 12, 0];
+        // At done=5: Heap(10) and Taken(12) are in flight; Object(5) and Pieces(0) are done.
+        let mask = unfinished_copy_classes(fences, 5);
+        assert_eq!(mask, (1 << CopyClass::Heap as usize) | (1 << CopyClass::Taken as usize));
+        // At done=10: only Taken(12) remains in flight.
+        assert_eq!(unfinished_copy_classes(fences, 10), 1 << CopyClass::Taken as usize);
+        // At done=12: nothing in flight.
+        assert_eq!(unfinished_copy_classes(fences, 12), 0);
+    }
+
+    #[test]
+    fn card_const_pool_caps_spare_vram_and_releases_excess_outside_lock() {
+        use super::{CARD_CONST_FIRST, CARD_CONST_FULL, CARD_CONST_SPARE_MOST, CardConstPool};
+        assert_eq!(CARD_CONST_FIRST, 256 << 10);
+        assert_eq!(CARD_CONST_FULL, 1 << 20);
+        assert_eq!(CARD_CONST_SPARE_MOST, 32 << 20);
+
+        let mut pool: CardConstPool<u32> = CardConstPool::new();
+        assert_eq!(pool.take(CARD_CONST_FIRST), None);
+        assert_eq!(pool.take(CARD_CONST_FULL), None);
+
+        // Give two first-tier slabs and one full-tier slab; LIFO reuse per tier.
+        let mut returned = vec![
+            (1, CARD_CONST_FIRST),
+            (2, CARD_CONST_FIRST),
+            (3, CARD_CONST_FULL),
+            (99, 12345), // unknown size must stay in caller Vec for drop outside lock
+        ];
+        pool.give(&mut returned);
+        assert_eq!(returned, vec![(99, 12345)]);
+        assert_eq!(pool.bytes, 2 * CARD_CONST_FIRST + CARD_CONST_FULL);
+        assert_eq!(pool.take(CARD_CONST_FIRST), Some(2));
+        assert_eq!(pool.take(CARD_CONST_FULL), Some(3));
+        assert_eq!(pool.bytes, CARD_CONST_FIRST);
+
+        // Flood beyond 32 MiB cap: excess slabs remain in `flood` to drop outside lock.
+        let mut flood: Vec<(u32, u64)> = (10..60).map(|id| (id, CARD_CONST_FULL)).collect();
+        pool.give(&mut flood);
+        assert_eq!(pool.bytes, 31 * CARD_CONST_FULL + CARD_CONST_FIRST);
+        assert_eq!(flood.len(), 19);
+
+        let mut taken_full = 0;
+        while pool.take(CARD_CONST_FULL).is_some() {
+            taken_full += 1;
+        }
+        assert_eq!(taken_full, 31);
+        assert_eq!(pool.bytes, CARD_CONST_FIRST);
+        assert_eq!(pool.take(CARD_CONST_FIRST), Some(1));
+        assert_eq!(pool.bytes, 0);
     }
 }

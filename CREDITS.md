@@ -127,3 +127,14 @@ Descriptor retirement, placement accounting and RT structure safety adapt
 [fixafail/Razor c102dfc](https://github.com/fixafail/Razor/commit/c102dfc97f956f9f1eecd16948f8cb7c1f27e91d)
 and skuza-oss/vodka (GPL-3.0-or-later). Legend reserves heap capacity
 before allocation and keeps the instance pool ordering on every dispatch.
+
+Enhanced barrier grouping and descriptor uploads draw on
+[fixafail/Razor e409b7c](https://github.com/fixafail/Razor/commit/e409b7c)
+and [47dacdd](https://github.com/fixafail/Razor/commit/47dacdd),
+including work from OceanDrive and skuza-oss/vodka (GPL-3.0-or-later).
+Legend limits global combinations to one title call and shares a single
+stripe-protected descriptor snapshot between comparison and decoding.
+
+The device-local constant buffer pool adapts
+[fixafail/Razor d61a4e9](https://github.com/fixafail/Razor/commit/d61a4e9)
+(GPL-3.0-or-later). Returned slabs share a 32 MiB spare limit.

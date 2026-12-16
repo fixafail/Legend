@@ -1,3 +1,4 @@
+// Table packing and copy accounting adapted from fixafail/Razor 47dacdd (GPL-3.0-or-later).
 //! Draws on the host GPU (decision 0007, step 3). A list keeps the state
 //! the title sets for its draws (pipeline, descriptor heaps, root
 //! arguments, vertex and index buffers, targets); each draw then brings the
@@ -1042,7 +1043,7 @@ struct Built {
     /// word was found from (none past the heap's end).
     prior: bool,
     layout: u64,
-    records: Vec<Option<[u64; 4]>>,
+    records: Vec<Option<[u32; 8]>>,
     /// The entries and the bytes' slots of the list before, while a build
     /// reads them (kept for their room).
     before: Vec<u32>,
@@ -6100,6 +6101,7 @@ impl State {
             // draws recorded before read that list where it lies).
             let mut changed = !from_before;
             let (mut carried, mut next_bytes) = (0u64, 0);
+            built.reset_owing();
             built.found.clear();
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
@@ -6108,8 +6110,9 @@ impl State {
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let slot = k as TableSlot;
-                // SAFETY: an entry of the table in the view heap, 32 bytes.
-                let record = title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() });
+                // Compare and decode a single coherent snapshot. Reading raw
+                // bytes here would bypass the publishing writer's stripe.
+                let record = title(k).map(|_| crate::descriptor::read_record::<8>(handle(k)));
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
@@ -6127,11 +6130,15 @@ impl State {
                     Some(old) if carries(old) => {
                         #[cfg(feature = "diagnostics")]
                         self.carry_checked(list, title(k), host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
-                        built.entries[i] = match Lasts::of(old) {
+                        let entry_bits = match Lasts::of(old) {
                             Lasts::Counts if emptied => old | OWED,
                             Lasts::Opening if opened => old | OWED,
                             _ => old,
                         };
+                        built.entries[i] = entry_bits;
+                        if entry_bits & OWED != 0 {
+                            built.note_owed(k);
+                        }
                         if was_bytes {
                             built.bytes.push(slot);
                         }
@@ -6149,22 +6156,26 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
+                let staged = record.and_then(crate::descriptor::staged_record_from_words);
+                let entry = match staged.as_ref().and_then(|r| bytes_word_from_record(list, host, r)) {
                     Some(word) => {
                         built.bytes.push(slot);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
                     None => {
-                        self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept)?
+                        self.list_entry_with_record(list, title(k), staged, host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept)?
                     }
                 };
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
                 built.at[k as usize] = i as u16 + 1;
                 built.records[i] = record;
-                built.entries[i] = walked(e, &entry);
+                let walked_entry = walked(e, &entry);
+                built.entries[i] = walked_entry;
+                if walked_entry & OWED != 0 {
+                    built.note_owed(k);
+                }
             }
-            built.owe();
             if changed {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
             }
@@ -6190,29 +6201,37 @@ impl State {
             // the draws recorded before read the list where it lies.
             tablefill::add(N::Retaken, 1);
             let mut changed = false;
-            for e in &mut built.entries {
-                let k = *e & tablefill::INDEX;
+            built.reset_owing();
+            for i in 0..built.entries.len() {
+                let entry_bits = built.entries[i];
+                let k = entry_bits & tablefill::INDEX;
                 // (Bytes named by their place lie there for the run.)
                 if built.bytes.contains(&(k as TableSlot)) {
+                    if entry_bits & OWED != 0 {
+                        built.note_owed(k);
+                    }
                     continue;
                 }
-                let word = &mut built.words[k as usize];
-                let kept = match Own::of(*e) {
+                let word = built.words[k as usize];
+                let kept = match Own::of(entry_bits) {
                     Own::None => None,
-                    Own::Place => Some((Own::Place, *word)),
-                    own => Some((own, table_word_slot(*word))),
+                    Own::Place => Some((Own::Place, word)),
+                    own => Some((own, table_word_slot(word))),
                 };
                 let entry =
-                    self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(*e), reads.has(k), kept);
+                    self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(entry_bits), reads.has(k), kept);
                 let Some(entry) = entry else {
                     built.made = false;
                     return None;
                 };
-                changed |= entry.word != *word;
-                *word = entry.word;
-                *e = walked(*e, &entry);
+                changed |= entry.word != word;
+                built.words[k as usize] = entry.word;
+                let walked_entry = walked(entry_bits, &entry);
+                built.entries[i] = walked_entry;
+                if walked_entry & OWED != 0 {
+                    built.note_owed(k);
+                }
             }
-            built.owe();
             if changed {
                 let Some(place) = self.put(list, heap_key, host, &built.words) else {
                     built.made = false;
@@ -6234,14 +6253,19 @@ impl State {
             if opened {
                 tablefill::add(N::Opened, 1);
             }
-            for e in &mut built.entries {
-                match Lasts::of(*e) {
-                    Lasts::Counts if emptied => *e |= OWED,
-                    Lasts::Opening if opened => *e |= OWED,
+            built.reset_owing();
+            for i in 0..built.entries.len() {
+                let mut e = built.entries[i];
+                match Lasts::of(e) {
+                    Lasts::Counts if emptied => e |= OWED,
+                    Lasts::Opening if opened => e |= OWED,
                     _ => {}
                 }
+                built.entries[i] = e;
+                if e & OWED != 0 {
+                    built.note_owed(e & tablefill::INDEX);
+                }
             }
-            built.owe();
             built.counts = now;
         }
         // Nothing owed by any entry: nothing to read.
@@ -6438,8 +6462,12 @@ impl State {
         n: usize,
     ) -> Option<(usize, u64, *mut u32)> {
         // (The chunk's buffer is lent for this call, not counted: the list
-        // holds the chunk until its reset, `HostList::scratch_view`.)
-        let Some((buffer, offset, gpu, to)) = list.scratch_view(n as u64 * 4) else {
+        // holds the chunk until its reset, `HostList::scratch_view_packed`.)
+        // Table lists are read through a raw SRV (`t<SLOT_TABLES>`) and may be
+        // rebased for fixed-list hair pipelines, both of which require 16-byte
+        // (`D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT`) alignment rather than 256-byte CBV
+        // alignment.
+        let Some((buffer, offset, gpu, to)) = list.scratch_view_packed((n as u64).checked_mul(4)?) else {
             once!("draw: dropped, no scratch memory for a stage's table lists");
             return None;
         };
@@ -6513,6 +6541,24 @@ impl State {
         read: bool,
         kept: Option<(Own, u32)>,
     ) -> Option<Entry> {
+        let record = title.and_then(|_| crate::descriptor::staged_record(handle));
+        self.list_entry_with_record(list, title, record, host, heap_key, staged_here, handle, kind, read, kept)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn list_entry_with_record(
+        &mut self,
+        list: &HostList,
+        title: Option<u32>,
+        record: Option<crate::descriptor::Record>,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        staged_here: bool,
+        handle: u64,
+        kind: ResourceType,
+        read: bool,
+        kept: Option<(Own, u32)>,
+    ) -> Option<Entry> {
         use crate::descriptor::stage::{self, Found, Got};
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -6540,7 +6586,6 @@ impl State {
             count(null_kind);
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         }
-        let record = crate::descriptor::staged_record(handle);
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
         if staged_here
@@ -7735,9 +7780,18 @@ fn entry_kind(entry: u32) -> ResourceType {
 /// stands while the list does. None for any other record, and for bytes the
 /// heap view does not show on 16 bytes (or with no heap view): that entry
 /// is a view like any other.
+#[cfg(feature = "diagnostics")]
 fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
     let r = crate::descriptor::staged_record(handle)?;
-    let (at, len) = crate::descriptor::stage::carried_bytes(&r)?;
+    bytes_word_from_record(list, host, &r)
+}
+
+fn bytes_word_from_record(
+    list: &HostList,
+    host: &crate::descriptor::host::HostHeap,
+    r: &crate::descriptor::Record,
+) -> Option<u32> {
+    let (at, len) = crate::descriptor::stage::carried_bytes(r)?;
     let units = host.heap_view(at, len)?;
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
     copy.refresh(list, at, u64::from(len), Ask::sized(Who::TableSrv, u64::from(len)));
@@ -7755,18 +7809,21 @@ fn walked(entry: u32, found: &Entry) -> u32 {
 }
 
 impl Built {
-    /// Sets `owed` and `owing` by the entries that are [`OWED`].
-    fn owe(&mut self) {
+    /// Clears `owed` and `owing` sized for `self.words` before populating
+    /// entries in a single pass.
+    #[inline]
+    fn reset_owing(&mut self) {
         self.owing.clear();
         self.owing.resize(self.words.len().div_ceil(64), 0);
         self.owed = 0;
-        for &e in &self.entries {
-            if e & OWED != 0 {
-                let k = (e & crate::tablefill::INDEX) as usize;
-                self.owing[k / 64] |= 1 << (k % 64);
-                self.owed += 1;
-            }
-        }
+    }
+
+    /// Records that entry slot `k` is [`OWED`].
+    #[inline]
+    fn note_owed(&mut self, k: u32) {
+        let k = k as usize;
+        self.owing[k / 64] |= 1 << (k % 64);
+        self.owed += 1;
     }
 
     /// Whether the entry at slot `k` of the table is owed.
@@ -9239,5 +9296,25 @@ mod table_word_tests {
         cleared.clear();
         assert!(!cleared.matches(&a));
         assert!(!cleared.matches(&super::BoundTargets::default()));
+    }
+
+    #[test]
+    fn built_inline_owing_matches_entry_mask() {
+        let mut built = super::Built::default();
+        built.words.resize(130, 0);
+        built.reset_owing();
+        assert_eq!(built.owed, 0);
+        assert_eq!(built.owing.len(), 3);
+        for k in [0u32, 63, 64, 129] {
+            built.note_owed(k);
+        }
+        assert_eq!(built.owed, 4);
+        assert!(built.owes(0));
+        assert!(built.owes(63));
+        assert!(built.owes(64));
+        assert!(built.owes(129));
+        assert!(!built.owes(1));
+        assert!(!built.owes(65));
+        assert!(!built.owes(200));
     }
 }

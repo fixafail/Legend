@@ -1,3 +1,4 @@
+// Table packing and copy accounting adapted from fixafail/Razor 47dacdd (GPL-3.0-or-later).
 //! Descriptor heaps: zeroed memory, with handles that are plain addresses
 //! (CPU and GPU alike, as on the console).
 //!
@@ -1563,14 +1564,21 @@ pub(crate) struct Record {
     pub(crate) carried: [u32; 5],
 }
 
+/// Decode exactly the snapshot read under the descriptor stripe.
+#[inline]
+pub(crate) fn staged_record_from_words(raw: [u32; 8]) -> Option<Record> {
+    let [tag, i, generation, a, b, c, d, e] = raw;
+    (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT)
+        .then_some(Record { i, generation, carried: [a, b, c, d, e] })
+}
+
 /// The record at `handle` (a slot of a view heap), if it names a view that
 /// is no constant buffer view (those name host memory of the draw's own):
 /// what a staged view is found by (`stage`).
 pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     // (The handle is a view's descriptor slot the title passes back, 32
     // bytes.)
-    let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
-    (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
+    staged_record_from_words(read_record::<8>(handle))
 }
 
 /// A description of `N` words, if the title passes one.
@@ -1939,6 +1947,24 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod tests {
     use super::{SHAPES, due, fill_text, normalize_placed_desc, shape_of};
+
+    #[test]
+    fn staged_snapshot_preserves_each_word_and_excludes_constant_views() {
+        for tag in [0, super::VIEW_TAG, u32::MAX] {
+            for kind in 0..4 {
+                for index in [0, 1, 0x8000_0000, u32::MAX] {
+                    let generation = (kind << super::KIND_SHIFT) | 0x3050;
+                    let raw = [tag, index, generation, 17, u32::MAX, 0, index, generation];
+                    let result = super::staged_record_from_words(raw);
+                    assert_eq!(result.is_some(), tag == super::VIEW_TAG && kind != super::CONSTANT);
+                    if let Some(record) = result {
+                        assert_eq!((record.i, record.generation), (index, generation));
+                        assert_eq!(record.carried, raw[3..]);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn fill_line_is_due_once_per_interval() {
