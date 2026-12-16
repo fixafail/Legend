@@ -139,10 +139,10 @@ The device-local constant buffer pool adapts
 [fixafail/Razor d61a4e9](https://github.com/fixafail/Razor/commit/d61a4e9)
 (GPL-3.0-or-later). Returned slabs share a 32 MiB spare limit.
 
-List tracking and view publication adapt
+List tracking, view publication and table reuse adapt
 [fixafail/Razor 15420c0](https://github.com/fixafail/Razor/commit/15420c0)
-(GPL-3.0-or-later). Legend keeps draw-only fast paths separate from
-writes and publishes each recent
+(GPL-3.0-or-later). Legend compares the resolved table contents, keeps
+draw-only fast paths separate from writes and publishes each recent
 texture read as one atomic key.
 
 DirectStorage index batching adapts
