@@ -213,3 +213,10 @@ with [4684b4b](https://github.com/fixafail/Razor/commit/4684b4b)
 and skuza-oss/vodka v0.7.5 (ExzoTikStyle, larpcity/larp #6758, #2260,
 #6659 and #3746, GPL-3.0-or-later). Legend retains the independent
 serial writer check, the refusal epoch and retry on failed decommit.
+
+Worker-side render scheduling adapts
+[fixafail/Razor 1ff9956](https://github.com/fixafail/Razor/commit/1ff9956)
+and [4684b4b](https://github.com/fixafail/Razor/commit/4684b4b),
+larp-more-better, cuddlyblanket/larp-frontier and skuza-oss/vodka v0.7.5
+(GPL-3.0-or-later). Legend keeps native wakeups, promotes independent
+records only and validates the identity of every measured phase.
