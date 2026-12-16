@@ -45,7 +45,7 @@ uint entry(uint table, uint bytes)
 
 uint viewIndex(uint table, uint bytes)
 {
-    return entry(table, bytes) & 0xcfffffffu;
+    return min(entry(table, bytes) & 0xcfffffffu, NULL_SLOT);
 }
 
 // draw.rs strips t252 bits 28 and 29 for replacements. Use the same t253
@@ -62,7 +62,8 @@ uint byteOffset(uint descriptor)
 
 uint bufferIndex(uint descriptor)
 {
-    return asint(descriptor) < 0 ? HEAP_VIEW_SLOT : descriptor & 0x0fffffffu;
+    // Bit 31 identifies an offset in the fed heap, not a descriptor index.
+    return asint(descriptor) < 0 ? HEAP_VIEW_SLOT : min(descriptor & 0x0fffffffu, NULL_SLOT);
 }
 
 // Round to nearest, ties to even. Keep the translated NaN payload and gradual underflow.
@@ -139,7 +140,7 @@ void main(uint3 dispatch : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     uint a3115 = a3114.x;
     bool a3116 = asint(a3115) < asint(0u);
     uint a3117 = a3115 & 0xfffffffu;
-    uint a3118 = a3116 ? HEAP_VIEW_SLOT : a3117;
+    uint a3118 = a3116 ? HEAP_VIEW_SLOT : min(a3117, NULL_SLOT);
     uint a3119 = a3115 << 4u;
     ByteAddressBuffer a3121 = ResourceDescriptorHeap[a3118];
     uint a3122 = viewShift(a3115);
@@ -161,7 +162,7 @@ void main(uint3 dispatch : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     uint a3162 = a3161 << 2u;
     uint4 a3163 = tables.Load(a3162).xxxx;
     uint a3164 = a3163.x;
-    uint a3165 = a3164 & 0xcfffffffu;
+    uint a3165 = min(a3164 & 0xcfffffffu, NULL_SLOT);
     Texture2D<float4> a3167 = ResourceDescriptorHeap[a3165];
     precise float4 a3168 = a3167.Load(int3(tile.x, tile.y, 0));
     precise float a3169 = a3168.x;
@@ -171,7 +172,7 @@ void main(uint3 dispatch : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     uint a3174 = a3173 << 2u;
     uint4 a3175 = tables.Load(a3174).xxxx;
     uint a3176 = a3175.x;
-    uint a3177 = a3176 & 0xcfffffffu;
+    uint a3177 = min(a3176 & 0xcfffffffu, NULL_SLOT);
     Texture2D<float4> a3179 = ResourceDescriptorHeap[a3177];
     precise float4 a3180 = a3179.Load(int3(tile.x, tile.y, 0));
     precise float a3181 = a3180.x;
@@ -181,7 +182,7 @@ void main(uint3 dispatch : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     uint a3186 = a3185 << 2u;
     uint4 a3187 = tables.Load(a3186).xxxx;
     uint a3188 = a3187.x;
-    uint a3189 = a3188 & 0xcfffffffu;
+    uint a3189 = min(a3188 & 0xcfffffffu, NULL_SLOT);
     Texture2D<uint4> a3191 = ResourceDescriptorHeap[a3189];
     uint4 a3192 = a3191.Load(int3(tile.x, tile.y, 0));
     uint a3193 = a3192.x;
@@ -228,7 +229,7 @@ void main(uint3 dispatch : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     uint a3257 = a3256.x;
     bool a3258 = asint(a3257) < asint(0u);
     uint a3259 = a3257 & 0xfffffffu;
-    uint a3260 = a3258 ? HEAP_VIEW_SLOT : a3259;
+    uint a3260 = a3258 ? HEAP_VIEW_SLOT : min(a3259, NULL_SLOT);
     uint a3261 = a3257 << 4u;
     uint a3262 = a3258 ? a3261 : 0u;
     ByteAddressBuffer a3264 = ResourceDescriptorHeap[a3260];
@@ -242,7 +243,7 @@ void main(uint3 dispatch : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     uint a3272 = a3271 << 2u;
     uint4 a3273 = tables.Load(a3272).xxxx;
     uint a3274 = a3273.x;
-    uint a3275 = a3274 & 0xcfffffffu;
+    uint a3275 = min(a3274 & 0xcfffffffu, NULL_SLOT);
     Texture2D<float4> a3277 = ResourceDescriptorHeap[a3275];
     precise float4 a3278 = a3277.Load(int3(tile.x, tile.y, 0));
     precise float a3279 = a3278.x;
@@ -528,7 +529,7 @@ void main(uint3 dispatch : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     uint a4035 = a4034 & 12u;
     uint a4036 = a4032 ? a4033 : a4035;
     uint a4040 = a4031 & 0xfffffffu;
-    uint a4041 = a4032 ? HEAP_VIEW_SLOT : a4040;
+    uint a4041 = a4032 ? HEAP_VIEW_SLOT : min(a4040, NULL_SLOT);
     ByteAddressBuffer a4043 = ResourceDescriptorHeap[a4041];
     precise float sumWeights = 0.0f;
     uint count = 0;
@@ -1487,7 +1488,9 @@ void main(uint3 dispatch : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 precise float a4995 = mad(a4994, a4989, 1.0f);
                 precise float a4996 = -a4985;
                 precise float a4997 = mad(a4996, a4990, 1.0f);
-                uint a4999 = 0xffffffu & a4778;
+                // Computed title indices cannot select the host-only region.
+                // All four cookie reads derive from this same 24-bit field.
+                uint a4999 = min(0xffffffu & a4778, TITLE_LIMIT);
                 precise float a5000 = max(a4992, a4997);
                 precise float a5001 = max(a5000, a4995);
                 bool a5002 = 0u != a4999;
@@ -1938,7 +1941,7 @@ void main(uint3 dispatch : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             uint a5539 = a5535 ? a5536 : a5538;
             uint a5540 = a5529 + a5539;
             uint a5541 = a5534 & 0xfffffffu;
-            uint a5542 = a5535 ? HEAP_VIEW_SLOT : a5541;
+            uint a5542 = a5535 ? HEAP_VIEW_SLOT : min(a5541, NULL_SLOT);
             ByteAddressBuffer a5544 = ResourceDescriptorHeap[a5542];
             uint4 a5545 = a5544.Load4(a5540);
             uint a5546 = a5545.x;
@@ -2090,7 +2093,7 @@ void main(uint3 dispatch : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             uint a5683 = a5682 << 2u;
             uint4 a5684 = tables.Load(a5683).xxxx;
             uint a5685 = a5684.x;
-            uint a5686 = a5685 & 0xcfffffffu;
+            uint a5686 = min(a5685 & 0xcfffffffu, NULL_SLOT);
             Texture2D<float4> a5688 = ResourceDescriptorHeap[a5686];
             precise float4 a5689 = a5688.Load(int3(0u, 0u, 0));
             precise float a5690 = a5689.x;
@@ -2153,7 +2156,7 @@ void main(uint3 dispatch : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 uint a5744 = a5743 << 2u;
                 uint4 a5745 = tables.Load(a5744).xxxx;
                 uint a5746 = a5745.x;
-                uint a5747 = a5746 & 0xcfffffffu;
+                uint a5747 = min(a5746 & 0xcfffffffu, NULL_SLOT);
                 Texture2D<float4> a5749 = ResourceDescriptorHeap[a5747];
                 precise float4 a5750 = a5749.Load(int3(a3586, a3588, 0));
                 precise float a5751 = a5750.x;
@@ -2171,7 +2174,7 @@ void main(uint3 dispatch : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 uint a5763 = a5759 ? a5760 : a5762;
                 uint a5764 = a5753 + a5763;
                 uint a5765 = a5758 & 0xfffffffu;
-                uint a5766 = a5759 ? HEAP_VIEW_SLOT : a5765;
+                uint a5766 = a5759 ? HEAP_VIEW_SLOT : min(a5765, NULL_SLOT);
                 ByteAddressBuffer a5768 = ResourceDescriptorHeap[a5766];
                 uint4 a5769 = a5768.Load2(a5764).xyxy;
                 uint a5770 = a5769.x;
@@ -2188,7 +2191,7 @@ void main(uint3 dispatch : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 uint a5781 = a5777 ? a5778 : a5780;
                 uint a5782 = a5753 + a5781;
                 uint a5783 = a5776 & 0xfffffffu;
-                uint a5784 = a5777 ? HEAP_VIEW_SLOT : a5783;
+                uint a5784 = a5777 ? HEAP_VIEW_SLOT : min(a5783, NULL_SLOT);
                 ByteAddressBuffer a5786 = ResourceDescriptorHeap[a5784];
                 uint4 a5787 = a5786.Load2(a5782).xyxy;
                 uint a5788 = a5787.x;
@@ -2236,7 +2239,7 @@ void main(uint3 dispatch : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                         uint a5826 = a5825 << 2u;
                         uint4 a5827 = tables.Load(a5826).xxxx;
                         uint a5828 = a5827.x;
-                        uint a5829 = a5828 & 0xcfffffffu;
+                        uint a5829 = min(a5828 & 0xcfffffffu, NULL_SLOT);
                         Texture2D<uint4> a5831 = ResourceDescriptorHeap[a5829];
                         uint4 a5832 = a5831.Load(int3(a5821, a5823, 0));
                         uint a5833 = a5832.x;
@@ -2308,7 +2311,7 @@ void main(uint3 dispatch : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                         uint a5884 = a5883 << 2u;
                         uint4 a5885 = tables.Load(a5884).xxxx;
                         uint a5886 = a5885.x;
-                        uint a5887 = a5886 & 0xcfffffffu;
+                        uint a5887 = min(a5886 & 0xcfffffffu, NULL_SLOT);
                         Texture2D<uint4> a5889 = ResourceDescriptorHeap[a5887];
                         uint4 a5890 = a5889.Load(int3(a5879, a5881, 0));
                         uint a5891 = a5890.x;
@@ -2381,7 +2384,7 @@ void main(uint3 dispatch : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                         uint a5943 = a5942 << 2u;
                         uint4 a5944 = tables.Load(a5943).xxxx;
                         uint a5945 = a5944.x;
-                        uint a5946 = a5945 & 0xcfffffffu;
+                        uint a5946 = min(a5945 & 0xcfffffffu, NULL_SLOT);
                         Texture2D<uint4> a5948 = ResourceDescriptorHeap[a5946];
                         uint4 a5949 = a5948.Load(int3(a5938, a5940, 0));
                         uint a5950 = a5949.x;
@@ -2454,7 +2457,7 @@ void main(uint3 dispatch : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                         uint a6003 = a6002 << 2u;
                         uint4 a6004 = tables.Load(a6003).xxxx;
                         uint a6005 = a6004.x;
-                        uint a6006 = a6005 & 0xcfffffffu;
+                        uint a6006 = min(a6005 & 0xcfffffffu, NULL_SLOT);
                         Texture2D<uint4> a6008 = ResourceDescriptorHeap[a6006];
                         uint4 a6009 = a6008.Load(int3(a5999, a6000, 0));
                         uint a6010 = a6009.x;
