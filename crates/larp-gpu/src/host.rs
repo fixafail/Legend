@@ -1,3 +1,4 @@
+// Mip scheduling adapted from fixafail/Razor 10112c7 and skuza-oss/vodka (GPL-3.0-or-later).
 // Ordered submission adapted from fixafail/Razor 25234ff (GPL-3.0-or-later). See CREDITS.md.
 // Recording hot paths adapted from fixafail/Razor 15420c0 (GPL-3.0-or-later). See CREDITS.md.
 // Card constant pool adapted from fixafail/Razor d61a4e9 (GPL-3.0-or-later).
@@ -9687,6 +9688,7 @@ impl Host {
             hosted: std::sync::Arc<Hosted>,
             texture: ID3D12Resource,
             state: D3D12_RESOURCE_STATES,
+            last_wave: usize,
         }
         // (A texture the host had no memory for has no copy and no state.)
         fn find(
@@ -9701,7 +9703,7 @@ impl Host {
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
             let i = seen.len();
-            seen.push(Seen { hosted: hosted.clone(), texture, state });
+            seen.push(Seen { hosted: hosted.clone(), texture, state, last_wave: 0 });
             seen_idx.insert(key, i);
             Some(i)
         }
@@ -9759,29 +9761,71 @@ impl Host {
         // subresources inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
+                // Resolve in the original order. Move a transition before
+                // preceding copies only while none uses its resource.
+                enum Transfer<'a> {
+                    Upload {
+                        i: usize,
+                        buffer: &'a ID3D12Resource,
+                        copies: &'a [(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+                    },
+                    Copy { f: usize, i: usize, subresources: &'a [(u32, u32)] },
+                }
                 let mut barriers = Vec::new();
+                let mut pending = Vec::new();
+                let mut wave = 1;
+                let flush = |pending: &mut Vec<Transfer<'_>>, seen: &[Seen], barriers: &mut Vec<D3D12_RESOURCE_BARRIER>| {
+                    if !barriers.is_empty() {
+                        list.ResourceBarrier(barriers);
+                        barriers.clear();
+                    }
+                    for transfer in pending.drain(..) {
+                        match transfer {
+                            Transfer::Upload { i, buffer, copies } => {
+                                for &(subresource, footprint) in copies {
+                                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&seen[i].texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                                    };
+                                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(buffer),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                                    };
+                                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                }
+                            }
+                            Transfer::Copy { f, i, subresources } => {
+                                for &(source, destination) in subresources {
+                                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&seen[i].texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: destination },
+                                    };
+                                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&seen[f].texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: source },
+                                    };
+                                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                }
+                            }
+                        }
+                    }
+                };
                 for op in &ops {
                     match op {
                         Op::Upload { into, buffer, copies } => {
                             buffers.push(buffer.clone());
                             let Some(i) = find(&mut seen, &mut seen_idx, into) else { continue };
+                            if mip_wave_conflict(wave, seen[i].last_wave, seen[i].state, D3D12_RESOURCE_STATE_COPY_DEST) {
+                                flush(&mut pending, &seen, &mut barriers);
+                                wave += 1;
+                            }
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
-                            if !barriers.is_empty() {
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
-                            }
-                            for &(subresource, footprint) in copies {
-                                let to = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[i].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
-                                };
-                                let from = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(buffer),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-                                };
-                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                            }
+                            seen[i].last_wave = wave;
+                            pending.push(Transfer::Upload { i, buffer, copies });
                         }
                         Op::Copy { from, into, subresources } => {
                             let (Some(f), Some(i)) = (
@@ -9790,26 +9834,20 @@ impl Host {
                             ) else {
                                 continue;
                             };
-                            if let Some(target) = mip_copy_source_target(seen[f].state, seen[f].hosted.rest()) {
-                                move_to(&mut seen, f, target, &mut barriers);
+                            // Non-store hits create a fresh destination in
+                            // Hosted::for_handle. Store hits never queue a copy.
+                            let target = mip_copy_source_target(seen[f].state, seen[f].hosted.rest()).unwrap_or(seen[f].state);
+                            if f == i || mip_wave_conflict(wave, seen[f].last_wave, seen[f].state, target)
+                                || mip_wave_conflict(wave, seen[i].last_wave, seen[i].state, D3D12_RESOURCE_STATE_COPY_DEST)
+                            {
+                                flush(&mut pending, &seen, &mut barriers);
+                                wave += 1;
                             }
+                            move_to(&mut seen, f, target, &mut barriers);
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
-                            if !barriers.is_empty() {
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
-                            }
-                            for &(source, destination) in subresources {
-                                let to = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[i].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: destination },
-                                };
-                                let from = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[f].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: source },
-                                };
-                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                            }
+                            seen[f].last_wave = wave;
+                            seen[i].last_wave = wave;
+                            pending.push(Transfer::Copy { f, i, subresources });
                         }
                         Op::Shows { handle, hosted } => {
                             let _ = find(&mut seen, &mut seen_idx, hosted);
@@ -9817,6 +9855,7 @@ impl Host {
                         }
                     }
                 }
+                flush(&mut pending, &seen, &mut barriers);
                 for i in 0..seen.len() {
                     let rest = seen[i].hosted.rest();
                     move_to(&mut seen, i, rest, &mut barriers);
@@ -22130,6 +22169,12 @@ mod mips_retire_batch_tests {
     }
 }
 
+/// A transition for a resource used earlier in this wave must wait for
+/// those commands. Untouched resources can transition together at its start.
+fn mip_wave_conflict(wave: usize, last_wave: usize, current: D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES) -> bool {
+    last_wave == wave && current != next
+}
+
 /// Target state for an `Op::Copy` source currently in `current` whose
 /// resting state is `rest`. Returns `None` when `current` already includes
 /// `COPY_SOURCE` (zero barriers), otherwise prefers `rest` when `rest`
@@ -22514,6 +22559,75 @@ mod graphics_queue_lock_tests {
             mip_copy_source_target(shader_read, shader_read),
             Some(D3D12_RESOURCE_STATE_COPY_SOURCE)
         );
+    }
+
+    #[test]
+    fn mip_waves_preserve_state_and_order_at_every_copy() {
+        use super::{mip_copy_source_target, mip_wave_conflict};
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST as dest;
+        let rest = crate::texevents::MIP_HANDLE_REST;
+        let mut seed = 0x4608_bbc7u32;
+        let mut serial = [rest; 19];
+        let mut planned = serial;
+        let mut card = serial;
+        let mut last = [0; 19];
+        let mut wave = 1;
+        let mut barriers = Vec::new();
+        let mut pending = Vec::new();
+        let mut checked = 0;
+        for i in 0..4096 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let dst = (seed as usize >> 8) % serial.len();
+            let src = (dst + 1 + (seed as usize % 18)) % serial.len();
+            let reads = seed & 8 != 0;
+            let source = mip_copy_source_target(planned[src], rest).unwrap_or(planned[src]);
+            if (reads && mip_wave_conflict(wave, last[src], planned[src], source))
+                || mip_wave_conflict(wave, last[dst], planned[dst], dest)
+            {
+                for (idx, state) in barriers.drain(..) {
+                    card[idx] = state;
+                }
+                for (ordinal, from, to, copy) in pending.drain(..) {
+                    assert_eq!(ordinal, checked);
+                    checked += 1;
+                    if copy {
+                        assert_eq!(card[from], rest);
+                    }
+                    assert_eq!(card[to], dest);
+                }
+                wave += 1;
+            }
+            if reads {
+                serial[src] = rest;
+                if planned[src] != source {
+                    barriers.push((src, source));
+                    planned[src] = source;
+                }
+                last[src] = wave;
+            }
+            serial[dst] = dest;
+            if planned[dst] != dest {
+                barriers.push((dst, dest));
+                planned[dst] = dest;
+            }
+            last[dst] = wave;
+            pending.push((i, src, dst, reads));
+            assert_eq!(planned, serial);
+        }
+        for (idx, state) in barriers {
+            card[idx] = state;
+        }
+        for (ordinal, from, to, copy) in pending {
+            assert_eq!(ordinal, checked);
+            checked += 1;
+            if copy {
+                assert_eq!(card[from], rest);
+            }
+            assert_eq!(card[to], dest);
+        }
+        assert_eq!(card, serial);
+        assert_eq!(checked, 4096);
+        assert!((1..4096).contains(&wave));
     }
 
     #[test]

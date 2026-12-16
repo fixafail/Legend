@@ -153,3 +153,8 @@ handing off earlier lists. Midframe generation uses inline submission.
 DirectStorage index batching adapts
 [fixafail/Razor 6baa668](https://github.com/fixafail/Razor/commit/6baa668)
 (GPL-3.0-or-later). Legend retains its original BCPack decoder and identity.
+
+Read sharing and ordered mip transfers draw on
+[fixafail/Razor 10112c7](https://github.com/fixafail/Razor/commit/10112c7)
+and skuza-oss/vodka (GPL-3.0-or-later). Legend checks both frame markers
+after querying the budget and preserves the exact copy source state.

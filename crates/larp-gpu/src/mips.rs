@@ -1,3 +1,4 @@
+// Mip scheduling adapted from fixafail/Razor 10112c7 and skuza-oss/vodka (GPL-3.0-or-later).
 //! Streamed mip levels held on the card only, under handles.
 //!
 //! The title's mip streaming kept the address of a range of its memory in a
@@ -228,7 +229,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -536,11 +537,26 @@ struct Mips {
     store: Store,
 }
 
-static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
+static MIPS: RwLock<Option<Mips>> = RwLock::new(None);
+/// Lock-free mirror of `MIPS.store.kept_bytes` for frame-thread and worker checks.
+static KEPT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn sync_kept_bytes(m: &Mips) {
+    KEPT_BYTES.store(m.store.kept_bytes, Relaxed);
+}
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Mips::default))
+    let mut g = MIPS.write().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(Mips::default);
+    let r = f(m);
+    sync_kept_bytes(m);
+    r
+}
+
+fn with_mips_read<R>(f: impl FnOnce(Option<&Mips>) -> R) -> R {
+    let g = MIPS.read().unwrap_or_else(|e| e.into_inner());
+    f(g.as_ref())
 }
 
 /// Buffers registered and not landed: with none, a request's destination
@@ -903,6 +919,18 @@ fn record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
     record_in(&mut m.slots, handle)
 }
 
+fn record_ref(m: &Mips, handle: u64) -> Result<&Record, usize> {
+    let (index, generation) = parts(handle).ok_or(UNKNOWN)?;
+    let slot = m.slots.get(index as usize).ok_or(UNKNOWN)?;
+    if generation == 0 {
+        return Err(UNKNOWN);
+    }
+    if slot.generation != generation {
+        return Err(STALE);
+    }
+    slot.record.as_ref().ok_or(STALE)
+}
+
 /// [`record`], in the handles' slots alone (beside the store).
 fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
     let (index, generation) = parts(handle).ok_or(UNKNOWN)?;
@@ -1067,6 +1095,10 @@ fn mip_record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
     record(m, handle).and_then(|r| if r.loaded.is_some() { Err(OTHER_KIND) } else { Ok(r) })
 }
 
+fn mip_record_ref(m: &Mips, handle: u64) -> Result<&Record, usize> {
+    record_ref(m, handle).and_then(|r| if r.loaded.is_some() { Err(OTHER_KIND) } else { Ok(r) })
+}
+
 /// `handle`'s record goes and its index is free: a handle used from now on
 /// names no record. Its registry entry leaves with it
 /// (`crate::texevents::handle_released`, under the handles' lock: a change
@@ -1106,7 +1138,7 @@ pub fn set_levels(handle: u64, first: u32) {
 /// already clamped by `LARP_MAX_TEXTURE_DIM`. A handle not known reads, as
 /// before ([`read_into`] counts it).
 pub fn wants_reads(handle: u64) -> bool {
-    with_mips(|m| match mip_record(m, handle) {
+    with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| mip_record_ref(m, handle)) {
         Ok(r) => {
             if kept_check() {
                 return true;
@@ -1228,7 +1260,7 @@ pub fn issued(handle: u64) {
 /// before it releases or drops: `tex_mip_release_ready_q`,
 /// `tex_mip_drop_ready_q` are true when this is false).
 pub fn reads_pending(handle: u64) -> bool {
-    with_mips(|m| match mip_record(m, handle) {
+    with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| mip_record_ref(m, handle)) {
         Ok(r) => r.changes.iter().any(|c| c.open > 0),
         Err(kind) => {
             premise(kind, || format!("reads_pending({handle:#x})"));
@@ -1296,7 +1328,7 @@ pub(crate) fn view_of(resource: &[u32; 14], desc: &[u32; 16], slot: u64, via_dev
     let handle = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     add(if via_device { VIEWS_DEVICE } else { VIEWS }, 1);
     let first = crate::resource::first_mip(desc);
-    with_mips(|m| match record(m, handle) {
+    with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| record_ref(m, handle)) {
         Err(kind) => premise(kind, || format!("a view of {handle:#x} at slot {slot:#x}")),
         Ok(r) => {
             if crate::resource::placed_desc_key(resource) != r.key {
@@ -1352,7 +1384,10 @@ pub fn destination(at: usize, len: usize) -> Destination {
         return Destination::Title;
     }
     let end = at.saturating_add(len);
-    let found = with_mips(|m| {
+    let found = with_mips_read(|m| {
+        let Some(m) = m else {
+            return Some(Destination::Title);
+        };
         let before = m.buffers.range(..=at).next_back().filter(|&(&a, b)| a + b.memory.len > at);
         let after = m.buffers.range(at..end).next().filter(|&(&a, _)| a > at);
         match (before, after) {
@@ -2007,7 +2042,7 @@ pub struct CpuImage {
 /// The plain image of level 0 kept for a handle handed out with
 /// [`Range::cpu_read`]; none while level 0 has not been detiled for it.
 pub fn cpu_image(handle: u64) -> Option<CpuImage> {
-    with_mips(|m| match mip_record(m, handle) {
+    with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| mip_record_ref(m, handle)) {
         Ok(r) => r.cpu_image.clone(),
         Err(kind) => {
             premise(kind, || format!("cpu_image({handle:#x})"));
@@ -2349,24 +2384,55 @@ mod drain_pacing_tests {
         assert_eq!(plan_drain_count(&[], DRAIN_BUDGET_BYTES), 0);
     }
 }
-/// The bytes of the kept textures (`crate::hostmem`'s line), under the
-/// handles' lock.
+/// The bytes of the kept textures (`crate::hostmem`'s line), read lock-free.
 pub(crate) fn kept_bytes() -> u64 {
-    with_mips(|m| m.store.kept_bytes)
+    KEPT_BYTES.load(Relaxed)
 }
 
-/// The store's look at the card's memory once a submission
-/// (`Host::mips_send`), querying DXGI `QueryVideoMemoryInfo` outside the
-/// `with_mips` mutex once per frame so streaming threads never stall on it.
+/// Never queue the submit thread behind a storage worker just to trim the
+/// kept-texture cache: split submissions within the same frame skip the lock
+/// completely, and a contended `try_write()` retries on the next submission
+/// while prefetching DXGI `QueryVideoMemoryInfo` outside the write lock.
+fn try_trim(
+    mips: &RwLock<Option<Mips>>,
+    last: &AtomicU64,
+    frame: u64,
+    prefetch: impl FnOnce() -> Option<crate::cardmem::Figures>,
+) -> bool {
+    let already_trimmed = || {
+        let seen = last.load(Relaxed);
+        seen != u64::MAX && seen >= frame
+    };
+    if already_trimmed() {
+        return false;
+    }
+    let figures = prefetch();
+    let mut guard = match mips.try_write() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    // The prefetch may have spanned another submission or a keep().
+    // Never let an older sample move either frame marker backwards.
+    if already_trimmed() || guard.as_ref().and_then(|m| m.store.looked).is_some_and(|f| f > frame) {
+        return false;
+    }
+    last.store(frame, Relaxed);
+    if let Some(m) = guard.as_mut() {
+        m.store.trim(Some((frame, figures)));
+        if std::ptr::eq(mips, &MIPS) {
+            sync_kept_bytes(m);
+        }
+    }
+    true
+}
+
+/// The store's look at the card's memory once per frame (`Host::mips_send`),
+/// querying DXGI `QueryVideoMemoryInfo` outside `MIPS` and avoiding contention
+/// on split submissions within the same frame.
 pub(crate) fn submission() {
     static LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-    let frame = crate::frame::current();
-    let prefetched = if LAST_FRAME.swap(frame, Relaxed) != frame {
-        Some((frame, crate::cardmem::figures()))
-    } else {
-        None
-    };
-    with_mips(|m| m.store.trim(prefetched));
+    try_trim(&MIPS, &LAST_FRAME, crate::frame::current(), crate::cardmem::figures);
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
@@ -2468,6 +2534,9 @@ struct Unsent {
 // SAFETY: the mapping of a live upload buffer the card only reads; it is
 // read under the handles' lock.
 unsafe impl Send for Unsent {}
+// SAFETY: shared access can only read the upload mapping. The buffer
+// owns it until removal, which requires the exclusive MIPS guard.
+unsafe impl Sync for Unsent {}
 
 thread_local! {
     /// The loaded textures handed out on this thread since its last place
@@ -2590,7 +2659,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
 
 /// Whether `handle` is a loaded handle that lives.
 pub fn is_loaded(handle: u64) -> bool {
-    with_mips(|m| record(m, handle).is_ok_and(|r| r.loaded.is_some()))
+    with_mips_read(|m| m.is_some_and(|m| record_ref(m, handle).is_ok_and(|r| r.loaded.is_some())))
 }
 
 /// Whether the texture's memory field names loaded handle `handle`: true
@@ -3076,7 +3145,12 @@ pub(crate) fn placed_pages(chunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
     if notes.is_empty() {
         return Vec::new();
     }
-    let live: Vec<bool> = with_mips(|m| notes.iter().map(|&(h, ..)| record(m, h).is_ok_and(|r| r.loaded.is_some())).collect());
+    let live: Vec<bool> = with_mips_read(|m| {
+        notes
+            .iter()
+            .map(|&(h, ..)| m.is_some_and(|m| record_ref(m, h).is_ok_and(|r| r.loaded.is_some())))
+            .collect()
+    });
     let mut ranges = Vec::with_capacity(notes.len());
     for (&(_, at, len), live) in notes.iter().zip(live) {
         if !crate::pager::in_arena(at, len.max(1)) {
@@ -3274,7 +3348,9 @@ pub(crate) fn line(frames: f64) {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
         let mb = |i: usize| c[i] / 1e6;
         if c.iter().any(|&n| n > 0.0) {
-            let (live, buffers) = with_mips(|m| (m.slots.iter().filter(|s| s.record.is_some()).count(), m.buffers.len()));
+            let (live, buffers) = with_mips_read(|m| {
+                m.map_or((0, 0), |m| (m.slots.iter().filter(|s| s.record.is_some()).count(), m.buffers.len()))
+            });
             tracing::debug!(
                 "mip handles per frame: handed out {:.2} whole, {:.2} in place; level sets grown {:.2}, shrunk {:.2}; \
                  released {:.2}; reads into transient buffers {:.2}, {:.2} MB; detiled {:.2} MB (reads with no upload \
@@ -3319,7 +3395,9 @@ pub(crate) fn line(frames: f64) {
                 c[NOTES_UNUSED],
             );
         }
-        let (kept, kept_bytes, stored) = with_mips(|m| (m.store.kept.len(), m.store.kept_bytes, m.store.by_name.len()));
+        let (kept, kept_bytes, stored) = with_mips_read(|m| {
+            m.map_or((0, 0, 0), |m| (m.store.kept.len(), m.store.kept_bytes, m.store.by_name.len()))
+        });
         let found = [FROM_SHOWN, FROM_KEPT, NOT_FOUND, KEPT_ENTERED, DROPPED, CHECK_COMPARED, CHECK_UNCOMPARED];
         if kept > 0 || found.iter().any(|&i| c[i] > 0.0) {
             let card = crate::cardmem::figures().map_or("not reported".to_owned(), |f| {
@@ -3374,5 +3452,38 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod rwlock_trim_tests {
+    use super::{AtomicU64, Mips, Relaxed, RwLock, try_trim};
+
+    #[test]
+    fn try_trim_skips_contended_and_deduplicates_per_frame() {
+        let mips = RwLock::new(Some(Mips::default()));
+        let last = AtomicU64::new(u64::MAX);
+        // Contended read lock must not block or advance `last`.
+        let guard = mips.read().unwrap();
+        assert!(!try_trim(&mips, &last, 11, || None));
+        assert_eq!(last.load(Relaxed), u64::MAX);
+        drop(guard);
+        // Uncontended call succeeds once for frame 11, then skips repeat on frame 11.
+        assert!(try_trim(&mips, &last, 11, || None));
+        assert_eq!(last.load(Relaxed), 11);
+        assert!(!try_trim(&mips, &last, 11, || panic!("same frame must not prefetch")));
+        // Next frame trims again.
+        assert!(try_trim(&mips, &last, 12, || None));
+        assert_eq!(last.load(Relaxed), 12);
+        // A prefetch started in an earlier frame may complete late.
+        assert!(!try_trim(&mips, &last, 11, || None));
+        assert_eq!(last.load(Relaxed), 12);
+        assert!(!try_trim(&mips, &last, 13, || {
+            assert!(try_trim(&mips, &last, 14, || None));
+            None
+        }));
+        assert_eq!(last.load(Relaxed), 14);
+        mips.write().unwrap().as_mut().unwrap().store.looked = Some(16);
+        assert!(!try_trim(&mips, &last, 15, || None));
     }
 }
