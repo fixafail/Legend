@@ -14,8 +14,8 @@
 //!    leaves Ultra the layer's own 0 is taken back to 1 (what the title's static value and its tick
 //!    give below Ultra), and a switch the layer never wrote is never written.
 //! 3. The title's indirect dispatches of eight programs of the reflections and the ray binning can
-//!    pass the host's limit in x at Ultra's resolution: they are executed in parts only while
-//!    Ultra is active (`larp_gpu::set_q3_indirect_split`), so no other tier pays for the clamp.
+//!    pass the host's limit in x at Ultra's resolution. By default they execute in parts.
+//!    A verified lower tier removes the need to clamp the dispatch.
 //! 4. At Ultra the reset sets the first of each pair of tile pointer arrays (buffer and view) to the
 //!    second's pointers and `sr_destroy` frees both arrays: every pointer twice, at each frame
 //!    reset and at exit. The aliased pointers of the first array are cleared at the entry of
@@ -23,8 +23,8 @@
 //!
 //! Strict fail-safe. Every address and byte of the table (`larp_game::hooks::Q3Guard`) is checked
 //! against the image before anything is written or placed ([`verify`]); the two hooks are placed
-//! before the first write; any difference or failure leaves all four parts off, with one log line
-//! naming the address ([`install`] in `apps/larp` `hooks.rs`). Later writes check again: the
+//! before the first write; a failure disables title changes but retains safe dispatches. A log line
+//! names the address ([`install`] in `apps/larp` `hooks.rs`). Later writes check again: the
 //! vectors only over the exact `[1, 1, 1, 1]`, the switch only from 0 or 1 with the tier one of the
 //! title's four, a tile pointer only where it is the same non-null pointer as its pair's.
 //!
@@ -229,13 +229,13 @@ pub fn arm(base: usize, table: &'static Q3Guard) -> Result<(), Refusal> {
 /// Turns the armed guard's hooks into no-ops (a hook placed and a later step failed).
 pub fn disable() {
     ON.store(false, Ordering::Release);
-    larp_gpu::set_q3_indirect_split(false);
+    larp_gpu::set_q3_indirect_split(true);
 }
 
 /// What one frame's [`sync`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Synced {
-    /// The tier is not one of the title's four: nothing was written or changed.
+    /// Unknown tier: leave title memory alone and split potentially oversized dispatches.
     OddTier(i32),
     /// The switch holds neither 0 nor 1: left alone.
     OddSwitch(u8),
@@ -255,6 +255,10 @@ unsafe fn sync_with(base: usize, t: &Q3Guard, state: &mut State) -> Synced {
     // SAFETY: verified, 4-byte aligned address of the image's data.
     let tier = unsafe { AtomicI32::from_ptr((base + t.active_gi_tier) as *mut i32) }
         .load(Ordering::Relaxed);
+    // The D3D12 bound depends on the active tier alone. Even an unexpected
+    // upscaler byte must not disable it. Only a known lower tier opts out.
+    let ultra = tier == 3;
+    larp_gpu::set_q3_indirect_split(!(0..=2).contains(&tier));
     if !(0..=3).contains(&tier) {
         return Synced::OddTier(tier);
     }
@@ -265,8 +269,6 @@ unsafe fn sync_with(base: usize, t: &Q3Guard, state: &mut State) -> Synced {
         state.forced = false;
         return Synced::OddSwitch(now);
     }
-    let ultra = tier == 3;
-    larp_gpu::set_q3_indirect_split(ultra);
     // The timecycle can select zero itself. Only undo a transition we made,
     // and never overwrite a different value observed since the load above.
     if ultra && now == 1 {
@@ -298,7 +300,10 @@ pub fn on_frame_update() {
     let mut state = match STATE.try_lock() {
         Ok(s) => s,
         Err(TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(TryLockError::WouldBlock) => return,
+        Err(TryLockError::WouldBlock) => {
+            larp_gpu::set_q3_indirect_split(true);
+            return;
+        }
     };
     // SAFETY: `armed` holds the verified image and its table.
     let step = unsafe { sync_with(armed.base, armed.table, &mut state) };
@@ -671,19 +676,27 @@ mod tests {
         m.put(TABLE.upscale_mode, 0u8); // the title's own 0 now: not ours
         assert_eq!(step(&m, &mut st), Synced::Kept { ultra: false });
         assert_eq!(m.get::<u8>(TABLE.upscale_mode), 0);
-        // An odd tier or switch changes nothing (in this test, as the dispatch split is global).
+        // The safety bound also applies without the optional guard. Keep all
+        // changes to the process-wide split in this one test.
+        disable();
+        assert!(larp_gpu::q3_indirect_split());
+        // Unknown tiers leave title memory alone and require the split.
         let mut m = Image::stock();
         let mut st = State::default();
         for tier in [-1i32, 4, 99] {
             m.put(TABLE.active_gi_tier, tier);
+            larp_gpu::set_q3_indirect_split(false);
             assert_eq!(step(&m, &mut st), Synced::OddTier(tier));
+            assert!(larp_gpu::q3_indirect_split());
             assert_eq!(m.get::<u8>(TABLE.upscale_mode), 1);
         }
-        m.put(TABLE.active_gi_tier, 3i32);
         m.put(TABLE.upscale_mode, 7u8);
-        assert_eq!(step(&m, &mut st), Synced::OddSwitch(7));
-        assert_eq!(m.get::<u8>(TABLE.upscale_mode), 7);
-        assert!(!larp_gpu::q3_indirect_split());
+        for tier in [2i32, 3] {
+            m.put(TABLE.active_gi_tier, tier);
+            assert_eq!(step(&m, &mut st), Synced::OddSwitch(7));
+            assert_eq!(m.get::<u8>(TABLE.upscale_mode), 7);
+            assert_eq!(larp_gpu::q3_indirect_split(), tier == 3);
+        }
     }
 
     #[test]

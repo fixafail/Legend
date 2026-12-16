@@ -158,9 +158,8 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-/// Arms or disarms the execution of the indirect dispatches of GI Ultra's full-resolution
-/// reflection and ray binning programs in parts (`larp_hle::q3_guard`, while Ultra is the active
-/// tier; off otherwise, so no other tier pays for it).
+/// Split potentially oversized GI reflection and ray-binning dispatches unless
+/// the title reports a verified lower tier. Independent of the optional NaN guard.
 pub fn set_q3_indirect_split(on: bool) {
     indirect::set_q3_split(on);
 }

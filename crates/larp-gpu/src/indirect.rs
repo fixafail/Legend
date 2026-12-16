@@ -523,10 +523,9 @@ const OVER: &[&str] = &[
 /// Programs of GI Ultra's (the title's fourth RT quality tier) full-resolution reflections and
 /// ray binning, whose indirect dispatches can pass [`PART`] groups in x only there: their writers
 /// count tiles or rays of a render that is four times as large as the lower tiers' (half-resolution
-/// reflections). They are executed in parts only while the guard of `larp_hle::q3_guard` has found
-/// Ultra active ([`set_q3_split`]), so every other tier pays no clamp pass and no barrier for
-/// them. By hash, in order. (The two spatial filters are also in [`BOUNDED`] as `Screen` below
-/// Ultra: that bound holds for the half-resolution list the title writes there.)
+/// reflections). Split until a known lower tier is observed, even without the optional
+/// title hooks. By hash, in order. The two spatial filters are also bounded below
+/// Ultra: the screen bound holds for the half-resolution list the title writes there.
 const OVER_Q3: &[&str] = &[
     "03e3e26783a5799b", // CS_RayBudgeting_Cull_RayBinning
     "63381c3250b287fa", // CS_SpatialFilter_Std
@@ -538,8 +537,8 @@ const OVER_Q3: &[&str] = &[
     "ff6fdf23ce0b9048", // CS_SpatialFilter
 ];
 
-/// Armed by `larp_hle::q3_guard` while GI Ultra is the active tier.
-static Q3_SPLIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The limit also applies before the first frame and without the NaN guard.
+static Q3_SPLIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Arms or disarms the execution of [`OVER_Q3`] in parts.
 pub(crate) fn set_q3_split(on: bool) {
@@ -640,7 +639,7 @@ const BOUNDED: &[(&str, Bound)] = &[
 ];
 
 /// Whether an indirect dispatch of program `hash` is executed as the title
-/// made it, and why: every program but those of [`OVER`] (and [`OVER_Q3`] while Ultra is active).
+/// made it, and why: every program but those of [`OVER`] (and [`OVER_Q3`] at Ultra or when the tier is unknown).
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
     bounded_at(hash, q3_split())
 }
@@ -1181,13 +1180,15 @@ mod tests {
             assert_eq!(bounded_at(h, false), None);
         }
         assert_eq!(bounded_at("0000000000000000", true), Some(Bound::Unread));
-        // Off by default: nothing in this crate's tests arms it but this one, and `bounded` is the
-        // unarmed answer then.
-        assert!(!q3_split());
-        set_q3_split(true);
-        assert_eq!(bounded("ff6fdf23ce0b9048"), None);
+        // No tier signal (including a disabled guard) must be safe.
+        assert!(q3_split());
+        for &hash in OVER_Q3 {
+            assert_eq!(bounded(hash), None);
+        }
         set_q3_split(false);
         assert_eq!(bounded("ff6fdf23ce0b9048"), Some(Bound::Screen));
+        set_q3_split(true);
+        assert_eq!(bounded("ff6fdf23ce0b9048"), None);
     }
 
     #[test]
