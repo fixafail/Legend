@@ -549,7 +549,18 @@ fn exec_sop(
     imm: Option<u16>,
 ) -> Result<(), CpuError> {
     let s32 = |i: usize| m.read_op_u32(src[i], 0);
-    let s64 = |i: usize| m.read_op_mask(src[i]);
+    // A scalar pair is not a lane mask: the high dword of a wide
+    // inline constant survives even on a wave of 32 lanes.
+    let s64 = |i: usize| match src[i] {
+        Operand::Const(c @ 240..=247) => {
+            let magnitude = [0.5f64, 1., 2., 4.][usize::from((c - 240) / 2)];
+            (if c & 1 == 0 { magnitude } else { -magnitude }).to_bits()
+        }
+        Operand::Const(248) => 0x3fc4_5f30_6dc9_c882,
+        Operand::Const(c @ 128..=208) => m.read_inline_const(c) as i32 as i64 as u64,
+        Operand::Scalar { code, dwords: 2 } if code != 125 => m.read_scalar64(code),
+        _ => m.read_op_mask(src[i]),
+    };
     let write32 = |m: &mut Machine, val: u32| {
         if let Some(Operand::Scalar { code, .. }) = dst {
             m.write_scalar32(code, val);

@@ -2393,15 +2393,22 @@ fn copy_source(inst: &Inst, k: usize) -> Option<Moved> {
         // that has no inline form; fold more if descriptors need it.
         ("s_brev_b32", Operand::Const(c)) => inline(c).map(|x| Moved::Const(x.reverse_bits())),
         ("s_not_b32", Operand::Const(c)) => inline(c).map(|x| Moved::Const(!x)),
-        // 64-bit inline integers are sign-extended.
-        ("s_mov_b64", Operand::Const(c @ 128..=208)) => {
-            let low = inline(c)?;
-            Some(Moved::Const(if k == 0 {
-                low
-            } else {
-                ((low as i32) >> 31) as u32
-            }))
+        ("s_mov_b64", Operand::Const(c)) => {
+            let bits = inline64(c)?;
+            Some(Moved::Const(if k == 0 { bits as u32 } else { (bits >> 32) as u32 }))
         }
+        _ => None,
+    }
+}
+
+/// GFX10 inline integers sign-extend. Floating-point codes select a
+/// binary64 pattern, including the hardware approximation of 1/(2*pi)
+/// (LLVM AMDGPUDisassembler, getInlineImmVal64).
+pub(crate) fn inline64(code: u8) -> Option<u64> {
+    match code {
+        128..=208 => Some(inline(code)? as i32 as i64 as u64),
+        240..=247 => Some(f64::from(f32::from_bits(inline(code)?)).to_bits()),
+        248 => Some(0x3fc4_5f30_6dc9_c882),
         _ => None,
     }
 }

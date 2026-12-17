@@ -620,3 +620,45 @@ fn division_extreme_exponents() {
         }
     }
 }
+
+#[test]
+fn inline_binary64_constants_keep_both_words() {
+    use rdna2_oracle::asm::{assemble_compute_program, vop3a};
+    use rdna2_oracle::{compare_outputs, gpu};
+
+    let patterns = [
+        0x3fe0_0000_0000_0000u64, 0xbfe0_0000_0000_0000,
+        0x3ff0_0000_0000_0000, 0xbff0_0000_0000_0000,
+        0x4000_0000_0000_0000, 0xc000_0000_0000_0000,
+        0x4010_0000_0000_0000, 0xc010_0000_0000_0000,
+        0x3fc4_5f30_6dc9_c882,
+    ];
+    for (code, bits) in (240u16..=248).zip(patterns) {
+        let mut body = vec![
+            0xbe8c_0400 | u32::from(code), // s_mov_b64 s[12:13], inline
+            v_mov_b32(8, sgpr(12)), v_mov_b32(9, sgpr(13)),
+        ];
+        // v_lshlrev_b64 v[10:11], v1, inline (shift by zero).
+        body.extend(vop3a(0x2ff, 10, vgpr(1), code, 0));
+        let lo = bits as u32;
+        let hi = (bits >> 32) as u32;
+        for lanes in [32, 64] {
+            let program = assemble_compute_program(&body, lanes == 64, lanes, 4);
+            let rows = vec![[0; 4]; lanes as usize];
+            let want = vec![[lo, hi, lo, hi]; rows.len()];
+            let scalar = assemble_compute_program(&body[..3], lanes == 64, lanes, 2);
+            let cpu = rdna2_oracle::cpu::execute(&rdna2_oracle::cpu::CpuRunInput {
+                code: &scalar.code, wave64: lanes == 64, lanes: rows.len(),
+                output_dwords: 2, uniforms: [0; 4], lane_inputs: &rows,
+            }).unwrap();
+            compare_outputs("scalar64", lanes == 64, rows.len(), 2, &want, &cpu.outputs).unwrap();
+            let run = gpu::run_on_gpu(&program, rows.len(), 4, [0; 4], &rows).unwrap();
+            if let Some(got) = run.outputs {
+                compare_outputs("inline64", lanes == 64, rows.len(), 4, &want, &got)
+                    .unwrap_or_else(|e| panic!("code={code} {e}"));
+            } else {
+                assert!(run.is_warp);
+            }
+        }
+    }
+}
