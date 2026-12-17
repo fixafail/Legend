@@ -36,7 +36,7 @@ fn seed(j: u32) -> u32 {
     }
 }
 
-fn fixture(words: u32) -> Pair {
+fn fixture(words: u32, edge: Option<u32>) -> Pair {
     let mut s = Shader::new(false);
     s.threads = Some([LANES, 1, 1]);
     s.mesh = Some(Mesh {
@@ -129,13 +129,24 @@ fn fixture(words: u32) -> Pair {
         let n = add(&mut s, primitive, lane, i);
         s.m.bin(primitive, Bin::URem, n, v)
     });
+    let [a, b, c] = if let Some(flag) = edge {
+        let mut packed = s.m.i32(1 << flag);
+        for (index, shift) in [(lane, 0), (ix[0], 10), (ix[1], 20)] {
+            let shift = s.m.i32(shift);
+            let field = s.m.bin(primitive, Bin::Shl, index, shift);
+            packed = s.m.bin(primitive, Bin::Or, packed, field);
+        }
+        s.mesh_indices(primitive, packed, Some(v))
+    } else {
+        [lane, ix[0], ix[1]]
+    };
     s.op(
         primitive,
         "emitIndices",
         Attr::NoUnwind,
         s.t.void,
         169,
-        &[lane, lane, ix[0], ix[1]],
+        &[lane, a, b, c],
     );
     s.m.terminate(primitive, Term::Br(done));
     s.m.terminate(done, Term::Ret);
@@ -402,7 +413,7 @@ fn execute(host: &Host, pair: &Pair, words: u32) -> Vec<u32> {
     }
 }
 
-fn expected(layout: Layout, words: u32) -> Vec<u32> {
+fn expected(layout: Layout, words: u32, culled: bool) -> Vec<u32> {
     let size = layout.bytes_for_groups(GROUPS).unwrap() / 4;
     let mut out = vec![0xcdcdcdcd; (size + 2 + GROUPS * 3 * LANES * words) as usize];
     let mut cursor = size + 2;
@@ -433,6 +444,7 @@ fn expected(layout: Layout, words: u32) -> Vec<u32> {
                 .into_iter()
                 .enumerate()
             {
+                let lane = if culled { 0 } else { lane };
                 out[(index + 3 * prim) as usize + i] = g * LANES + lane;
                 for j in 0..words {
                     out[cursor as usize] = word(lane, j);
@@ -455,10 +467,14 @@ fn indexed_mesh_round_trip() {
         .device
         .cast::<ID3D12InfoQueue>()
         .expect("run with LARP_D3D12_DEBUG=1");
-    for words in [65, 66, 67, 68, 69, 71] {
-        let pair = fixture(words);
+    let controls = [65, 66, 67, 68, 69, 71].map(|words| (words, None));
+    // The three edge flags must leave the triangle intact. Bit 8
+    // gives an index >= 256 and bit 31 marks a null primitive.
+    let flagged = [9, 19, 29, 8, 31].map(|bit| (65, Some(bit)));
+    for (words, edge) in controls.into_iter().chain(flagged) {
+        let pair = fixture(words, edge);
         let got = execute(&host, &pair, words);
-        let want = expected(pair.layout, words);
+        let want = expected(pair.layout, words, matches!(edge, Some(8 | 31)));
         assert_eq!(got.len(), want.len());
         let mut errors = 0;
         // SAFETY: GetMessage supplies the size including the message text.
@@ -485,8 +501,8 @@ fn indexed_mesh_round_trip() {
         }
         assert_eq!(errors, 0);
         for (i, (a, b)) in got.iter().zip(&want).enumerate() {
-            assert_eq!(a, b, "{words} components at byte {}", i * 4);
+            assert_eq!(a, b, "{words} components, bit {edge:?} at byte {}", i * 4);
         }
-        eprintln!("{words} components, {} bytes identical", got.len() * 4);
+        eprintln!("{words} components, bit {edge:?}, {} bytes identical", got.len() * 4);
     }
 }

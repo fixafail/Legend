@@ -1192,20 +1192,6 @@ fn widen_with(
     }
 }
 
-/// The bits of a corner's vertex index in a mesh primitive export. The hardware's export
-/// gives each corner ten bits: a 9-bit index and above it the corner's edge flag (bits 9,
-/// 19 and 29), which is no part of the index. `LARP_MESH_EDGE_FLAGS=1` reads it so;
-/// without it all ten bits are taken as the index, and a primitive with an edge flag set
-/// names a vertex past the declared count and is culled.
-fn corner_index_mask() -> u32 {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("LARP_MESH_EDGE_FLAGS").is_some_and(|v| v == "1")) {
-        0x1FF
-    } else {
-        0x3FF
-    }
-}
-
 /// A console wave64 compute program for a host of 32-lane waves, exact and without a group
 /// barrier in its body: the program as the console runs it, each host thread running two
 /// console lanes.

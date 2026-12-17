@@ -18853,8 +18853,6 @@ impl<'a> Lower<'a> {
         };
         let at = self.begin_guarded(guard);
         let c = self.cur;
-        let z = self.s.m.i32(0);
-        let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
         // A primitive that names a vertex past the output count (dynamic or
         // declared), or one no lane writes (lane n writes vertex n alone), is
         // culled too: the host would read a vertex nothing set, at any position.
@@ -18873,21 +18871,8 @@ impl<'a> Lower<'a> {
                     .i32(m.max_vertices.min(self.s.threads.map_or(u32::MAX, |t| t[0])))
             })
         };
-        let mut indices = [z; 3];
-        for (k, slot) in indices.iter_mut().enumerate() {
-            let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(super::corner_index_mask()));
-            let i = self.s.m.bin(c, Bin::LShr, x, shift);
-            let i = self.s.m.bin(c, Bin::And, i, mask);
-            if let Some(n) = written {
-                let past = self.s.m.cmp(c, pred::IUGE, i, n);
-                culled = self.s.m.bin(c, Bin::Or, culled, past);
-            }
-            *slot = i;
-        }
-        let mut args = vec![flat];
-        for i in indices {
-            args.push(self.s.m.select(c, culled, z, i));
-        }
+        let [a, b, d] = self.s.mesh_indices(c, x, written);
+        let args = [flat, a, b, d];
         let void = self.s.t.void;
         self.s
             .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);

@@ -362,6 +362,28 @@ pub(crate) struct Shader {
 }
 
 impl Shader {
+    /// Unpack a primitive export. Null primitives and out-of-range
+    /// vertices still produce the degenerate triangle (0, 0, 0).
+    pub(super) fn mesh_indices(&mut self, block: usize, packed: V, written: Option<V>) -> [V; 3] {
+        use super::bitcode::{Bin, pred};
+        let zero = self.m.i32(0);
+        let mut culled = self.m.cmp(block, pred::SLT, packed, zero);
+        // GFX10 NGG packs three ten-bit fields. Bits 9, 19 and 29
+        // are edge flags, independent of the vertex indices.
+        let mask = self.m.i32(0x1ff);
+        let indices = [0, 10, 20].map(|shift| {
+            let shift = self.m.i32(shift);
+            let shifted = self.m.bin(block, Bin::LShr, packed, shift);
+            let index = self.m.bin(block, Bin::And, shifted, mask);
+            if let Some(n) = written {
+                let past = self.m.cmp(block, pred::IUGE, index, n);
+                culled = self.m.bin(block, Bin::Or, culled, past);
+            }
+            index
+        });
+        indices.map(|index| self.m.select(block, culled, zero, index))
+    }
+
     /// Whether a compute shader's thread group is declared as one row (see
     /// [`Shader::host_threads`]).
     pub fn flat_group(&self) -> bool {
