@@ -117,27 +117,41 @@ fn matches(output: &SigElement, input: &SigElement) -> bool {
     output.index == input.index && output.name.eq_ignore_ascii_case(&input.name)
 }
 
-fn mesh_fields(outputs: &[SigElement], inputs: &[SigElement]) -> Result<Vec<bool>, &'static str> {
-    let mut keep: Vec<_> = outputs.iter().map(|o| !generic(o)).collect();
+fn mesh_fields(
+    outputs: &[SigElement],
+    prims: &[SigElement],
+    inputs: &[SigElement],
+) -> Result<Vec<bool>, &'static str> {
+    let mut keep: Vec<_> = outputs.iter().chain(prims).map(|o| !generic(o)).collect();
     for input in inputs.iter().filter(|e| generic(e)) {
         let mut producers = outputs
             .iter()
+            .chain(prims)
             .enumerate()
             .filter(|(_, o)| matches(o, input));
         let Some((id, output)) = producers.next() else {
             return Err("unmatched pixel input");
         };
+        // Primitive outputs have their own packing space. D3D12 links
+        // them by semantic and forces constant interpolation in the PS.
+        let compatible = if id < outputs.len() {
+            output.row == input.row && output.col == input.col
+        } else {
+            output.interp == 1
+        };
         if producers.next().is_some()
             || keep[id]
+            || !compatible
             || output.comp != input.comp
-            || output.row != input.row
-            || output.col != input.col
             || output.cols != input.cols
         {
             return Err("ambiguous or incompatible stage interface");
         }
         keep[id] = true;
     }
+    // Only vertex IDs are remapped. Preserve all primitive stores and
+    // include the full PSG1 in the final mesh output budget check.
+    keep.truncate(outputs.len());
     Ok(keep)
 }
 
@@ -154,7 +168,7 @@ pub(super) fn apply(s: &mut Shader) -> Result<(), &'static str> {
                 (&mut s.inputs, keep)
             }
             Some(Link::Mesh(inputs)) if s.mesh.is_some() => {
-                let keep = mesh_fields(&s.outputs, inputs)?;
+                let keep = mesh_fields(&s.outputs, &s.prims, inputs)?;
                 (&mut s.outputs, keep)
             }
             Some(Link::Compute(capture)) => return super::mesh_compute::convert(s, capture),
@@ -203,7 +217,7 @@ mod tests {
         reads.remove(8);
         reads[3].usage = 1;
         reads[3].name.make_ascii_lowercase();
-        let mask = mesh_fields(&fields, &reads).unwrap();
+        let mask = mesh_fields(&fields, &[], &reads).unwrap();
         assert_eq!(mask, (0..17).map(|i| i < 16).collect::<Vec<_>>());
         assert_eq!(
             mesh_output_bytes(&fields[..16], &[], 128, 128),
@@ -211,7 +225,7 @@ mod tests {
         );
         assert!(mesh_output_bytes(&fields, &[], 128, 128) > MESH_OUTPUT_LIMIT);
         assert!(mesh_output_bytes(&fields[..16], &[field(0)], 128, 1) > MESH_OUTPUT_LIMIT);
-        let depth = mesh_fields(&fields, &[]).unwrap();
+        let depth = mesh_fields(&fields, &[], &[]).unwrap();
         assert_eq!(depth.iter().filter(|&&k| k).count(), 1);
         assert!(depth[8]);
         for bad in [
@@ -229,10 +243,52 @@ mod tests {
             },
             field(18),
         ] {
-            assert!(mesh_fields(&fields, &[bad]).is_err());
+            assert!(mesh_fields(&fields, &[], &[bad]).is_err());
         }
-        assert!(mesh_fields(&fields, &[field(1), field(1)]).is_err());
-        assert!(mesh_fields(&[field(2), field(2)], &[field(2)]).is_err());
+        assert!(mesh_fields(&fields, &[], &[field(1), field(1)]).is_err());
+        assert!(mesh_fields(&[field(2), field(2)], &[], &[field(2)]).is_err());
+    }
+
+    #[test]
+    fn primitive_producer_survives_vertex_compaction() {
+        let mut s = Shader::new(false);
+        s.mesh = Some(super::super::shader::Mesh {
+            max_vertices: 128,
+            max_primitives: 128,
+            topology: 2,
+        });
+        s.outputs = (0..17).map(field).collect();
+        s.outputs[8].name = "SV_Position".into();
+        s.outputs[8].kind = 3;
+        let material = SigElement {
+            name: "MATERIAL".into(),
+            interp: 1,
+            ..field(0)
+        };
+        s.prims.push(material.clone());
+        assert!(mesh_output_bytes(&s.outputs, &s.prims, 128, 128) > MESH_OUTPUT_LIMIT);
+        let mut read = material.clone();
+        read.name.make_ascii_lowercase();
+        read.row = Some(18);
+        read.interp = 0; // ISG1 does not describe interpolation.
+        scoped(Link::Mesh(vec![field(2), read.clone()]), || apply(&mut s)).unwrap();
+        assert_eq!(s.outputs.len(), 2);
+        assert!(matches(&s.outputs[0], &field(2)));
+        assert_eq!(s.outputs[1].kind, 3);
+        assert_eq!(s.prims.len(), 1);
+        assert_eq!((s.prims[0].row, s.prims[0].interp), (Some(0), 1));
+        assert_eq!(mesh_output_bytes(&s.outputs, &s.prims, 128, 128), 6144);
+
+        let reject = |s: &mut Shader, inputs| {
+            assert!(scoped(Link::Mesh(inputs), || apply(s)).is_err());
+        };
+        reject(&mut s, vec![read.clone(), read.clone()]);
+        reject(&mut s, vec![SigElement { comp: 5, ..read.clone() }]);
+        s.outputs.push(material);
+        reject(&mut s, vec![read.clone()]);
+        s.outputs.pop();
+        s.prims[0].interp = 2;
+        reject(&mut s, vec![read]);
     }
 
     #[test]
