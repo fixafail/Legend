@@ -15560,11 +15560,16 @@ impl<'a> Lower<'a> {
             return Err("a 16-bit result outside a VGPR");
         };
         let mut high = v.opsel >> 3 & 1 != 0;
-        // SDWA: the word written, the other one kept (preserve) or zero
-        // (pad; a sign extension above the high word adds nothing).
+        // SDWA can keep or clear the other word, or fill the bits
+        // above the written field with its sign (only for WORD_0).
         let mut keep = true;
         if let Some(sd) = v.sdwa {
             match (sd.dst_sel, sd.dst_unused) {
+                (4, 1) => {
+                    let x = self.place_bits(inst, Reg::V(reg), x, 4, 1);
+                    self.write_placed(inst, Reg::V(reg), x, guard);
+                    return Ok(());
+                }
                 (4, 2) => {}
                 (5, 2) => high = true,
                 (4 | 6, _) => keep = false,

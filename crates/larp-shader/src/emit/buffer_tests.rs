@@ -411,6 +411,29 @@ pub(super) mod gpu {
     }
 
     #[test]
+    fn sdwa_half_destination_controls_the_unused_word() {
+        for (sel, unused) in [(4, 1), (4, 0), (4, 2), (5, 1), (5, 0), (5, 2)] {
+            // v_cvt_i16_f16 v0, v1, reading WORD_0
+            let shader = build_valu_cs(&[
+                vop1(1, 0, vgpr(2)),
+                vop1(0x53, 0, 0xf9), 1 | (sel << 8) | (unused << 11) | (4 << 16),
+            ]);
+            let inputs = [(0xbc00, -1i32), (0x3c00, 1), (0xf800, -32768), (0, 0)];
+            let cases = inputs.map(|(h, n)| [h, 0x1234_abcd, n as u32, 0]);
+            run_cases(&shader, &cases, |device, [_, old, n, _], got| {
+                let want = match (sel, unused) {
+                    (4, 1) => n,
+                    (4, 2) => (old & 0xffff_0000) | (n & 0xffff),
+                    (4, _) => n & 0xffff,
+                    (5, 2) => (n << 16) | (old & 0xffff),
+                    _ => n << 16,
+                };
+                assert_eq!(got, want, "{device} sel={sel} unused={unused}");
+            });
+        }
+    }
+
+    #[test]
     fn typed_store_requires_zero_byte_offset() {
         for soffset in [128, 132, 0, 5] {
             // XYZW, idxen. Inline zero, inline four, dynamic s0 or s5 = 4.
