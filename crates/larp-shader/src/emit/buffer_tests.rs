@@ -2814,6 +2814,111 @@ pub(super) mod gpu {
         }
     }
 
+    // Identical inputs with either 32 different keys per wave or runs
+    // of identical keys. A bound of 127 deliberately keeps the loop.
+    #[test]
+    fn sample_waterfall_preserves_selected_words_on_gpu() {
+        use crate::emit::bitcode::{Attr, Bin, Cast, Term, pred};
+        use crate::emit::shader::{Shader, flags};
+        for limit in [127, 256] {
+            let mut s = Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            s.wave_size = Some(32);
+            s.flags |= flags::WAVE_OPS;
+            let b = s.entry;
+            let (h, end) = (s.m.new_block(), s.m.new_block());
+            let (z, one, yes) = (s.m.i32(0), s.m.i32(1), s.m.bool(true));
+            let (bound, two, bit) = (s.m.i32(limit), s.m.i32(2), s.m.i32(32));
+            let tid = s.op(
+                b,
+                "flattenedThreadIdInGroup.i32",
+                Attr::ReadNone,
+                s.t.i32,
+                96,
+                &[],
+            );
+            let slot = s.heap_handle(b, z, false, false, (0x100b, 0));
+            let other_slot = s.heap_handle(b, one, false, false, (0x100b, 0));
+            let at = s.m.bin(b, Bin::Shl, tid, two);
+            let half = s.m.bin(b, Bin::And, tid, bit);
+            let unique = s.m.cmp(b, pred::EQ, half, z);
+            let coarse = s.m.bin(b, Bin::LShr, tid, two);
+            let key = s.m.select(b, unique, tid, coarse);
+            let payload = s.m.bin(b, Bin::Add, tid, one);
+            let tag = s.m.bin(b, Bin::Xor, payload, key);
+            let ty = s.m.int(64);
+            let orig = s.m.cast(b, Cast::ZExt, key, ty);
+            s.m.terminate(b, Term::Br(h));
+            let count = s.m.phi(h, s.t.i32);
+            let acc = s.m.phi(h, s.t.i32);
+            let acc2 = s.m.phi(h, s.t.i32);
+            let first = s.op(
+                h,
+                "waveReadLaneFirst.i32",
+                Attr::ReadOnly,
+                s.t.i32,
+                118,
+                &[key],
+            );
+            let elected = s.m.cast(h, Cast::ZExt, first, ty);
+            let same = s.m.cmp(h, pred::EQ, elected, orig);
+            let result = s.m.select(h, same, payload, acc);
+            let result2 = s.m.select(h, same, tag, acc2);
+            let retry = s.m.bin(h, Bin::Xor, same, yes);
+            let next = s.m.bin(h, Bin::Add, count, one);
+            let under = s.m.cmp(h, pred::IULT, next, bound);
+            let again = s.m.bin(h, Bin::And, retry, under);
+            s.m.set_phi(count, vec![(z, b), (next, h)]);
+            s.m.set_phi(acc, vec![(z, b), (result, h)]);
+            s.m.set_phi(acc2, vec![(z, b), (result2, h)]);
+            s.m.terminate(h, Term::CondBr(again, h, end));
+            let (u, mask, four) = (s.m.undef(s.t.i32), s.m.i8(1), s.m.i32(4));
+            for (dst, word) in [(slot, result), (other_slot, result2)] {
+                s.op(
+                    end,
+                    "rawBufferStore.i32",
+                    Attr::NoUnwind,
+                    s.t.void,
+                    140,
+                    &[dst, at, u, word, u, u, u, mask, four],
+                );
+            }
+            s.m.terminate(end, Term::Ret);
+            s.flags |= flags::INT64;
+            assert_eq!(s.m.collapse_sample_waterfalls(), limit == 256);
+            let shader = HostShader {
+                stage: HwStage::Cs,
+                dxil: s.finish_stage().expect("waterfall"),
+                user_data: Vec::new(),
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+                lds_meetings: [0; 2],
+            };
+            if let Ok(mut v) =
+                validator::Validator::load(validator::Validator::default_path().as_deref())
+            {
+                v.validate(&mut shader.dxil.clone())
+                    .expect("waterfall DXIL");
+            }
+            check_two_views(
+                &shader,
+                &std::array::from_fn(|i| {
+                    let lane = (i % 64) as u32;
+                    let key = if lane < 32 { lane } else { lane >> 2 };
+                    if i < 64 { lane + 1 } else { (lane + 1) ^ key }
+                }),
+            );
+        }
+    }
+
     /// Store the scalar iteration to disjoint halves of view 0 through one
     /// table descriptor. View 1 and every byte outside the stores stay zero.
     #[test]

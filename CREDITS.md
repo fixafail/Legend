@@ -284,3 +284,8 @@ before converting to an unsigned integer and folds literal inputs separately.
 and Assaf112 in [skuza-oss/vodka #1711](https://github.com/skuza-oss/vodka/pull/1711)
 (GPL-3.0-or-later) provided the offline DXIL validator lifetime guards,
 bounded error extraction and mock tests. Legend also rejects an unwritten status.
+
+[fixafail/Razor ee1fce8](https://github.com/fixafail/Razor/commit/ee1fce8)
+and [skuza-oss/vodka](https://github.com/skuza-oss/vodka) (GPL-3.0-or-later)
+identified invariant waterfall loops. Legend checks the packed keys,
+the bound and the sole escaping value without changing descriptor flags.

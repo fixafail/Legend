@@ -43,6 +43,8 @@
 
 use std::hash::{Hash, Hasher};
 
+mod waterfall;
+
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
     V, for_each_operand, pred, successors,
@@ -6499,6 +6501,92 @@ mod tests {
         m.optimise(LICM);
         assert_eq!(m.blocks[b].body, before);
         m.write();
+    }
+
+    #[test]
+    fn only_a_bounded_key_independent_waterfall_reduces() {
+        for (limit, variant, expect) in [
+            (128, 0, true),
+            (256, 0, true),
+            (127, 0, false),
+            (256, 1, false),
+            (256, 2, false),
+            (256, 3, false),
+            (256, 4, false),
+            (256, 5, false),
+            (256, 6, false), // last component depends on the elected lane
+            (256, 7, true),  // four independent components
+        ] {
+            let Kit {
+                mut m,
+                b,
+                reads,
+                writes,
+            } = kit();
+            let header = m.new_block();
+            let exit = m.new_block();
+            let ty = m.int(32);
+            let fn_ty = m.func_ty(ty, vec![ty, ty]);
+            m.ptr(fn_ty);
+            let first = m.function(
+                "dx.op.waveReadLaneFirst.i32",
+                fn_ty,
+                Some(Attr::ReadOnly),
+                false,
+            );
+            let (z, one, op, bound, yes) =
+                (m.i32(0), m.i32(1), m.i32(118), m.i32(limit), m.bool(true));
+            let original = m.call(b, reads, vec![one, z]);
+            m.terminate(b, Term::Br(header));
+            let count = m.phi(header, ty);
+            let acc = m.phi(header, ty);
+            let elected = m.call(header, first, vec![op, original]);
+            let same = m.cmp(
+                header,
+                pred::EQ,
+                elected,
+                if variant == 1 { one } else { original },
+            );
+            let value = if variant == 2 { elected } else { original };
+            let result = m.select(header, same, value, acc);
+            if variant >= 6 {
+                for channel in 1..=3 {
+                    let old = m.phi(header, ty);
+                    let data = if variant == 6 && channel == 3 {
+                        elected
+                    } else {
+                        original
+                    };
+                    let selected = m.select(header, same, data, old);
+                    m.set_phi(old, vec![(z, b), (selected, header)]);
+                    m.call(exit, writes, vec![one, selected]);
+                }
+            }
+            let retry = m.bin(header, Bin::Xor, same, yes);
+            let next = m.bin(header, Bin::Add, count, one);
+            let under = m.cmp(header, pred::IULT, next, bound);
+            let again = m.bin(
+                header,
+                Bin::And,
+                if variant == 3 { same } else { retry },
+                under,
+            );
+            m.set_phi(count, vec![(z, b), (next, header)]);
+            m.set_phi(acc, vec![(one, b), (result, header)]);
+            if variant == 4 {
+                m.call(header, writes, vec![next, result]);
+            }
+            m.terminate(header, Term::CondBr(again, header, exit));
+            m.call(
+                exit,
+                writes,
+                vec![if variant == 5 { next } else { z }, result],
+            );
+            m.terminate(exit, Term::Ret);
+            assert_eq!(m.collapse_sample_waterfalls(), expect, "{variant}, {limit}");
+            m.optimise(ALL);
+            m.write();
+        }
     }
 
     fn stores(m: &Module, b: usize) -> Vec<Vec<V>> {

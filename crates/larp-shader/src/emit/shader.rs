@@ -960,6 +960,14 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
+            let required = super::bitcode::opt::DEAD | super::bitcode::opt::FOLD;
+            if !self.pixel
+                && (self.threads.is_some() || self.mesh.is_some())
+                && passes & required == required
+                && self.m.collapse_sample_waterfalls()
+            {
+                self.m.optimise(passes);
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
