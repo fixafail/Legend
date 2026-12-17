@@ -2796,6 +2796,24 @@ pub(super) mod gpu {
         }
     }
 
+    fn check_two_views(shader: &HostShader, expected: &[u32; 128]) {
+        let gbv = std::env::var_os("LARP_TEST_GBV").is_some();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = match checked_device(false) {
+            Ok(host) => host,
+            Err(e) if gbv => panic!("missing debug device: {e}"),
+            Err(_) => return,
+        };
+        clear_debug_messages(&host);
+        let got = run_two_views(&host, shader).expect("two-view readback");
+        assert_eq!(got, *expected);
+        if gbv {
+            for (severity, message) in debug_messages(&host).expect("info queue") {
+                assert!(severity > 2, "two-view readback: {message}");
+            }
+        }
+    }
+
     /// Store the scalar iteration to disjoint halves of view 0 through one
     /// table descriptor. View 1 and every byte outside the stores stay zero.
     #[test]
@@ -2813,24 +2831,10 @@ pub(super) mod gpu {
             0xBF84_FFF8, // s_cbranch_scc0 to s_add_u32
         ];
         let shader = build_two_view_cs(&body);
-        let gbv = std::env::var_os("LARP_TEST_GBV").is_some();
-        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        let host = match checked_device(false) {
-            Ok(host) => host,
-            Err(e) if gbv => panic!("missing debug device: {e}"),
-            Err(_) => return,
-        };
-        clear_debug_messages(&host);
-        let got = run_two_views(&host, &shader).expect("two-view loop readback");
         let mut expected = [0; 128];
         expected[..32].fill(1);
         expected[32..64].fill(2);
-        assert_eq!(got, expected);
-        if gbv {
-            for (severity, message) in debug_messages(&host).expect("info queue") {
-                assert!(severity > 2, "loop readback: {message}");
-            }
-        }
+        check_two_views(&shader, &expected);
     }
 
     /// Lanes 0..7 of a wave of 32 load the table's second descriptor in a region the others
@@ -3077,6 +3081,40 @@ pub(super) mod gpu {
         let big = if rtz { 0x7BFF } else { 0x7C00 };
         let r = if normal >= 0x7C00 { big } else { normal };
         sign | r
+    }
+
+    #[test]
+    fn f16_literal_rounding_covers_every_exponent_and_half_mantissa() {
+        for high in 0..(1u32 << 19) {
+            for rest in [0, 1, 0xfff, 0x1000, 0x1001, 0x1fff] {
+                let x = high << 13 | rest;
+                for rtz in [false, true] {
+                    let got = super::super::lower::half_literal(x, rtz);
+                    assert_eq!(got, ref_f16_bits(x, rtz), "x={x:08x}, rtz={rtz}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn f16_subnormal_ties_preserve_the_other_word_on_gpu() {
+        // Each lane converts lane * 2^-25 to half (alternating ties).
+        // Keep the high word through the partial write to v2.
+        let shader = build_two_view_cs(&[
+            0x1A << 25 | 1 << 17 | (128 + 2),
+            vop1(1, 2, 255), 0xabcd_0000,
+            vop1(0x06, 3, 256),
+            host_float_tests::vop2(0x08, 3, 3, 255), 0x3300_0000,
+            vop1(0x0a, 2, 259),
+            0x38 << 26 | 0x1C << 18 | 1 << 12,
+            0x80 << 24 | (8 >> 2) << 16 | 2 << 8 | 1,
+        ]);
+        let mut expected = [0; 128];
+        for (i, dst) in expected[..32].iter_mut().enumerate() {
+            let lane = i as u32;
+            *dst = 0xabcd_0000 | (lane / 2 + u32::from(lane % 4 == 3));
+        }
+        check_two_views(&shader, &expected);
     }
 
     /// Both console f32 -> f16 roundings come out with the console's bits on every

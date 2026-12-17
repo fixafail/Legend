@@ -153,6 +153,30 @@ const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
 
+/// Fold literal conversions without using a host floating-point cast.
+/// In particular the discarded bits distinguish a midpoint from a carry.
+pub(super) fn half_literal(bits: u32, rtz: bool) -> u32 {
+    let sign = (bits >> 16) & 0x8000;
+    let e = (bits >> 23) & 255;
+    let mantissa = bits & 0x007f_ffff;
+    let magnitude = match e {
+        255 if mantissa != 0 => 0x7e00 | (mantissa >> 13),
+        255 => 0x7c00,
+        143.. => if rtz { 0x7bff } else { 0x7c00 },
+        0..=101 => 0,
+        _ => {
+            let shift = 126u32.saturating_sub(e).max(13);
+            let m = mantissa | 0x0080_0000;
+            let unit = 1u32 << shift;
+            let q = m >> shift;
+            let remainder = m & (unit - 1);
+            let round_up = !rtz && (remainder > unit / 2 || (remainder == unit / 2 && q & 1 != 0));
+            (e.saturating_sub(113) << 10) + q + u32::from(round_up)
+        }
+    };
+    sign | magnitude
+}
+
 /// The f16 bits of inline float constant `c` (240..=248: 0.5, -0.5, 1.0,
 /// -1.0, 2.0, -2.0, 4.0, -4.0, 1/(2 pi)).
 fn inline_f16(c: u8) -> u32 {
@@ -8188,10 +8212,19 @@ impl<'a> Lower<'a> {
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        self.f16_bits_short(f, rtz, false)
+    }
+
+    /// Based on skuza-oss/vodka via fixafail/Razor 20d5248, GPL-3.0-or-later.
+    /// Only skip rounding when the operation already produces a half value.
+    fn f16_bits_short(&mut self, f: V, rtz: bool, exact: bool) -> V {
+        if let Some(k) = self.s.m.float_k(f) {
+            return self.s.m.i32(half_literal(k.to_bits(), rtz));
+        }
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
+        let (k13, k16) = (k(self, 13), k(self, 16));
         let t = self.s.m.bin(c, Bin::LShr, x, k16);
         let m = k(self, 0x8000);
         let sign = self.s.m.bin(c, Bin::And, t, m);
@@ -8200,7 +8233,7 @@ impl<'a> Lower<'a> {
         // Normal halves: the exponent rebased, the mantissa rounded.
         let bias = k(self, 0x3800_0000);
         let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
-        let normal = if rtz {
+        let normal = if exact || rtz {
             self.s.m.bin(c, Bin::LShr, rebased, k13)
         } else {
             let one = k(self, 1);
@@ -8211,44 +8244,31 @@ impl<'a> Lower<'a> {
             let up = self.s.m.bin(c, Bin::Add, up, lsb);
             self.s.m.bin(c, Bin::LShr, up, k13)
         };
-        let (inf, big) = (k(self, 0x7C00), k(self, if rtz { 0x7BFF } else { 0x7C00 }));
-        let over = self.s.m.cmp(c, pred::IUGE, normal, inf);
-        let normal = self.s.m.select(c, over, big, normal);
+        let inf = k(self, 0x7C00);
         let infinity = k(self, 0x7F80_0000);
-        let is_inf = self.s.m.cmp(c, pred::EQ, a, infinity);
-        let normal = self.s.m.select(c, is_inf, inf, normal);
-        // Denormal halves: the mantissa shifted into units of 2^-24.
-        let k23 = k(self, 23);
-        let e = self.s.m.bin(c, Bin::LShr, a, k23);
-        let k126 = k(self, 126);
-        let s = self.s.m.bin(c, Bin::Sub, k126, e);
-        let far = self.s.m.cmp(c, pred::IUGT, s, k31);
-        let s = self.s.m.select(c, far, k31, s);
-        let (frac, hidden, zero) = (k(self, 0x7F_FFFF), k(self, 0x80_0000), k(self, 0));
-        let mant = self.s.m.bin(c, Bin::And, a, frac);
-        let mant = self.s.m.bin(c, Bin::Or, mant, hidden);
-        let f32_denormal = self.s.m.cmp(c, pred::EQ, e, zero);
-        let mant = self.s.m.select(c, f32_denormal, zero, mant);
-        let q = self.s.m.bin(c, Bin::LShr, mant, s);
-        let den = if rtz {
-            q
+        let over = self.s.m.cmp(c, pred::IUGE, normal, inf);
+        let normal = if rtz && !exact {
+            let big = k(self, 0x7BFF);
+            let clipped = self.s.m.select(c, over, big, normal);
+            let is_inf = self.s.m.cmp(c, pred::EQ, a, infinity);
+            self.s.m.select(c, is_inf, inf, clipped)
         } else {
-            let one = k(self, 1);
-            let s1 = self.s.m.bin(c, Bin::Sub, s, one);
-            let half = self.s.m.bin(c, Bin::LShr, mant, s1);
-            let half = self.s.m.bin(c, Bin::And, half, one);
-            let below = self.s.m.bin(c, Bin::Shl, one, s1);
-            let below = self.s.m.bin(c, Bin::Sub, below, one);
-            let rest = self.s.m.bin(c, Bin::And, mant, below);
-            let rest = self.s.m.cmp(c, pred::NE, rest, zero);
-            let rest = self.s.m.cast(c, Cast::ZExt, rest, self.s.t.i32);
-            let lsb = self.s.m.bin(c, Bin::And, q, one);
-            let tie = self.s.m.bin(c, Bin::Or, rest, lsb);
-            let up = self.s.m.bin(c, Bin::And, half, tie);
-            self.s.m.bin(c, Bin::Add, q, up)
+            self.s.m.select(c, over, inf, normal)
         };
+        // The small path is evaluated even for normal numbers, infinity
+        // and NaNs. Bound it before the bitcast so fptoui is always defined.
+        // For 0 < exponent < 113 this adds 24 to the exponent exactly:
+        // the rounded integer counts units of the least half subnormal.
+        // Exponent-zero inputs stay below half a unit, including -0.
         let min_normal = k(self, 0x3880_0000);
         let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
+        let zero = k(self, 0);
+        let bounded = self.s.m.select(c, small, a, zero);
+        let scale = k(self, 24 << 23);
+        let scaled = self.s.m.bin(c, Bin::Add, bounded, scale);
+        let units = self.as_float(scaled);
+        let rounded = if exact { units } else { self.unary(if rtz { 29 } else { 26 }, units) };
+        let den = self.s.m.cast(c, Cast::FpToUi, rounded, self.s.t.i32);
         let r = self.s.m.select(c, small, den, normal);
         let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
         let payload = self.s.m.bin(c, Bin::LShr, a, k13);
@@ -15561,7 +15581,8 @@ impl<'a> Lower<'a> {
     /// Writes a 16-bit result (low bits of `x`) into the destination's low
     /// half, or its high half with op_sel bit 3 (or an SDWA WORD_1 select);
     /// the other half is kept (GFX10).
-    fn write_half(&mut self, inst: &Inst, x: V, guard: Option<V>) -> Result<(), Why> {
+    /// Only the narrowing path guarantees that the high bits are clear.
+    fn write_half(&mut self, inst: &Inst, x: V, guard: Option<V>, narrowed: bool) -> Result<(), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -15592,7 +15613,7 @@ impl<'a> Lower<'a> {
             _ => self.s.m.i32(0),
         };
         let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
-        let x = self.s.m.bin(c, Bin::And, x, low);
+        let x = if narrowed || high { x } else { self.s.m.bin(c, Bin::And, x, low) };
         let r = if high {
             let o = self.s.m.bin(c, Bin::And, old, low);
             let x = self.s.m.bin(c, Bin::Shl, x, k16);
@@ -15701,9 +15722,16 @@ impl<'a> Lower<'a> {
             if v.clamp {
                 f = l.unary(7, f);
             }
-            // Rounded as MODE says ([`Self::f16_narrow`]).
-            let h = l.f16_narrow(f);
-            l.write_half(inst, h, guard)
+            // A selected half or an integral rounding of a half fits exactly.
+            // Scaling can move across a rounding or overflow boundary.
+            let exact = v.omod == 0
+                && matches!(
+                    name,
+                    "v_max_f16" | "v_min_f16" | "v_max3_f16" | "v_min3_f16" | "v_med3_f16"
+                        | "v_trunc_f16" | "v_floor_f16" | "v_ceil_f16" | "v_rndne_f16"
+                );
+            let h = l.f16_bits_short(f, l.mode16 == Some(3), exact);
+            l.write_half(inst, h, guard, true)
         };
         if name == "v_cvt_f16_f32" {
             let f = self.fsrc(inst, 0)?;
@@ -15823,14 +15851,14 @@ impl<'a> Lower<'a> {
             let nan = self.s.m.cmp(c, pred::UNO, a, a);
             let z = self.s.m.i32(0);
             let r = self.s.m.select(c, nan, z, r);
-            return self.write_half(inst, r, guard);
+            return self.write_half(inst, r, guard, false);
         }
         if matches!(name, "v_cvt_norm_i16_f16" | "v_cvt_norm_u16_f16") {
             if v.clamp || v.omod != 0 {
                 return Err("modifiers on a 16-bit integer operation");
             }
             let r = self.cvt_norm16(inst, name == "v_cvt_norm_i16_f16")?;
-            return self.write_half(inst, r, guard);
+            return self.write_half(inst, r, guard, false);
         }
         // 16-bit integers: computed on the low halves, the low 16 bits kept.
         if v.clamp || v.omod != 0 || v.abs != 0 || v.neg != 0 {
@@ -15880,7 +15908,7 @@ impl<'a> Lower<'a> {
                 }
             }
         };
-        self.write_half(inst, r, guard)
+        self.write_half(inst, r, guard, false)
     }
 
     /// `v_cvt_norm_i16_f16` / `v_cvt_norm_u16_f16`: the f16 source (with its
@@ -16030,7 +16058,8 @@ impl<'a> Lower<'a> {
                 if v.clamp {
                     f = self.unary(7, f);
                 }
-                self.f16_narrow(f)
+                let exact = matches!(op, "min_f16" | "max_f16");
+                self.f16_bits_short(f, self.mode16 == Some(3), exact)
             } else {
                 let k16 = self.s.m.i32(16);
                 let sext = |l: &mut Self, x: V| {
@@ -16866,7 +16895,7 @@ impl<'a> Lower<'a> {
                         // emitted bytes (and so drivers' caches) as before.
                         self.low_half(inst, reg, lo)
                     } else {
-                        return self.write_half(inst, lo, guard);
+                        return self.write_half(inst, lo, guard, true);
                     }
                 } else if matches!(eval, Eval::Mode(1)) {
                     // The whole dword of a flat input: both halves.
@@ -20637,8 +20666,10 @@ mod int_image_load_tests {
         // `dx.op.unary.f32` saturate call); omod scales it first (one `fmul` more).
         let plain = emit_interp_f16_ps(0, false, 0);
         let clamped = emit_interp_f16_ps(0, true, 0);
-        assert!(!dxil_names(&plain).iter().any(|n| n == "dx.op.unary.f32"));
-        assert!(dxil_names(&clamped).iter().any(|n| n == "dx.op.unary.f32"));
+        // Both shaders now use Round_ne (26). Only the clamped shader uses Saturate (7).
+        assert!(dxil_int_constants(&plain).contains(&26));
+        assert!(!dxil_int_constants(&plain).contains(&7));
+        assert!(dxil_int_constants(&clamped).contains(&7));
         assert_eq!(dxil_calls(&clamped), dxil_calls(&plain) + 1);
         // FMul is LLVM binop 2 on floats (the same code as `mul`).
         let doubled = emit_interp_f16_ps(0, false, 1);

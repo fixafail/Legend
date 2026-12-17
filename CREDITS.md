@@ -274,3 +274,8 @@ Legend also supports Texture2DArray and tests all four taps.
 (GPL-3.0-or-later) informed the finite median and fractional-part tests
 and legacy square folding. Legend uses its own bounded sign and class
 analysis and keeps the intermediate underflow bounds.
+
+[fixafail/Razor 20d5248](https://github.com/fixafail/Razor/commit/20d5248)
+and [skuza-oss/vodka](https://github.com/skuza-oss/vodka) (GPL-3.0-or-later)
+informed the shorter half narrowing sequence. Legend bounds the input
+before converting to an unsigned integer and folds literal inputs separately.

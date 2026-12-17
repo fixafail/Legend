@@ -2240,6 +2240,21 @@ impl Module {
                     .int_k(b)
                     .map(|(w, k)| (a, w, k))
                     .or_else(|| self.int_k(a).map(|(w, k)| (b, w, k)))?;
+                // Two successive partial writes can leave a masked old
+                // high half under the low word. Discard only that term,
+                // retaining the mask on an arbitrary integer producer.
+                if bits == 32 && k == 0xffff
+                    && let Some(&Op::Bin(Bin::Or, l, r)) = self.op_of(x)
+                {
+                    for (high, low) in [(l, r), (r, l)] {
+                        if !self.is_undef(low) && self.low_bits_zero(high, 16, 2) {
+                            let mask = if a == x { b } else { a };
+                            self.insts[i as usize].op = Op::Bin(Bin::And, low, mask);
+                            *changed = true;
+                            return None;
+                        }
+                    }
+                }
                 let max = self.unsigned_max(x, bits, 6);
                 let possible = u64::MAX.checked_shr(max.leading_zeros()).unwrap_or(0);
                 let cleared = possible & !k;
@@ -8558,6 +8573,25 @@ mod tests {
             "select with non-dominating c_late must remain Select"
         );
         k3.m.write();
+    }
+
+    #[test]
+    fn low_word_of_packed_halves_keeps_unproven_bits_masked() {
+        for shift in [15, 16] {
+            let Kit { mut m, b, reads, writes } = kit();
+            let (z, one, k, lo) = (m.i32(0), m.i32(1), m.i32(shift), m.i32(0xffff));
+            let x = m.call(b, reads, vec![z, z]);
+            let y = m.call(b, reads, vec![z, one]);
+            let hi = m.bin(b, Bin::Shl, x, k);
+            let pack = m.bin(b, Bin::Or, hi, y);
+            let kept = m.bin(b, Bin::And, pack, lo);
+            m.call(b, writes, vec![kept, z]);
+            m.terminate(b, Term::Ret);
+            m.optimise(INT_RANGE | DEAD);
+            let any = |test: fn(&Op) -> bool| m.blocks[b].body.iter().any(|&i| test(&m.insts[i as usize].op));
+            assert_eq!(any(|op| matches!(op, Op::Bin(Bin::Or, ..))), shift == 15);
+            assert!(any(|op| matches!(op, Op::Bin(Bin::And, ..))));
+        }
     }
 
     #[test]
