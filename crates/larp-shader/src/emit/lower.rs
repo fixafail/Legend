@@ -5378,6 +5378,7 @@ impl<'a> Lower<'a> {
                 implicit_derivatives(n)
                     || n.starts_with("ds_swizzle")
                     || n.contains("permute")
+                    || matches!(n, "v_permlane16_b32" | "v_permlanex16_b32")
                     || n.starts_with("v_mbcnt")
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
@@ -10381,7 +10382,7 @@ impl<'a> Lower<'a> {
             // this is right where every lane of the wave is at this instruction; a lane that
             // left through a branch is read as the host gives it, as before.
             let x = match guard {
-                Some(g) if self.rules.swizzle_exec => {
+                Some(g) if self.rules.swizzle_exec || self.x.native.stage == HwStage::Cs => {
                     let z = self.s.m.i32(0);
                     self.s.m.select(c, g, x, z)
                 }
@@ -13799,7 +13800,7 @@ impl<'a> Lower<'a> {
         }
         let mut guard = self.guard(b, i)?;
         if let Some(d) = v.dpp {
-            let (x, enable) = self.dpp(inst, d)?;
+            let (x, enable) = self.dpp(inst, d, guard)?;
             guard = match (guard, enable) {
                 (Some(g), Some(e)) => Some(self.s.m.bin(self.cur, Bin::And, g, e)),
                 (g, e) => g.or(e),
@@ -13826,9 +13827,43 @@ impl<'a> Lower<'a> {
         r
     }
 
+    /// Compute EXEC is often a per-thread predicate. A thread outside guest
+    /// EXEC can still participate in the host shuffle. With FI clear, either
+    /// zero its source *before* the operation, or suppress the destination
+    /// write using the predicate of the selected thread (BC clear).
+    /// This does not rejoin a physically divergent host branch.
+    fn lane_fetch(
+        &mut self,
+        x: V,
+        lane: V,
+        guard: Option<V>,
+        fi: bool,
+        zero: bool,
+    ) -> (V, Option<V>) {
+        let Some(g) = guard.filter(|_| !fi && self.x.native.stage == HwStage::Cs) else {
+            return (self.read_lane(x, lane), None);
+        };
+        let c = self.cur;
+        let z = self.s.m.i32(0);
+        if zero {
+            let input = self.s.m.select(c, g, x, z);
+            return (self.read_lane(input, lane), None);
+        }
+        let one = self.s.m.i32(1);
+        let valid = self.s.m.select(c, g, one, z);
+        let fetched = self.read_lane(valid, lane);
+        let enabled = self.s.m.cmp(c, pred::NE, fetched, z);
+        (self.read_lane(x, lane), Some(enabled))
+    }
+
     /// DPP: src0 as read from another lane, and which lanes write their
     /// result (none: all).
-    fn dpp(&mut self, inst: &Inst, dpp: Dpp) -> Result<(V, Option<V>), Why> {
+    fn dpp(
+        &mut self,
+        inst: &Inst,
+        dpp: Dpp,
+        guard: Option<V>,
+    ) -> Result<(V, Option<V>), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -13868,7 +13903,7 @@ impl<'a> Lower<'a> {
                 let pick = self.s.m.bin(c, Bin::LShr, sel, sh);
                 let pick = self.s.m.bin(c, Bin::And, pick, seven);
                 let base = self.s.m.bin(c, Bin::And, lane, not7);
-                (self.s.m.bin(c, Bin::Or, base, pick), None, None, false)
+                (self.s.m.bin(c, Bin::Or, base, pick), None, None, true)
             }
             Dpp::Row {
                 ctrl,
@@ -13927,20 +13962,32 @@ impl<'a> Lower<'a> {
                 (src, inside, masks, bound_ctrl)
             }
         };
-        let mut r = if let Some(pick) = pixel_quad {
-            self.quad_read(x, pick)
+        let (mut r, mut enable) = if let Some(pick) = pixel_quad {
+            (self.quad_read(x, pick), None)
         } else if mesh_quad {
-            self.quad_pick(x, src)
+            (self.quad_pick(x, src), None)
         } else {
-            self.read_lane(x, src)
+            let fi = match dpp {
+                Dpp::Lanes { fi, .. } | Dpp::Row { fi, .. } => fi,
+            };
+            // Shifted-out destinations never consume the fetched value.
+            let src = match inside {
+                Some(ok) if guard.is_some() && self.x.native.stage == HwStage::Cs => {
+                    self.s.m.select(c, ok, src, lane)
+                }
+                _ => src,
+            };
+            self.lane_fetch(x, src, guard, fi, zero)
         };
-        let mut enable = None;
         if let Some(inside) = inside {
             if zero {
                 let z = k(self, 0);
                 r = self.s.m.select(c, inside, r, z);
             } else {
-                enable = Some(inside);
+                enable = Some(match enable {
+                    Some(e) => self.s.m.bin(c, Bin::And, e, inside),
+                    None => inside,
+                });
             }
         }
         if let Some((rows, banks)) = masks {
@@ -14464,9 +14511,7 @@ impl<'a> Lower<'a> {
                 // half (`v_permlanex16`). The pick stays inside a half, so a
                 // console wave of 64 run as two host waves of 32 needs no
                 // exchange.
-                // shortcut: a source lane with EXEC clear is read as the host
-                // gives it (the console keeps vdst unless op_sel's fetch
-                // inactive bit is set).
+                // On compute, OP_SEL[0:1] supply FI and BC just as on DPP16.
                 self.cross_lane(false)?;
                 let x = s(self, 0)?;
                 let (s1, s2) = (s(self, 1)?, s(self, 2)?);
@@ -14492,8 +14537,13 @@ impl<'a> Lower<'a> {
                     self.s.m.bin(c, Bin::And, lane, not15)
                 };
                 let from = self.s.m.bin(c, Bin::Or, row, pick);
-                let r = self.read_lane(x, from);
-                int(self, r)
+                let (r, enabled) =
+                    self.lane_fetch(x, from, guard, v.opsel & 1 != 0, v.opsel & 2 != 0);
+                let write = match (guard, enabled) {
+                    (Some(g), Some(e)) => Some(self.s.m.bin(c, Bin::And, g, e)),
+                    (g, e) => g.or(e),
+                };
+                self.write_i(inst, r, write)
             }
             "v_cvt_f32_f64" => {
                 let (lo, hi) = self.f64_pair(inst, 0)?;

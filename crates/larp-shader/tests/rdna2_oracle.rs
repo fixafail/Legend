@@ -370,3 +370,58 @@ fn dpp_destination_rows_use_the_console_lane() {
         }
     }
 }
+
+#[test]
+fn masked_fetch_obeys_exec_fi_and_bound_control() {
+    for (lanes, save, restore) in [
+        (32, 0xbe82_3c6a, 0xbefe_0302),
+        (64, 0xbe82_246a, 0xbefe_0402),
+    ] {
+        for flags in 0..4 {
+            let fi = flags & 1;
+            let bc = flags & 2;
+            for (op, words) in [
+                ("mirror", [0x7e10_02fa, 0xff01_4001 | (flags << 18)]),
+                ("perm", [0xd777_0008 | (flags << 11), 0x0201_0101]),
+                ("cross", [0xd778_0008 | (flags << 11), 0x0201_0101]),
+                ("dpp8", [0x7e10_02e9 + fi, 1]),
+                ("swizzle", [0xd8d4_041f, 0x0800_0001]),
+            ] {
+                if (op == "dpp8" && bc != 0) || (op == "swizzle" && flags != 0) {
+                    continue;
+                }
+                let case = OracleCase {
+                    name: "masked_fetch", wave64: lanes == 64, lanes,
+                    output_dwords: 1, uniforms: [0; 4],
+                    lane_inputs: (0..lanes).map(|i| [100 + i, u32::from(i % 4 != 0), 0, 0]).collect(),
+                    body: vec![
+                        v_mov_b32(8, imm_u(47)), v_cmp_eq_u32(imm_u(1), 2), save,
+                        words[0], words[1], 0xbf8c_0000, restore,
+                    ],
+                };
+                let report = run_differential(&case)
+                    .unwrap_or_else(|e| panic!("{op} width {lanes} flags {flags}: {e}"));
+                assert!(report.gpu_executed || report.is_warp);
+                for (i, out) in report.outputs.iter().enumerate() {
+                    let j = match op {
+                        "mirror" => i ^ 15,
+                        "perm" => i & !15,
+                        "cross" => (i & !15) ^ 16,
+                        "dpp8" => i & !7,
+                        _ => i ^ 1,
+                    };
+                    let expected = if i % 4 == 0 {
+                        47
+                    } else if j % 4 != 0 || fi != 0 {
+                        100 + j as u32
+                    } else if bc != 0 || matches!(op, "dpp8" | "swizzle") {
+                        0
+                    } else {
+                        47
+                    };
+                    assert_eq!(out[0], expected, "{op} width {lanes} flags {flags} lane {i}");
+                }
+            }
+        }
+    }
+}

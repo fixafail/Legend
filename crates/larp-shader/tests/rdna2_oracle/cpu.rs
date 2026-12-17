@@ -445,15 +445,30 @@ pub fn execute(input: &CpuRunInput<'_>) -> Result<CpuRunOutput, CpuError> {
                 exec_mubuf(&mut m, inst, name, data, addr, soffset, offset, offen)?;
                 None
             }
+            Fields::Ds {
+                dst: Some(Operand::Vector { reg: dst, .. }),
+                addr: Some(Operand::Vector { reg: src, .. }),
+                offset0: 0x1f, offset1: 4, gds: false, ..
+            } if name == "ds_swizzle_b32" && m.lanes == m.lane_width() => {
+                // AND=31, OR=0, XOR=1. Read the pre-instruction wave even on alias.
+                let input = m.vgpr[src as usize];
+                let mask = m.exec_active();
+                for lane in 0..m.lanes {
+                    let j = lane ^ 1;
+                    let data = if mask >> j & 1 == 0 { 0 } else { input[j] };
+                    m.write_vgpr_active(dst, lane, data);
+                }
+                None
+            }
             Fields::Valu(v) => {
-                // Row mirror of an unmodified source, with destination masks.
-                let mirror = name == "v_mov_b32" && v.abs == 0 && v.neg == 0
-                    && !v.clamp && v.omod == 0 && m.exec_active() == m.mask_for_wave()
+                // DPP8 or a row mirror, both with an unmodified source.
+                let supported_dpp = name == "v_mov_b32" && v.abs == 0 && v.neg == 0
+                    && !v.clamp && v.omod == 0
                     && m.lanes == m.lane_width()
                     && matches!(v.dpp, Some(gfx10::Dpp::Row {
                         ctrl: 0x140, ..
-                    }));
-                if v.sdwa.is_some() || (v.dpp.is_some() && !mirror) {
+                    } | gfx10::Dpp::Lanes { .. }));
+                if v.sdwa.is_some() || (v.dpp.is_some() && !supported_dpp) {
                     return Err(CpuError::UnsupportedFeature {
                         offset: inst.offset,
                         detail: format!("SDWA/DPP modifier on `{name}`"),
@@ -792,11 +807,41 @@ fn exec_valu(
 
         results[lane] = match name {
             "v_mov_b32" if v.dpp.is_some() => {
-                let Some(gfx10::Dpp::Row { row_mask, bank_mask, .. }) = v.dpp else { unreachable!() };
-                if row_mask & (1 << (lane / 16)) == 0 || bank_mask & (1 << (lane % 16 / 4)) == 0 {
-                    m.vgpr[vdst as usize][lane]
+                let old = m.vgpr[vdst as usize][lane];
+                let (j, fi, zero, enabled) = match v.dpp.unwrap() {
+                    gfx10::Dpp::Row { row_mask, bank_mask, fi, bound_ctrl, .. } => {
+                        let enabled = row_mask & (1 << (lane / 16)) != 0
+                            && bank_mask & (1 << (lane % 16 / 4)) != 0;
+                        (lane ^ 15, fi, bound_ctrl, enabled)
+                    }
+                    gfx10::Dpp::Lanes { sel, fi } => {
+                        let j = (lane & !7) | ((sel as usize >> ((lane & 7) * 3)) & 7);
+                        (j, fi, true, true)
+                    }
+                };
+                if !enabled {
+                    old
+                } else if fi || active >> j & 1 != 0 {
+                    m.read_op_u32(v.src[0], j)
+                } else if zero {
+                    0
                 } else {
-                    m.read_op_u32(v.src[0], (lane / 16) * 16 + 15 - lane % 16)
+                    old
+                }
+            }
+            "v_permlane16_b32" | "v_permlanex16_b32"
+                if v.opsel < 4 && v.abs == 0 && v.neg == 0 && !v.clamp && v.omod == 0
+                    && m.lanes == m.lane_width() =>
+            {
+                let sel = u(1) as u64 | (u(2) as u64) << 32;
+                let row = (lane & !15) ^ if name == "v_permlanex16_b32" { 16 } else { 0 };
+                let j = row | ((sel >> ((lane & 15) * 4)) & 15) as usize;
+                if v.opsel & 1 != 0 || active >> j & 1 != 0 {
+                    m.read_op_u32(v.src[0], j)
+                } else if v.opsel & 2 != 0 {
+                    0
+                } else {
+                    m.vgpr[vdst as usize][lane]
                 }
             }
             "v_mov_b32" => u(0),
