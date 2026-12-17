@@ -327,6 +327,8 @@ struct Fixed<'a> {
     /// a program with no descriptor join and no left-out branch never pays for it.
     whole_blocks: std::cell::OnceCell<Option<Vec<bool>>>,
     every: Option<Vec<bool>>,
+    /// Blocks controlled by a lane read in multi-wave compute.
+    diverges: Option<Vec<bool>>,
     left: Vec<crate::ir::Left>,
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
     writes_uavs: bool,
@@ -379,11 +381,19 @@ impl<'a> Fixed<'a> {
                 phi_at.insert(phi.value, (b, i));
             }
         }
+        let readers = Readers::of(p, x.res);
+        let diverges = if x.native.wave64
+            && matches!(x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 64)
+        {
+            readlane_regions(x, &readers)
+        } else {
+            None
+        };
         let whole_blocks = std::cell::OnceCell::new();
         let left = crate::ir::left(p);
         Fixed {
             phi_at,
-            readers: Readers::of(p, x.res),
+            readers,
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             descriptors: x
                 .res
@@ -426,8 +436,15 @@ impl<'a> Fixed<'a> {
             every: if left.is_empty() {
                 None
             } else {
-                whole_blocks.get_or_init(|| all_lane_blocks(x.st)).clone()
+                let mut all = whole_blocks.get_or_init(|| all_lane_blocks(x.st)).clone();
+                if let (Some(a), Some(v)) = (&mut all, &diverges) {
+                    for (allowed, &varying) in a.iter_mut().zip(v) {
+                        *allowed &= !varying;
+                    }
+                }
+                all
             },
+            diverges,
             whole_blocks,
             left: if crate::ir::gone_on() { left } else { Vec::new() },
             half_outputs: half_outputs(&x.native.io, &x.outputs),
@@ -3248,6 +3265,64 @@ pub(super) fn own_loop_tests(st: &Structured) -> Option<Vec<bool>> {
     Some(tests)
 }
 
+/// A scalar fed by v_readlane can differ across console waves even when
+/// the chosen lane number is constant. Follow scalar copies, comparisons
+/// and phis, including loop-carried values. Only protect against this source
+/// of divergence here. A mask reduction needs a separate analysis.
+fn readlane_regions(x: &Parts<'_>, readers: &Readers) -> Option<Vec<bool>> {
+    let mut todo: Vec<_> = x.p.blocks.iter().flat_map(|b| &b.insts)
+        .filter(|i| i.name() == "v_readlane_b32")
+        .flat_map(|i| i.writes.iter().map(|&(_, v)| v)).collect();
+    if todo.is_empty() {
+        return None;
+    }
+    let mut wave = HashSet::new();
+    while let Some(v) = todo.pop() {
+        if !wave.insert(v) {
+            continue;
+        }
+        if let Some(phis) = readers.phis.get(&v) {
+            todo.extend(phis);
+        }
+        for &(b, i) in readers.insts.get(&v).into_iter().flatten() {
+            let at = &x.p.blocks[b].insts[i];
+            if matches!(at.fields, Fields::Sop { .. } | Fields::Smem { .. }) {
+                todo.extend(at.writes.iter().map(|&(_, w)| w));
+            }
+        }
+    }
+    let st = x.st;
+    let affected = |b: usize| match st.exits[b] {
+        LaneExit::Branch { when, .. } => st.bools.support(when).iter()
+            .any(|a| matches!(a, Atom::Uniform(v) if wave.contains(v))),
+        _ => false,
+    };
+    if !(0..st.exits.len()).any(affected) {
+        return None;
+    }
+    let mut divergent = vec![false; st.exits.len()];
+    let Some(regions) = branch_regions(st, true) else {
+        return Some(vec![true; st.exits.len()]);
+    };
+    for (d, region) in regions {
+        if !affected(d) {
+            continue;
+        }
+        for (b, inside) in region.into_iter().enumerate() {
+            divergent[b] |= inside;
+            if inside || b == d {
+                // A loop's test itself may run a different number of times.
+                divergent[d] |= match st.exits[b] {
+                    LaneExit::Jump(t) => t == d,
+                    LaneExit::Branch { taken, not_taken, .. } => taken == d || not_taken == d,
+                    _ => false,
+                };
+            }
+        }
+    }
+    Some(divergent)
+}
+
 /// Per IR block: the lanes of a quad are in it together, all of them or none, so quad reads
 /// there see the whole quad. No per-lane branch whose lanes can differ within a quad
 /// separates the block from the entry: branches on uniform conditions, those the wave takes
@@ -5342,7 +5417,8 @@ impl<'a> Lower<'a> {
                             // actually exchange (no independent-wave retry).
                             let together = group == 64 && !LOCAL_WAVES.get()
                                 && alike.as_ref().is_some_and(|a| a.together[b]);
-                            *can_meet &= !test || together;
+                            *can_meet &= (!test || together)
+                                && !fixed.diverges.as_ref().is_some_and(|v| v[b]);
                         }
                         let within = |blocks: &[bool]| {
                             p.blocks.iter().enumerate().all(|(b, blk)| {
@@ -20483,6 +20559,24 @@ mod meeting_tests {
                 assert!(!l.split_lds || l.lds_meet.as_ref().is_some_and(|(sites, _)| !sites[b]));
                 assert!(l.exchange.is_none() || !l.all_lanes(b));
                 assert!(branches_around(l.x.st, &[b]).unwrap().contains(&b));
+            });
+        }
+    }
+
+    #[test]
+    fn scalar_decision_needs_a_group_uniform_source() {
+        for (src, uniform) in [(0, true), (6, false), (7, false)] {
+            let words = [
+                0xd760_0006, 0x0001_0100, // readlane s6, v0, 0 (0 or 64)
+                0xbe87_0306, // s_mov_b32 s7, s6
+                0xbf06_8000 | src, // compare group id, s6 or its copy to 0
+                0xbf84_0004, // s_cbranch_scc0 past LDS
+                0xd834_0000, 0x0000_0006, 0xd8d8_0000, 0x0400_0006, 0xbf81_0000,
+            ];
+            plan(&words, 128, true, |l| {
+                let b = l.x.p.blocks.iter().position(|b| b.offset == 20).unwrap();
+                assert_eq!(l.split_lds && l.lds_meet.as_ref().is_none_or(|(sites, _)| sites[b]), uniform);
+                assert_eq!(l.exchange.is_some() && l.all_lanes(b), uniform);
             });
         }
     }
