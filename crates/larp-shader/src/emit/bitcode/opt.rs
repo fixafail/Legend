@@ -3568,6 +3568,129 @@ impl Module {
         }
     }
 
+    /// Match a per-lane unit induction *after* EXEC predication. The value
+    /// compared must be the same SSA add that feeds the header on the only
+    /// back edge. A masked step, select, alternate latch or wrapping start
+    /// must never serve as a trip-count proof.
+    fn unit_counter_start(&self, header: usize, latch: usize, next: V) -> Option<u64> {
+        let &Op::Bin(Bin::Add, a, b) = self.op_of(next)? else { return None };
+        let one = |v| self.int_k(v) == Some((32, 1));
+        let V::Inst(i) = (if one(a) { b } else if one(b) { a } else { return None }) else {
+            return None;
+        };
+        if !self.blocks[header].phis.contains(&i) {
+            return None;
+        }
+        let Op::Phi(inc) = &self.insts[i as usize].op else { return None };
+        let &[(x, left), (y, right)] = inc.as_slice() else { return None };
+        let init = if left == latch && right != latch && x == next {
+            y
+        } else if right == latch && left != latch && y == next {
+            x
+        } else {
+            return None;
+        };
+        let (32, start) = self.int_k(init)? else { return None };
+        Some(start)
+    }
+
+    /// Continuing along this edge implies a strictly smaller bound than
+    /// the safety counter. On pass n the other counter is start + n. It
+    /// cannot wrap through pass limit, and at that pass the edge is false.
+    fn bounds_edge(&self, edge: (usize, usize), v: V, holds: bool, limit: u64, depth: u8) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        let implies = |x, side| self.bounds_edge(edge, x, side, limit, depth - 1);
+        match self.op_of(v) {
+            Some(&Op::Bin(Bin::And, a, b)) if holds => implies(a, true) || implies(b, true),
+            Some(&Op::Bin(Bin::Or, a, b)) if !holds => implies(a, false) || implies(b, false),
+            Some(&Op::Bin(Bin::Xor, a, b)) if self.int_k(b) == Some((1, 1)) => implies(a, !holds),
+            Some(&Op::Cmp(p, next, bound)) => {
+                let p = if holds { p } else { opposite(p) };
+                if !matches!(p, pred::IULT | pred::IULE) {
+                    return false;
+                }
+                let Some(start) = self.unit_counter_start(edge.0, edge.1, next) else { return false };
+                if start + limit > u64::from(u32::MAX) {
+                    return false;
+                }
+                // Do not infer liveness of a watchdog from generic value
+                // ranges. Accept a literal or an explicit unsigned shift.
+                let max = if let Some((32, k)) = self.int_k(bound) {
+                    k
+                } else if let Some(&Op::Bin(Bin::LShr, _, bits)) = self.op_of(bound)
+                    && let Some((32, n @ 1..=31)) = self.int_k(bits)
+                {
+                    u64::from(u32::MAX >> n)
+                } else {
+                    return false;
+                };
+                max < start + limit || (max == start + limit && p == pred::IULT)
+            }
+            _ => false,
+        }
+    }
+
+    /// Discharge only the redundant arm of a back-edge test. Keep the
+    /// program's own exit and the watchdog on every unproved loop.
+    fn fold_bounded_latches(&mut self, tree: &Tree) -> bool {
+        let mut edits = Vec::new();
+        for &latch in &tree.order {
+            let Some(Term::CondBr(test, yes, no)) = self.blocks[latch].term else { continue };
+            if yes == no {
+                continue;
+            }
+            for (header, side) in [(yes, true), (no, false)] {
+                if header == 0 || tree.preds[header].len() != 2 || tree.depth[header] > tree.depth[latch]
+                    || !Self::dominates(&tree.idom, header, latch)
+                {
+                    continue;
+                }
+                let edge = (header, latch);
+                let is_cap = |v| {
+                    let Some(&Op::Cmp(p, next, limit)) = self.op_of(v) else { return None };
+                    let (32, limit @ (128 | 256 | 4096)) = self.int_k(limit)? else { return None };
+                    let want = if side { pred::IULT } else { pred::IUGE };
+                    (p == want && self.unit_counter_start(header, latch, next) == Some(0)).then_some(limit)
+                };
+                let replacement = match self.op_of(test) {
+                    Some(&Op::Bin(op, a, b)) if matches!((op, side), (Bin::And, true) | (Bin::Or, false)) => {
+                        [(a, b), (b, a)].into_iter().find_map(|(cap, other)| {
+                            let limit = is_cap(cap)?;
+                            self.bounds_edge(edge, other, side, limit, 4)
+                                .then_some(Term::CondBr(other, yes, no))
+                        })
+                    }
+                    _ => {
+                        // The lowering also emits a dedicated block for
+                        // the cap. Require the unique incoming edge to
+                        // carry the original loop test.
+                        let Some(limit) = is_cap(test) else { continue };
+                        let &[pred] = tree.preds[latch].as_slice() else { continue };
+                        let Some(Term::CondBr(cond, t, f)) = self.blocks[pred].term else { continue };
+                        if t == f || (t != latch && f != latch) {
+                            continue;
+                        }
+                        self.bounds_edge(edge, cond, t == latch, limit, 4).then_some(Term::Br(header))
+                    }
+                };
+                if let Some(term) = replacement {
+                    edits.push((latch, term));
+                    break;
+                }
+            }
+        }
+        for &(b, term) in &edits {
+            // Let prune update the paths and the exit phis together.
+            self.blocks[b].term = Some(match (term, self.blocks[b].term) {
+                (Term::Br(h), Some(Term::CondBr(_, t, f))) => Term::CondBr(self.bool(h == t), t, f),
+                _ => term,
+            });
+        }
+        !edits.is_empty()
+    }
+
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`], [`FIXED`] and [`DOM_LOADS`]:
     /// one walk over the dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32, effects: &mut Vec<Effect>, cache: &mut MergeCache) -> bool {
@@ -3575,6 +3698,9 @@ impl Module {
             return false;
         }
         let tree = self.dominator_tree();
+        if passes & (FOLD | INT_RANGE) == (FOLD | INT_RANGE) && self.fold_bounded_latches(&tree) {
+            return true;
+        }
         self.fill_heap_index_kinds(&tree.order, cache.create_handle_from_heap_fn, &mut cache.index_kinds);
         let kinds_apart = |kinds: &[u8], i: u32, first: V| {
             if kinds.is_empty() {
@@ -8573,6 +8699,57 @@ mod tests {
             "select with non-dominating c_late must remain Select"
         );
         k3.m.write();
+    }
+
+    #[test]
+    fn loop_cap_needs_a_bound_on_every_actual_back_edge() {
+        for split in [true, false] {
+            for (bound, start, step, shift, folds) in [
+                (7, 0, 1, 0, true), (255, 0, 1, 0, true), (256, 0, 1, 0, false),
+                (256, 1, 1, 0, true), (7, 0, 0, 0, false), (7, u32::MAX, 1, 0, false),
+                (0, 0, 1, 24, true), (0, 0, 1, 23, false),
+            ] {
+                let Kit { mut m, b, reads, .. } = kit();
+                let (h, exit) = (m.new_block(), m.new_block());
+                let latch = if split { m.new_block() } else { h };
+                let (z, init, inc) = (m.i32(0), m.i32(start), m.i32(step));
+                let (one, limit) = (m.i32(1), m.i32(256));
+                let last = if shift == 0 {
+                    m.i32(bound)
+                } else {
+                    let raw = m.call(b, reads, vec![one, z]);
+                    let bits = m.i32(shift);
+                    m.bin(b, Bin::LShr, raw, bits)
+                };
+                let ty = m.int(32);
+                m.terminate(b, Term::Br(h));
+                let it = m.phi(h, ty);
+                let watchdog = m.phi(h, ty);
+                let next = m.bin(h, Bin::Add, it, inc);
+                m.set_phi(it, vec![(init, b), (next, latch)]);
+                let stop = m.cmp(h, pred::IUGT, next, last);
+                let tick = m.bin(latch, Bin::Add, watchdog, one);
+                m.set_phi(watchdog, vec![(z, b), (tick, latch)]);
+                if split {
+                    m.terminate(h, Term::CondBr(stop, exit, latch));
+                    let ok = m.cmp(latch, pred::IULT, tick, limit);
+                    m.terminate(latch, Term::CondBr(ok, h, exit));
+                } else {
+                    let expire = m.cmp(h, pred::IUGE, tick, limit);
+                    let done = m.bin(h, Bin::Or, expire, stop);
+                    m.terminate(h, Term::CondBr(done, exit, h));
+                }
+                m.terminate(exit, Term::Ret);
+                let tree = m.dominator_tree();
+                assert_eq!(m.fold_bounded_latches(&tree), folds, "split={split} {bound} {start} {step}");
+                m.prune();
+                if split {
+                    assert_eq!(matches!(m.blocks[latch].term, Some(Term::Br(..))), folds);
+                } else {
+                    assert_eq!(matches!(m.blocks[h].term, Some(Term::CondBr(x, ..)) if x == stop), folds);
+                }
+            }
+        }
     }
 
     #[test]

@@ -700,3 +700,32 @@ fn legacy_products_and_proven_median_operands_keep_their_bits() {
         eprintln!("wave{lanes} {} GPU={}", report.adapter_name, report.gpu_executed);
     }
 }
+
+#[test]
+fn bounded_vector_loop_keeps_the_last_iteration() {
+    use rdna2_oracle::asm::{s_mov_b32, s_mov_b64};
+    for lanes in [32, 64] {
+        let mov = if lanes == 32 { s_mov_b32 } else { s_mov_b64 };
+        let body = vec![
+            mov(20, 126), // save EXEC
+            v_mov_b32(8, imm_u(0)),
+            v_mov_b32(9, vgpr(1)),
+            v_mov_b32(6, imm_u(8)),
+            v_add_nc_u32(8, imm_u(1), 8),
+            v_xor_b32(9, vgpr(8), 9),
+            v_cmp_lt_u32(vgpr(8), 6),
+            mov(126, 106), // EXEC = VCC
+            0xbf89_fffb, // s_cbranch_execnz back to the add
+            mov(126, 20),
+        ];
+        let case = OracleCase {
+            name: "bounded_vector_loop", wave64: lanes == 64, lanes,
+            output_dwords: 2, uniforms: [0; 4],
+            lane_inputs: (0..lanes).map(|i| [0x8000_ffff ^ i, 0, 0, 0]).collect(),
+            body,
+        };
+        let report = run_differential(&case).unwrap_or_else(|e| panic!("wave{lanes}: {e}"));
+        assert!(report.gpu_executed || report.is_warp);
+        eprintln!("wave{lanes} {} GPU={}", report.adapter_name, report.gpu_executed);
+    }
+}
