@@ -61,6 +61,8 @@ enum Val {
 pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
     #[cfg(all(test, windows))]
+    pub(super) select_fallbacks: Vec<i64>,
+    #[cfg(all(test, windows))]
     pub(super) typed_buffer_accesses: Vec<(String, [i64; 2], Option<i64>)>,
     /// For tests: each user-data `cbufferLoadLegacy` of the lowered IR, before clean-up, as
     /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
@@ -6623,11 +6625,15 @@ impl<'a> Lower<'a> {
             .collect();
         #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
+        #[cfg(all(test, windows))]
+        let select_fallbacks = self.s.m.select_fallbacks();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish_stage().map_err(|why| unsupported(0, why))?
         };
         Ok(Lowered {
+            #[cfg(all(test, windows))]
+            select_fallbacks,
             #[cfg(all(test, windows))]
             typed_buffer_accesses,
             #[cfg(test)]
@@ -16415,6 +16421,9 @@ impl<'a> Lower<'a> {
     }
 
     fn interp(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
+        // Attribute evaluation may run for the whole quad. Only lanes in
+        // EXEC write the destination, including either half of a packed VGPR.
+        let guard = self.guard(site.0, site.1)?;
         let Some(&interp) = self.interps.get(&site) else {
             return Err("the first half of an interpolation");
         };
@@ -16590,8 +16599,7 @@ impl<'a> Lower<'a> {
                         // emitted bytes (and so drivers' caches) as before.
                         self.low_half(inst, reg, lo)
                     } else {
-                        // A pixel interpolates in every lane; guards only hide inactive ones.
-                        return self.write_half(inst, lo, None);
+                        return self.write_half(inst, lo, guard);
                     }
                 } else if matches!(eval, Eval::Mode(1)) {
                     // The whole dword of a flat input: both halves.
@@ -16613,8 +16621,7 @@ impl<'a> Lower<'a> {
                 }
             }
         };
-        // A pixel interpolates in every lane; guards only hide inactive ones.
-        self.write(inst, Reg::V(reg), x, None);
+        self.write(inst, Reg::V(reg), x, guard);
         Ok(())
     }
 

@@ -3093,15 +3093,19 @@ pub(super) mod gpu {
     }
 
     fn pixel_ops(words: &[u32]) -> Vec<String> {
+        pixel_shader(words, None).1
+    }
+
+    fn pixel_shader(words: &[u32], attr: Option<crate::native::PsInput>) -> (Vec<i64>, Vec<String>) {
         let native = NativeProgram {
             stage: HwStage::Ps,
             wave64: false,
-            vgprs: 4,
+            vgprs: if attr.is_some() { 8 } else { 4 },
             layout: Vec::new(),
             used: Vec::new(),
             io: StageIo::Ps {
-                inputs: Vec::new(),
-                input_addr: 0,
+                inputs: attr.into_iter().collect(),
+                input_addr: if attr.is_some() { 2 } else { 0 },
                 db_shader_control: 0,
                 cb_shader_mask: 0xf,
                 patches: Vec::new(),
@@ -3124,6 +3128,18 @@ pub(super) mod gpu {
             usage: 15,
             half: false,
         };
+        let inputs = attr.into_iter().map(|a| super::super::container::SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: if a.flat { 1 } else { 2 },
+            row: Some(0),
+            col: 0,
+            cols: 1,
+            usage: 0,
+            half: false,
+        }).collect();
         let (lowered, ops) = super::super::shader::recording(|| {
             lower::lower(&lower::Parts {
                 native: &native,
@@ -3131,7 +3147,7 @@ pub(super) mod gpu {
                 st: &st,
                 io: &stage_io,
                 res: &res,
-                inputs: Vec::new(),
+                inputs,
                 outputs: vec![target],
                 prims: Vec::new(),
                 mesh_stride: 0,
@@ -3142,7 +3158,49 @@ pub(super) mod gpu {
             let mut copy = lowered.dxil.clone();
             v.validate(&mut copy).expect("pixel shader must validate");
         }
-        ops
+        (lowered.select_fallbacks, ops)
+    }
+
+    #[test]
+    fn masked_interpolation_keeps_inactive_pixels() {
+        // v0:v1 are perspective barycentrics. Only lane 2 updates v5. Restore
+        // EXEC before export so every other lane must keep its old v5.
+        let cases: &[(&str, &[u32], bool)] = &[
+            ("flat", &[0xc816_0002], false), // mov v5, p0, attr0.x
+            ("pair", &[0xc814_0000, 0xc815_0001], false),
+            ("high", &[0xd742_0004, 0x0002_0000, 0xd75a_4005, 0x0412_0200], true),
+            ("low", &[0xd742_0004, 0x0002_0000, 0xd75a_0005, 0x0412_0200], true),
+        ];
+        let mut lost = vec![];
+        for &(name, interp, fp16) in cases {
+            let input = crate::native::PsInput {
+                usage: crate::native::Usage::Generic,
+                row: 0, mask: 1, attr: 0, flat: name == "flat",
+                fp16, pack2: false, row2: 0,
+            };
+            let emit = |old, masked| {
+                let mut words = vec![vop1(1, 5, 255), old];
+                if masked {
+                    words.extend([
+                        0xd765_0002, 193 | (128 << 9), // mbcnt_lo v2, -1, 0
+                        v_cmp_eq_v0(2) | (2 << 9),
+                        s_and_saveexec_vcc(20),
+                    ]);
+                }
+                words.extend(interp);
+                if masked {
+                    words.push(s_or_exec(20));
+                }
+                words.extend([0xf800_180f, 0x0505_0505, S_ENDPGM]);
+                pixel_shader(&words, Some(input)).0.contains(&i64::from(old))
+            };
+            let old = 0x3f80_1234;
+            assert!(!emit(old, false), "{name}: full EXEC");
+            if !emit(old, true) {
+                lost.push(name);
+            }
+        }
+        assert!(lost.is_empty(), "lost inactive values in {lost:?}");
     }
 
     #[test]

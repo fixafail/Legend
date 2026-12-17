@@ -1507,6 +1507,14 @@ impl Module {
         })
     }
 
+    #[cfg(all(test, windows))]
+    pub(super) fn select_fallbacks(&self) -> Vec<i64> {
+        self.insts.iter().filter_map(|inst| {
+            let Op::Select(_, _, old) = inst.op else { return None };
+            self.int_value(old)
+        }).collect()
+    }
+
     /// Each `cbufferLoadLegacy` on `handle`, before any clean-up: its constant row, and the
     /// value added to that row if the row is `row + value` (`None` for a constant row).
     #[cfg(test)]
