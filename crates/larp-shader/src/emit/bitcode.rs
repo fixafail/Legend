@@ -810,10 +810,29 @@ impl Module {
                 && args.first().and_then(|&a| self.int_value(a)) == Some(65))
     }
 
+    /// Relative slack alone does not cover rounding in the subnormal
+    /// range or a host that flushes a result or its operands to zero.
+    /// Widen at each step, before later scaling can amplify a tiny error.
+    /// The lower bound is the negated upper bound of the negation.
+    fn outward_upper(bound: f64) -> f64 {
+        let normal = f64::from(f32::MIN_POSITIVE);
+        if bound > 0.0 && bound < normal {
+            normal
+        } else if bound < 0.0 && bound > -normal {
+            0.0
+        } else {
+            bound
+        }
+    }
+
     /// Sound finite `f64` lower bound `lo` on `v` (`v >= lo` for all runtime
     /// bit patterns; `v` is provably NEVER `NaN` and NEVER `-Inf`, though `+Inf`
     /// is permitted).
     pub fn min_val_f32(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> Option<f64> {
+        self.min_val_f32_raw(v, depth, visiting).map(|lo| -Self::outward_upper(-lo))
+    }
+
+    fn min_val_f32_raw(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> Option<f64> {
         const MAX_ARITH_BOUND: f64 = 1e35;
         const ROUND_DOWN: f64 = 1.0 - 1e-6;
         const ROUND_UP: f64 = 1.0 + 1e-6;
@@ -1024,6 +1043,10 @@ impl Module {
     /// bit patterns; `v` is provably NEVER `NaN` and NEVER `+Inf`, though `-Inf`
     /// is permitted).
     pub fn max_val_f32(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> Option<f64> {
+        self.max_val_f32_raw(v, depth, visiting).map(Self::outward_upper)
+    }
+
+    fn max_val_f32_raw(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> Option<f64> {
         const MAX_ARITH_BOUND: f64 = 1e35;
         const ROUND_DOWN: f64 = 1.0 - 1e-6;
         const ROUND_UP: f64 = 1.0 + 1e-6;
@@ -1140,6 +1163,10 @@ impl Module {
     /// Sound `f64` upper bound on `|v|` when `v` is provably a finite `f32`
     /// (never `±Inf` or `NaN`), rejecting cyclic `Phi` nodes via `visiting`.
     pub fn max_abs_f32(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> Option<f64> {
+        self.max_abs_f32_raw(v, depth, visiting).map(Self::outward_upper)
+    }
+
+    fn max_abs_f32_raw(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> Option<f64> {
         /// Safety ceiling well below `f32::MAX` (`~3.4e38`) so combined
         /// arithmetic results cannot overflow to `±Inf` under `f32` rounding.
         const MAX_ARITH_BOUND: f64 = 1e35;

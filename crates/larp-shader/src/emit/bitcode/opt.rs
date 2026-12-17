@@ -8465,6 +8465,41 @@ mod tests {
     }
 
     #[test]
+    fn subnormal_intermediates_do_not_prove_a_product_nonzero() {
+        let mut k = kit();
+        let zero = k.m.f32(0);
+        let pow = |e: i32| ((e + 127) as u32) << 23;
+        let scale = k.m.f32(pow(101));
+        let tiny = k.m.f32(pow(-125));
+        let below = k.m.f32(0x00ff_ffff);
+        let min = k.m.f32(pow(-126));
+        let factor = k.m.f32((3.0f32 * 2.0f32.powi(-25)).to_bits());
+        let target = k.m.f32(pow(-48));
+
+        // A flush-to-zero host loses the first difference. With gradual
+        // underflow the tiny product rounds up to 2^-149 and b is zero.
+        let diff = k.m.bin(k.b, Bin::Sub, tiny, below);
+        let a = k.m.bin(k.b, Bin::Mul, diff, scale);
+        let product = k.m.bin(k.b, Bin::Mul, min, factor);
+        let scaled = k.m.bin(k.b, Bin::Mul, product, scale);
+        let b = k.m.bin(k.b, Bin::Sub, target, scaled);
+        let r = k.m.bin(k.b, Bin::Mul, a, b);
+        assert!(!k.m.is_provably_nonzero_finite_f32(r));
+        assert!(k.m.min_val_f32(diff, 6, &mut vec![]).is_none_or(|x| x <= 0.0));
+        assert!(k.m.max_abs_f32(product, 6, &mut vec![]).is_none_or(|x| x >= 2.0f64.powi(-149)));
+
+        let cmp = k.m.cmp(k.b, pred::OEQ, r, zero);
+        let (one, nil) = (k.m.i32(1), k.m.i32(0));
+        let choice = k.m.select(k.b, cmp, one, nil);
+        k.m.call(k.b, k.writes, vec![nil, choice]);
+        k.m.terminate(k.b, Term::Ret);
+        k.m.optimise(FOLD | DEAD);
+        assert!(k.m.blocks[k.b].body.iter().any(|&i| {
+            matches!(k.m.insts[i as usize].op, Op::Cmp(pred::OEQ, ..))
+        }));
+    }
+
+    #[test]
     fn p3c3a_rsqrt_fmax_samplecmp_finiteness_and_post_fold_legacy_mul() {
         struct FloatBitsGuard(Option<u32>);
         impl Drop for FloatBitsGuard {
