@@ -118,13 +118,11 @@ pub fn run_on_gpu(
 
     // SAFETY: valid D3D12/DXGI API calls; resources outlive command list execution.
     unsafe {
-        if std::env::var_os("LARP_D3D12_DEBUG").is_some() {
+        let checked = std::env::var_os("LARP_D3D12_DEBUG").is_some();
+        if checked {
             let mut debug: Option<ID3D12Debug> = None;
-            if D3D12GetDebugInterface(&mut debug).is_ok()
-                && let Some(debug) = debug
-            {
-                debug.EnableDebugLayer();
-            }
+            D3D12GetDebugInterface(&mut debug).map_err(err)?;
+            debug.ok_or("no D3D12 debug layer")?.EnableDebugLayer();
         }
 
         let factory: IDXGIFactory4 =
@@ -251,7 +249,18 @@ pub fn run_on_gpu(
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         )]);
 
-        list.SetDescriptorHeaps(&[Some(heap.clone())]);
+        // The root signature requests both directly indexed heaps. Both
+        // must be bound before SetComputeRootSignature, even for these
+        // buffer-only kernels that never sample a texture.
+        let samplers: ID3D12DescriptorHeap = device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+            .map_err(err)?;
+        list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
         list.SetComputeRootSignature(&root);
         list.SetPipelineState(&pso);
 
@@ -325,6 +334,34 @@ pub fn run_on_gpu(
         let raw = std::slice::from_raw_parts(ptr.cast::<u8>(), RAW_BUFFER_BYTES).to_vec();
         readback.Unmap(0, None);
 
+        // An explicitly requested debug run must actually have an info
+        // queue. Include creation, recording and execution through readback.
+        if checked {
+            device.GetDeviceRemovedReason().map_err(err)?;
+            let info: ID3D12InfoQueue = device.cast().map_err(err)?;
+            if info.GetNumMessagesDiscardedByMessageCountLimit() != 0 {
+                return Err("D3D12 message queue overflow".into());
+            }
+            let mut errors = Vec::new();
+            for index in 0..info.GetNumStoredMessagesAllowedByRetrievalFilter() {
+                let mut bytes = 0;
+                info.GetMessage(index, None, &mut bytes).map_err(err)?;
+                let stride = std::mem::size_of::<D3D12_MESSAGE>();
+                if bytes < stride {
+                    return Err("short D3D12 message".into());
+                }
+                let mut storage = vec![std::mem::MaybeUninit::<D3D12_MESSAGE>::uninit(); bytes.div_ceil(stride)];
+                let msg = storage.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                info.GetMessage(index, Some(msg), &mut bytes).map_err(err)?;
+                if (*msg).Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 {
+                    errors.push((*msg).ID.0);
+                }
+            }
+            if !errors.is_empty() {
+                return Err(format!("D3D12 error IDs: {errors:?}"));
+            }
+            eprintln!("oracle D3D12 info queue checked, 0 errors");
+        }
         let mut outputs = vec![[0u32; 4]; lanes];
         for (lane, slot) in outputs.iter_mut().enumerate() {
             for k in 0..output_dwords {
