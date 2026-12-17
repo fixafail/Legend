@@ -713,14 +713,18 @@ fn emit_forms(
     // lane runs: once more with its early-outs left out
     // ([`ir::without_early_outs`]), which is what usually keeps the whole
     // body from being a block every lane runs.
-    let stuck = match &original {
+    let over_budget = matches!(&original, Err(ShaderError::Unsupported {
+        what: lower::LDS_BUDGET, ..
+    }));
+    let stuck = over_budget || match &original {
         Ok((_, wave)) => *wave == Some(64),
         Err(ShaderError::Unsupported { what, .. }) => lower::needs_every_lane(what),
         Err(_) => false,
     };
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
     // on its own)
-    let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
+    let exact_only = over_budget
+        || matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
     if stuck && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() {
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a

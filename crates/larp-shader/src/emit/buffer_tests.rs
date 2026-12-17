@@ -870,6 +870,31 @@ pub(super) mod gpu {
     }
 
     #[test]
+    fn mandatory_exchange_must_fit_the_compute_lds_budget() {
+        let _lock = VIEW_LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
+        let build = |units: u32| {
+            let body = [0xd760_0006, 0x0001_4100, vop1(1, 0, 6)]; // read v0 of lane 32 into s6
+            let mut native = cs_native(&body, false, [64, 1, 1], true, None);
+            let StageIo::Cs(ref mut io) = native.io else { unreachable!() };
+            io.rsrc2 |= units << 15;
+            let p = ir::build(&native.code, true, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+            let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+            let out = super::super::emit(&c, &native, &p, &st, &io, &res);
+            lower::TEST_HOST_WAVE32.set(was);
+            out
+        };
+        let within = build(63).unwrap();
+        validate_dxil(&within.dxil, "lane read below the shared memory limit");
+        assert!(matches!(build(64), Err(crate::ShaderError::Unsupported {
+            what: "compute LDS exceeds 8192 dwords", ..
+        })));
+    }
+
+    #[test]
     fn varying_store_precedes_other_half_returning_atomic() {
         let body = [
             0x7daa_0081, 0xbf88_0008, // v_cmpx_ne 1, v0; skip on empty EXEC

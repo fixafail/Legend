@@ -4197,6 +4197,10 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
 /// a wait for the group with a shared-memory fence.
 const MEETING_MODE: u32 = 1 | 8;
 
+// D3D12_CS_TGSM_REGISTER_COUNT. Include the translator's scratch space.
+const MAX_CS_LDS_DWORDS: u32 = 8192;
+pub(super) const LDS_BUDGET: Why = "compute LDS exceeds 8192 dwords";
+
 /// The byte address of an integer LDS atomic through a zero VGPR.
 /// Require the same active lanes at the move and use in the same block.
 fn lds_zero_base(st: &Structured, b: usize, block: &crate::ir::Block, j: usize) -> Option<u16> {
@@ -5384,6 +5388,9 @@ impl<'a> Lower<'a> {
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
+            let needs_gone = group > 32
+                && !fixed.left.is_empty()
+                && (!crate::ir::scalar_load_skips() || !ask.is_empty());
             // A standalone read of the first active lane must see the
             // console wave too, even without mbcnt, shuffle or ballot ops.
             let has_first = |i: &Inst| {
@@ -5517,9 +5524,16 @@ impl<'a> Lower<'a> {
                                         .map(|blk| blk.insts.iter().filter(|i| i.name() == "v_readlane_b32").count())
                                         .max()
                                         .unwrap_or(0) as u32;
-                                    if most > 1 {
+                                    // Batching is optional. Leave room for the
+                                    // wave counter and the mandatory exit votes.
+                                    let reserve = 1 + if needs_gone { group.div_ceil(32) } else { 0 };
+                                    if most > 1
+                                        && let Some(n) = most.checked_mul(group.div_ceil(64))
+                                            .and_then(|size| s.lds_dwords.checked_add(size))
+                                        && n.checked_add(reserve).is_some_and(|end| end <= MAX_CS_LDS_DWORDS)
+                                    {
                                         batch_slots = Some((s.lds_dwords, most));
-                                        s.lds_dwords += most * group.div_ceil(64);
+                                        s.lds_dwords = n;
                                     }
                                 }
                             }
@@ -5536,17 +5550,13 @@ impl<'a> Lower<'a> {
             // together whether a lane is left at a branch the form left out (`gone`)
             // (a proven scalar-load skip, `LARP_EXEC_LOAD_SKIPS`, needs it only where the
             // lowering asks the group's answer: larpcity/larp PR #2978)
-            if group > 32
-                && !fixed.left.is_empty()
-                && (!crate::ir::scalar_load_skips() || !ask.is_empty())
-            {
+            if needs_gone {
                 gone_slot = Some(s.lds_dwords);
                 s.lds_dwords += group.div_ceil(32);
             }
             // P4-4 (4.1): reserve a second 2-dword-per-console-wave exchange slot for
             // paired exchanges (`v_readfirstlane_b32`, `active_f64_sum`: 4 -> 2 barriers),
             // strictly respecting the 32 KiB (8192-dword) compute LDS limit.
-            const MAX_CS_LDS_DWORDS: u32 = 8192;
             if exchange.as_ref().is_some_and(|e| !e.1) && !own_barriers && !LOCAL_WAVES.get() {
                 let extra = 2 * group.div_ceil(64);
                 if s.lds_dwords
@@ -6391,6 +6401,11 @@ impl<'a> Lower<'a> {
     }
 
     fn run(mut self) -> Result<Lowered, Stop> {
+        // The layout is complete but no instructions have been emitted yet.
+        // Never clip the title's LDS or let a required slot go out of bounds.
+        if self.x.native.stage == HwStage::Cs && self.s.lds_dwords > MAX_CS_LDS_DWORDS {
+            return Err(unsupported(0, LDS_BUDGET));
+        }
         #[cfg(test)]
         super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
         let p = self.x.p;
