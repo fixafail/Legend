@@ -675,7 +675,10 @@ impl<'a> Tracer<'a> {
         };
         if let Some(reg) = self.inputs[v.0 as usize] {
             return match self.param_of(reg) {
-                Some((_, 0)) => Sum {
+                Some((i, 0)) if matches!(
+                    self.layout[i].root,
+                    RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap | RootType::Descriptor
+                ) => Sum {
                     base: Some(v),
                     offset: 0,
                     dynamic: None,
@@ -2426,6 +2429,35 @@ pub(crate) fn inline(code: u8) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_constants_are_offsets_even_at_dword_zero() {
+        let table = RootParam {
+            root: RootType::Table, table_offset_dwords: 0, sgprs: 1,
+            base_register: 0, user_data: 0, slot: 0,
+        };
+        let layout = [table, RootParam {
+            root: RootType::Constants, sgprs: 2, user_data: 2, slot: 1, ..table
+        }];
+        for reg in [2u8, 3] {
+            // s_add_u32 s4, s0, s2 (or s3). The root table is in s0.
+            let words = [0x8004_0000 | (u32::from(reg) << 8), 0xbf81_0000];
+            let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let p = crate::ir::build(&code, true, 8).unwrap();
+            let t = Tracer::new(&p, &layout, HwStage::Cs, None).unwrap();
+            let add = &p.blocks[0].insts[0];
+            let base = Term::Value(add.read(Reg::S(0)).unwrap());
+            let off = add.read(Reg::S(reg)).unwrap();
+            let sum = Term::Value(add.write(Reg::S(4)).unwrap());
+            let extra = t.sum(Term::Value(off));
+            assert_eq!(extra.base, None);
+            let direct = t.address(base, Term::Const(0), extra).unwrap();
+            let added = t.address(sum, Term::Const(0), t.sum(Term::Const(0))).unwrap();
+            for a in [direct, added] {
+                assert_eq!((a.param, a.offset, a.dynamic), (0, 0, Some(off)));
+            }
+        }
+    }
 
     #[test]
     fn address_sums_share_subgraphs_but_not_first_lane_modes() {
