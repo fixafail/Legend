@@ -12442,22 +12442,43 @@ impl Host {
         // BEFORE `ask_once`/`run_deferred`/`texture_send` so PCIe DMA runs in parallel
         // with CPU prep instead of stalling `GRAPHICS` at `behind_copies`.
         if crate::perf_flags::opt_copy_batch() {
-            let early_up = crate::shadow::owned_sends_if_idle(this_submission);
-            let early_heap = if crate::heapfeed::queued() {
+            let mut early_up = crate::shadow::owned_sends_if_idle(this_submission);
+            let heap_queued = crate::heapfeed::queued();
+            let take_pieces = || {
+                if !crate::sparse::has_pending() && !self.tiles_wait_needed() {
+                    crate::pieces::take()
+                } else {
+                    Vec::new()
+                }
+            };
+            // The object/taken destinations are distinct from the dedicated fed
+            // heap. Start their DMA during heap packing only for a large prefix
+            // with no preceding geometry. Keep every write to one destination
+            // in the same plan and both lists under the original signal.
+            let bulk = heap_queued
+                && !early_up.is_empty()
+                && self.is_discrete_nvidia()
+                && self.adapter_memory() > 12 << 30
+                && !on_wine()
+                && copy_stream::bulk_upload(early_up.iter().map(|s| s.len));
+            let pieces = bulk.then(take_pieces);
+            let mut sent = false;
+            if pieces.as_ref().is_some_and(Vec::is_empty) {
+                crate::submitzones::to(crate::submitzones::Place::SmallSend);
+                sent = self.dispatch_copy_batch(this_submission, Vec::new(), std::mem::take(&mut early_up), None);
+            }
+            let early_heap = if heap_queued {
                 crate::heapfeed::take_for_send_if_idle(this_submission)
             } else {
                 None
             };
-            let early_pieces = if !crate::sparse::has_pending() && !self.tiles_wait_needed() {
-                crate::pieces::take()
-            } else {
-                Vec::new()
-            };
+            let early_pieces = pieces.unwrap_or_else(take_pieces);
             if !early_up.is_empty() || early_heap.is_some() || !early_pieces.is_empty() {
                 crate::submitzones::to(crate::submitzones::Place::SmallSend);
-                if self.dispatch_copy_batch(this_submission, early_pieces, early_up, early_heap) {
-                    self.signal_copies();
-                }
+                sent |= self.dispatch_copy_batch(this_submission, early_pieces, early_up, early_heap);
+            }
+            if sent {
+                self.signal_copies();
             }
         } else if crate::heapfeed::queued() {
             crate::submitzones::to(crate::submitzones::Place::SmallSend);

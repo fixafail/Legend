@@ -11,6 +11,19 @@ pub(super) struct Upload {
     pub(super) class: usize,
 }
 
+/// Avoid an extra list for small updates. Count the staged payload, not the
+/// size of the underlying resources, and stop scanning once the batch is large.
+pub(super) fn bulk_upload(lengths: impl IntoIterator<Item = u64>) -> bool {
+    let mut remaining = 16 << 20;
+    for len in lengths {
+        if len >= remaining {
+            return true;
+        }
+        remaining -= len;
+    }
+    false
+}
+
 pub(super) enum Plan {
     Direct(usize),
     Spans(Vec<CopySpan>),
@@ -132,6 +145,67 @@ fn emit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bulk_upload_is_bounded_and_stops_at_the_threshold() {
+        let limit = 16 << 20;
+        assert!(!bulk_upload([]));
+        assert!(!bulk_upload([0, limit - 1]));
+        assert!(bulk_upload([1, limit - 1]));
+        assert!(bulk_upload([u64::MAX]));
+        assert!(bulk_upload([limit].into_iter().chain(std::iter::once_with(|| panic!("read past threshold")))));
+    }
+
+    #[test]
+    fn owned_prefix_preserves_each_source_byte_and_last_writer() {
+        let mut seed = 0x7d57_2ad1_42c9_7654u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // Classes 1 and 2 can alias within the prefix. Only the fed heap (0)
+        // has a destination separate from every prefix resource.
+        for _ in 0..256 {
+            let prefix = (next() % 80) as usize;
+            let heap = (next() % 384) as usize;
+            let mut uploads = Vec::new();
+            for i in 0..prefix + heap {
+                let owned = i < prefix;
+                uploads.push(Upload {
+                    to: if owned { 1 + (next() % 7) as usize } else { 0 },
+                    from: (next() % 4) as usize,
+                    at: if owned { 0 } else { next() % 224 },
+                    offset: (i * 32) as u64,
+                    len: next() % 33,
+                    class: if owned { 1 + (next() % 2) as usize } else { 0 },
+                });
+            }
+            let replay = |parts: &[&[Upload]]| {
+                let mut bytes = vec![[None; 256]; 8];
+                for part in parts {
+                    let info = |i: usize| Upload { ..part[i] };
+                    prepare(part.len(), info).emit(info, true, |i, at, offset, len| {
+                        let u = &part[i];
+                        for n in 0..len {
+                            let byte = &mut bytes[u.to][(at + n) as usize];
+                            assert!(byte.replace((u.from, offset + n, u.class)).is_none());
+                        }
+                    });
+                }
+                bytes
+            };
+            let mut expected = vec![[None; 256]; 8];
+            for u in &uploads {
+                for n in 0..u.len {
+                    expected[u.to][(u.at + n) as usize] = Some((u.from, u.offset + n, u.class));
+                }
+            }
+            assert_eq!(replay(&[&uploads]), expected);
+            assert_eq!(replay(&[&uploads[..prefix], &uploads[prefix..]]), expected);
+        }
+    }
 
     #[test]
     fn direct_uploads_fold_only_matching_adjacent_ranges() {
