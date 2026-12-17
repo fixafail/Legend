@@ -13946,7 +13946,17 @@ impl<'a> Lower<'a> {
         if let Some((rows, banks)) = masks {
             // Row (16 lanes) and bank (4 lanes of a row) write masks.
             let (four, two, three) = (k(self, 4), k(self, 2), k(self, 3));
-            let ri = self.s.m.bin(c, Bin::LShr, lane, four);
+            // The shuffle stays within one row, but the destination
+            // mask distinguishes rows 2/3 from 0/1 on a split wave.
+            if self.s.pixel {
+                return Err("a pixel DPP mask depending on the console lane layout");
+            }
+            let dest = if self.halves.is_some() && (rows & 3) != rows >> 2 {
+                self.console_thread()
+            } else {
+                lane
+            };
+            let ri = self.s.m.bin(c, Bin::LShr, dest, four);
             let ri = self.s.m.bin(c, Bin::And, ri, three);
             let bi = self.s.m.bin(c, Bin::LShr, lane, two);
             let bi = self.s.m.bin(c, Bin::And, bi, three);

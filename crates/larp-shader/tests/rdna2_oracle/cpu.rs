@@ -446,12 +446,12 @@ pub fn execute(input: &CpuRunInput<'_>) -> Result<CpuRunOutput, CpuError> {
                 None
             }
             Fields::Valu(v) => {
-                // Only a full-row mirror of an unmodified source is modelled here.
+                // Row mirror of an unmodified source, with destination masks.
                 let mirror = name == "v_mov_b32" && v.abs == 0 && v.neg == 0
                     && !v.clamp && v.omod == 0 && m.exec_active() == m.mask_for_wave()
                     && m.lanes == m.lane_width()
                     && matches!(v.dpp, Some(gfx10::Dpp::Row {
-                        ctrl: 0x140, row_mask: 15, bank_mask: 15, ..
+                        ctrl: 0x140, ..
                     }));
                 if v.sdwa.is_some() || (v.dpp.is_some() && !mirror) {
                     return Err(CpuError::UnsupportedFeature {
@@ -791,7 +791,14 @@ fn exec_valu(
         let f = |i: usize| m.read_op_f32(v, i, lane);
 
         results[lane] = match name {
-            "v_mov_b32" if v.dpp.is_some() => m.read_op_u32(v.src[0], (lane / 16) * 16 + 15 - lane % 16),
+            "v_mov_b32" if v.dpp.is_some() => {
+                let Some(gfx10::Dpp::Row { row_mask, bank_mask, .. }) = v.dpp else { unreachable!() };
+                if row_mask & (1 << (lane / 16)) == 0 || bank_mask & (1 << (lane % 16 / 4)) == 0 {
+                    m.vgpr[vdst as usize][lane]
+                } else {
+                    m.read_op_u32(v.src[0], (lane / 16) * 16 + 15 - lane % 16)
+                }
+            }
             "v_mov_b32" => u(0),
             "v_not_b32" => !u(0),
             "v_and_b32" => u(0) & u(1),

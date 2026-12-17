@@ -347,3 +347,26 @@ fn partial_wave_threads_cover_the_output() {
         }
     }
 }
+
+#[test]
+fn dpp_destination_rows_use_the_console_lane() {
+    for lanes in [32, 64] {
+        for (rows, banks) in [(12, 15), (3, 15), (6, 5), (15, 10)] {
+            let case = OracleCase {
+                name: "dpp_rows", wave64: lanes == 64, lanes,
+                output_dwords: 1, uniforms: [0; 4],
+                lane_inputs: (0..lanes).map(|i| [100 + i, 0, 0, 0]).collect(),
+                body: vec![v_mov_b32(8, imm_u(47)), 0x7e10_02fa,
+                    (rows << 28) | (banks << 24) | 0x0009_4001],
+            };
+            let report = run_differential(&case)
+                .unwrap_or_else(|e| panic!("lanes {lanes} mask {rows:x}/{banks:x}: {e}"));
+            assert!(report.gpu_executed || report.is_warp);
+            for (i, out) in report.outputs.iter().enumerate() {
+                let enabled = rows >> (i >> 4) & banks >> ((i >> 2) & 3) & 1 != 0;
+                let expected = if enabled { 100 + (i as u32 ^ 15) } else { 47 };
+                assert_eq!(out[0], expected, "lane {i}");
+            }
+        }
+    }
+}
