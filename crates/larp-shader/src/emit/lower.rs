@@ -17683,71 +17683,99 @@ impl<'a> Lower<'a> {
                     if dmask.count_ones() != 1 {
                         return Err("a gather of several channels");
                     }
-                    if matches!(name, "image_gather4_l" | "image_gather4_l_o")
-                        && coords == 2
-                        && spatial == 2
-                    {
-                        // The host's gather has no level: it read level 0
-                        // where the title names one (the depth pyramid its
-                        // occlusion tests read: most of the world was
-                        // culled against the wrong depths). The four texels
-                        // are read at the level instead, in the gather's
-                        // order: (u0,v1) (u1,v1) (u1,v0) (u0,v0).
-                        // With an offset too (`image_gather4_l_o`): the
-                        // offset is in texels of that level.
-                        // The title's meshlet culling takes a 4x4 block of
-                        // the pyramid as one gather and three offset ones
-                        // ((2,0), (0,2), (2,2)); the three read level 0,
-                        // two texels beside the first one's place, so a
-                        // meshlet three or four texels wide was tested
-                        // against a quarter of what it covers.
-                        // shortcut: the level is rounded to a whole one and
-                        // coordinates past the edge are clamped, whatever
-                        // the sampler says.
-                        let lod = addr_packed(self, coord_base, coords)?;
-                        let lod = to_float(self, lod);
+                    if matches!(name, "image_gather4_l" | "image_gather4_l_o") {
+                        // Explicit LOD is not representable by textureGather.
+                        // In particular a cube direction is not a texel address.
+                        if !matches!(kind, 2 | 7) {
+                            return Err("explicit-level gather outside 2D and 2D array");
+                        }
+                        // larpcity/larp #171 (b824b0d2, GPL-3.0-or-later).
+                        // The pyramid's four offset gathers must read the same
+                        // level, including the taps outside its footprint.
+                        let sampler = match ss {
+                            Source::Constant(w) if w.len() >= 4 => {
+                                Some(super::StaticSampler::from_words([w[0], w[1], w[2], w[3]]))
+                            }
+                            _ => None,
+                        };
                         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
-                        let zero = self.s.m.f32(0);
-                        let lod = self.binary(35, lod, zero); // maximum
-                        let lod = self.unary(26, lod); // round to nearest
-                        let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
+                        let (zero, one) = (self.s.m.f32(0), self.s.m.f32(1.0f32.to_bits()));
                         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-                        let d = self
-                            .s
-                            .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+                        let z = self.s.m.i32(0);
+                        let base = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, z]);
+                        // Clamp before casting, including a null view (0 levels).
+                        let bounded_index = |l: &mut Self, x: V, axis| {
+                            let n = l.s.m.extract(c, base, axis);
+                            let n = l.s.m.cast(c, Cast::UiToFp, n, f32t);
+                            let last = l.s.m.bin(c, Bin::Sub, n, one);
+                            let x = l.binary(36, x, last);
+                            let x = l.binary(35, x, zero);
+                            let x = l.unary(26, x);
+                            l.s.m.cast(c, Cast::FpToUi, x, i32t)
+                        };
+                        let lod = addr_packed(self, coord_base, coords)?;
+                        let mut lod = to_float(self, lod);
+                        if let Some(s) = &sampler {
+                            if s.mip_lod_bias != 0.0 {
+                                let bias = self.s.m.f32(s.mip_lod_bias.to_bits());
+                                lod = self.s.m.bin(c, Bin::Add, lod, bias);
+                            }
+                            let (min, max) = (self.s.m.f32(s.min_lod.to_bits()), self.s.m.f32(s.max_lod.to_bits()));
+                            lod = self.binary(36, lod, max);
+                            lod = self.binary(35, lod, min);
+                        }
+                        let mip = bounded_index(self, lod, 3);
+                        let slice = if kind == 7 { bounded_index(self, cs[2], 2) } else { iu };
+                        let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+                        let ch = dmask.trailing_zeros();
+                        let white = sampler.as_ref().is_some_and(|s| s.border == 2 || s.border == 1 && ch == 3);
+                        let border = if white { one } else { zero };
                         let half = self.s.m.f32(0.5f32.to_bits());
-                        let one = self.s.m.f32(1.0f32.to_bits());
-                        let (mut lo, mut hi) = ([iu; 2], [iu; 2]);
+                        let mut axes = [[(iu, None); 2]; 2];
                         for k in 0..2 {
                             let n = self.s.m.extract(c, d, k as u32);
                             let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
                             let last = self.s.m.bin(c, Bin::Sub, n, one);
                             let t = self.s.m.bin(c, Bin::Mul, cs[k], n);
                             let t = self.s.m.bin(c, Bin::Sub, t, half);
-                            let first = self.unary(27, t); // round down
-                            // The offset word's field (0 without one).
+                            let first = self.unary(27, t);
                             let by = self.s.m.cast(c, Cast::SiToFp, os[k], f32t);
                             let first = self.s.m.bin(c, Bin::Add, first, by);
                             let next = self.s.m.bin(c, Bin::Add, first, one);
-                            for (slot, x) in [(&mut lo[k], first), (&mut hi[k], next)] {
-                                let x = self.binary(35, x, zero); // maximum
-                                let x = self.binary(36, x, last); // minimum
-                                *slot = self.s.m.cast(c, Cast::FpToSi, x, i32t);
+                            for (tap, x) in axes[k].iter_mut().zip([first, next]) {
+                                // Test after signed offset, before clamping. Other
+                                // modes and opaque heap samplers retain edge clamp.
+                                if sampler.as_ref().is_some_and(|s| s.address[k] == 4) {
+                                    let lo = self.s.m.cmp(c, pred::OGE, x, zero);
+                                    let hi = self.s.m.cmp(c, pred::OLT, x, n);
+                                    tap.1 = Some(self.s.m.bin(c, Bin::And, lo, hi));
+                                }
+                                let x = self.binary(36, x, last);
+                                let x = self.binary(35, x, zero);
+                                tap.0 = self.s.m.cast(c, Cast::FpToSi, x, i32t);
                             }
                         }
-                        let ch = dmask.trailing_zeros();
                         let mut g = [fu; 4];
-                        let texels = [(lo[0], hi[1]), (hi[0], hi[1]), (hi[0], lo[1]), (lo[0], lo[1])];
-                        for (slot, (x, y)) in g.iter_mut().zip(texels) {
+                        for (slot, (u, v)) in g.iter_mut().zip([(0, 1), (1, 1), (1, 0), (0, 0)]) {
+                            let (x, ix) = axes[0][u];
+                            let (y, iy) = axes[1][v];
                             let r = self.s.op(
                                 c,
                                 "textureLoad.f32",
                                 Attr::ReadOnly,
                                 self.s.t.res_ret,
                                 66,
-                                &[h, mip, x, y, iu, iu, iu, iu],
+                                &[h, mip, x, y, slice, iu, iu, iu],
                             );
-                            *slot = self.s.m.extract(c, r, ch);
+                            let texel = self.s.m.extract(c, r, ch);
+                            let inside = match (ix, iy) {
+                                (Some(a), Some(b)) => Some(self.s.m.bin(c, Bin::And, a, b)),
+                                _ => ix.or(iy),
+                            };
+                            *slot = match inside {
+                                Some(ok) => self.s.m.select(c, ok, texel, border),
+                                None => texel,
+                            };
                         }
                         gathered = Some(g);
                         None

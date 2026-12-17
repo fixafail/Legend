@@ -265,3 +265,7 @@ Paired single-wave LDS counters follow Logan and contributors,
 larpcity/larp #132 (38d35b8a) and skuza-oss/vodka 0585b408,
 GPL-3.0-or-later. Legend restricts selection to audited programs and
 places explicit TGSM rendezvous outside lane-varying regions.
+
+Explicit-level gather address and mip handling builds on
+larpcity/larp #171 (Logan, b824b0d2, GPL-3.0-or-later).
+Legend also supports Texture2DArray and tests all four taps.

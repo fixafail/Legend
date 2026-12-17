@@ -724,6 +724,8 @@ pub(super) mod gpu {
         /// 0, with `levels` levels, whose texel x holds x at every level (so a
         /// sample tells which texel it read).
         Texture { width: u32, levels: u16 },
+        /// Two array slices. Each subresource has a distinct value.
+        Array { width: u32, levels: u16 },
         /// Every texel identifies its cube face and mip, with zero reserved for an empty read.
         Cube { width: u32, levels: u16 },
     }
@@ -790,9 +792,12 @@ pub(super) mod gpu {
                 p.cast::<u32>().add(t.slot as usize).write(t.stride);
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + t.slot as usize * step };
                 match t.view {
-                    TestView::Texture { width, levels } | TestView::Cube { width, levels } => {
+                    TestView::Texture { width, levels }
+                    | TestView::Array { width, levels }
+                    | TestView::Cube { width, levels } => {
                         let cube = matches!(t.view, TestView::Cube { .. });
-                        let faces = if cube { 6 } else { 1 };
+                        let array = matches!(t.view, TestView::Array { .. });
+                        let faces = if cube { 6 } else if array { 2 } else { 1 };
                         let desc = D3D12_RESOURCE_DESC {
                             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                             Width: u64::from(width),
@@ -821,7 +826,7 @@ pub(super) mod gpu {
                             for y in 0..height {
                                 let row = q.cast::<u8>().add((y * pitch) as usize).cast::<f32>();
                                 for x in 0..width {
-                                    let value = if cube { f32::from(1 + 16 * face + mip) } else { x as f32 };
+                                    let value = if cube || array { f32::from(1 + 16 * face + mip) } else { x as f32 };
                                     row.add(x as usize).write(value);
                                 }
                             }
@@ -1420,6 +1425,103 @@ pub(super) mod gpu {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn gather_explicit_level_honors_bias_min_max_and_the_pyramid_sampler() {
+        let typed = Typed {
+            slot: 1,
+            format: DXGI_FORMAT_R32_FLOAT,
+            stride: 0,
+            view: TestView::Texture { width: 8, levels: 2 },
+        };
+        // u=13/16 maps the lower tap to x=6 at level 0 and x=2 at level 1.
+        let mut errors = Vec::new();
+        for (range, filter, lod, want) in [
+            (0x00c0_0000, 0x1850_0000, 1.0f32, 2.0f32),
+            (0x00c0_0000, 0x1850_0100, 0.0, 2.0), // bias +1
+            (0x00c0_0000, 0x1850_3f00, 1.0, 6.0), // bias -1
+            (0x00c0_0100, 0x1850_0000, 0.0, 2.0), // min 1
+            (0, 0x1850_0000, 1.0, 6.0), // max 0
+            (0x00c0_0000, 0x0050_0000, 1.0, 6.0), // no mip filter
+        ] {
+            let mut body = vec![s_mov_b32(7, 0x80), 0xf40c_0303, 3 << 25];
+            for (reg, word) in [(20, 0x1b6), (21, range), (22, filter), (23, 0)] {
+                body.extend([s_mov_b32(reg, 0xff), word]);
+            }
+            body.extend([0xf110_0108, 0x00a3_0401, 0xbf8c_0f70, 0x7e00_0304]);
+            let shader = build_cs_full(&body, true, [1, 1, 1], false, true, None, |_| {});
+            let input = [0.8125f32.to_bits(), 0, lod.to_bits(), 32];
+            run_cases_with(&shader, &[input], Some(typed), |backend, _, got| {
+                if got != want.to_bits() {
+                    errors.push((backend.to_owned(), range, filter, lod, f32::from_bits(got), want));
+                }
+            });
+        }
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn gather_explicit_level_uses_sampler_and_view_bounds_per_tap() {
+        // Reference cases adapted from larpcity/larp #171 (b824b0d2,
+        // GPL-3.0-or-later). One row: v=0 puts the top taps at -1.
+        let mut errors = Vec::new();
+        // U/V modes, border, channel, tap, offset, U, V, LOD, slice, expected
+        for (addr, border, ch, tap, offset, u, v, lod, layer, want) in [
+            (0x36u32, 0u32, 0u32, 0u32, None, 1.25f32, 0.0f32, 0.0f32, None, 0.0f32),
+            (0x36, 2, 0, 0, None, -0.5, 0.0, 0.0, None, 1.0),
+            (0x36, 1, 0, 1, None, 1.25, 0.0, 0.0, None, 0.0),
+            (0x36, 1, 3, 1, None, 1.25, 0.0, 0.0, None, 1.0),
+            (0x36, 0, 0, 0, None, 1.0, 0.0, 0.0, None, 7.0),
+            (0x36, 0, 0, 1, None, 1.0, 0.0, 0.0, None, 0.0),
+            (0x36, 0, 0, 2, None, 0.5, 0.0, 0.0, None, 0.0),
+            (0x36, 0, 0, 3, None, 0.5, 0.0, 0.0, None, 0.0),
+            (0x32, 0, 0, 0, None, 1.5, 0.0, 0.0, None, 7.0),
+            (0x16, 0, 0, 0, None, 0.5, -2.0, 0.0, None, 3.0),
+            (0x12, 0, 0, 0, None, 1.5, 0.0, 20.0, None, 3.0),
+            (0x12, 0, 0, 0, None, 1.5, 0.0, -2.0, None, 7.0),
+            (0x36, 0, 0, 0, Some(2u32), 0.5, 0.0, 1.0, None, 3.0),
+            (0x36, 0, 0, 0, Some(2), 0.75, 0.0, 1.0, None, 0.0),
+            (0x36, 0, 0, 1, Some(0x3e), 0.5, 0.0, 0.0, None, 2.0),
+            (0x12, 0, 0, 0, None, 0.5, 0.0, 0.0, Some(1.0f32), 17.0),
+            (0x12, 0, 0, 0, None, 0.5, 0.0, 1.0, Some(1.0), 18.0),
+            (0x12, 0, 0, 0, None, 0.5, 0.0, 20.0, Some(0.0), 2.0),
+            (0x12, 0, 0, 0, None, 0.5, 0.0, 1.0, Some(0.5), 2.0),
+        ] {
+            let view = if layer.is_some() {
+                TestView::Array { width: 8, levels: 2 }
+            } else {
+                TestView::Texture { width: 8, levels: 2 }
+            };
+            let typed = Typed { slot: 1, format: DXGI_FORMAT_R32_FLOAT, stride: 0, view };
+            let mut body = vec![s_mov_b32(7, 0x80), 0xf40c_0303, 3 << 25];
+            for (reg, word) in [(20, addr), (21, 12 << 20), (22, 1 << 26), (23, border << 30)] {
+                body.extend([s_mov_b32(reg, 0xff), word]);
+            }
+            if offset.is_some() || layer.is_some() {
+                body.extend([vop1(1, 4, 0xff), lod.to_bits()]);
+            }
+            let op = if offset.is_some() { 0x54 } else { 0x44 };
+            let dim = if layer.is_some() { 5 } else { 1 };
+            body.extend([
+                0xf000_0000 | op << 18 | (1 << (8 + ch)) | dim << 3,
+                1 | (4 << 8) | (3 << 16) | (5 << 21),
+                0xbf8c_0f70,
+                0x7e00_0304 + tap,
+            ]);
+            let shader = build_cs_full(&body, true, [1, 1, 1], false, true, None, |_| {});
+            let input = match offset {
+                Some(off) => [off, u.to_bits(), v.to_bits(), 32],
+                None => [u.to_bits(), v.to_bits(), layer.unwrap_or(lod).to_bits(), 32],
+            };
+            run_cases_with(&shader, &[input], Some(typed), |backend, _, got| {
+                if got != want.to_bits() {
+                    let got = f32::from_bits(got);
+                    errors.push(format!("{backend} {addr:x} {border} ch {ch} tap {tap} offset {offset:?} {u} {v} lod {lod} slice {layer:?}: {got} vs {want}"));
+                }
+            });
+        }
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
     }
 
     /// In a program `by_hash::ROUNDED_POINT_SAMPLES` names (the test stands in for one with
