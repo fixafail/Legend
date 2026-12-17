@@ -184,7 +184,14 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
         let Some(end) = end else {
             break;
         };
-        let shapes = simulate(&insts[i + 1..end], wave, saved);
+        // The simulator only produces register values. Leave stores,
+        // atomics, exports and synchronization to ordinary lowering.
+        let body = &insts[i + 1..end];
+        if body.iter().any(|op| !matches!(op.fields, Fields::Valu(_) | Fields::Sop { .. })) {
+            i = end + 1;
+            continue;
+        }
+        let shapes = simulate(body, wave, saved);
         out.insert(i, Section { end, shapes });
         i = end + 1;
     }
@@ -844,6 +851,20 @@ mod tests {
     fn program(words: &[u32], wave64: bool) -> Program {
         let code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         crate::ir::build(&code, wave64, 16).unwrap()
+    }
+
+    #[test]
+    fn memory_and_barriers_keep_ordinary_lowering() {
+        for effect in [&[0xe070_1000, 0x8002_0800][..], &[0xd834_0000, 0x0000_0006], &[0xbf8a_0000]] {
+            let mut words = vec![0xbe82_3dc1]; // s_or_saveexec_b32 s2, -1
+            words.extend_from_slice(effect);
+            words.extend([0xbefe_0302, 0xbf81_0000]);
+            let p = program(&words, false);
+            assert!(p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                matches!(i.name(), "buffer_store_dword" | "ds_write_b32" | "s_barrier")
+            }));
+            assert!((0..p.blocks.len()).all(|b| sections(&p, b).is_empty()));
+        }
     }
 
     #[test]
