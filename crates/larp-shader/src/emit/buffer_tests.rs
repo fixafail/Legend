@@ -382,6 +382,35 @@ pub(super) mod gpu {
     }
 
     #[test]
+    fn selected_buffer_requires_compatible_descriptors() {
+        let mut body = Vec::new();
+        for (reg, offset) in [(12, 32), (16, 64)] {
+            let mut descriptor = s_load_dwordx4(reg, 4);
+            descriptor[1] |= offset;
+            body.extend(descriptor);
+        }
+        body.push(0xbf06_8000); // s_cmp_eq_u32 s0, 0
+        for i in 0..4 {
+            // s_cselect_b32 s[20+i], s[12+i], s[16+i]
+            body.push(0x8500_0000 | ((20 + i) << 16) | ((16 + i) << 8) | (12 + i));
+        }
+        body.extend(mubuf(0x0c, 0, 1, 20, true, 0));
+        for (stride, kind) in [(4, ResourceType::Srv), (16, ResourceType::Srv), (4, ResourceType::Uav)] {
+            let mut native = cs_native(&body, false, [1; 3], false, Some((8, ResourceType::Srv)));
+            native.used[1].stride = 4;
+            native.used.push(UsedResource { table_offset_dwords: 16, kind, stride, ..native.used[1] });
+            let result = try_lower_buffer(&native);
+            if stride == 4 && kind == ResourceType::Srv {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(crate::ShaderError::Unsupported {
+                    what: "incompatible selected descriptor metadata", ..
+                })), "{stride} {kind:?} {:?}", result.err());
+            }
+        }
+    }
+
+    #[test]
     fn typed_store_requires_zero_byte_offset() {
         for soffset in [128, 132, 0, 5] {
             // XYZW, idxen. Inline zero, inline four, dynamic s0 or s5 = 4.

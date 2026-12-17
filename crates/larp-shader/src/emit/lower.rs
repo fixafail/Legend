@@ -7271,7 +7271,7 @@ impl<'a> Lower<'a> {
             load: site,
             first: 0,
         };
-        self.used_kind(&src).filter(|u| {
+        self.leaf_kind(&src).filter(|u| {
             u.kind == ResourceType::Srv
                 && u.dwords == 4
                 && u.stride > 0
@@ -11913,7 +11913,7 @@ impl<'a> Lower<'a> {
             .get(&(site, false))
             .copied()
             .ok_or("an untracked descriptor")?;
-        let kind = self.used_kind(src);
+        let kind = self.used_kind(src, false)?;
         let c = self.cur;
         let (base, extra, root_bias) = self.built_offset(src)?;
         let offset = &((*offset as u32).wrapping_add(base) as i32);
@@ -12151,7 +12151,7 @@ impl<'a> Lower<'a> {
         let use_at = use_of(site).or_else(twin);
         let (first, src, props, image, uav, used) = if let Some((at, first)) = use_at {
             let src = Source::Loaded { load: site, first };
-            let used = self.used_kind(&src);
+            let used = self.leaf_kind(&src);
             let ui: &Inst = &self.x.p.blocks[at.0].insts[at.1];
             let un = ui.name();
             let uav = un.contains("store")
@@ -12264,7 +12264,7 @@ impl<'a> Lower<'a> {
                 load: site,
                 first: 0,
             };
-            let used = self.used_kind(&src);
+            let used = self.leaf_kind(&src);
             if !MEASURED.get() || count != 8 || used.is_some_and(|u| u.kind != ResourceType::Srv)
             {
                 return Err(ONLY_DATA);
@@ -12820,16 +12820,37 @@ impl<'a> Lower<'a> {
         biased.then(|| self.host_word(RootType::Other(USER_VIEW_BIAS), rp.slot, 0))
     }
 
-    /// The used-resource entry a descriptor loaded from a table falls in.
-    fn used_kind(&self, src: &Source) -> Option<&'a UsedResource> {
-        if let Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } =
-            src
-        {
-            return self.used_kind(args.first()?);
+    /// A selected handle shares one access instruction. Neither its
+    /// view type nor its element stride can depend on which edge won.
+    fn used_kind(&self, src: &Source, raw_srv: bool) -> Result<Option<&'a UsedResource>, Why> {
+        if !matches!(src, Source::Phi { .. } | Source::Select { .. } | Source::Lanes { .. } | Source::LanePhi { .. }) {
+            return Ok(self.leaf_kind(src));
         }
-        if let Source::LanePhi { args, .. } = src {
-            return args.iter().flatten().find_map(|a| self.used_kind(a));
+        // An unindexed raw load through the resource heap has no table
+        // metadata. Its implied raw SRV agrees with a stride-zero table
+        // SRV. It still uses the mixed path for per-slot byte shifts.
+        let key = |s: &Source| {
+            let used = self.leaf_kind(s);
+            let mut props = used.map(|u| (u.kind, u.stride, u.dwords));
+            if raw_srv && props.is_none()
+                && let Source::Loaded { load, .. } | Source::Fetched { load, .. } = s
+                && let Some(a) = self.scalar.get(load)
+                && self.x.native.layout.get(a.param).is_some_and(|p| p.root == RootType::ResourceHeap)
+            {
+                props = Some((ResourceType::Srv, 0, 4));
+            }
+            (used, props)
+        };
+        let mut leaves = src.leaves().into_iter().map(key);
+        let (first, props) = leaves.next().ok_or("a descriptor without reachable inputs")?;
+        if leaves.any(|(_, key)| key != props) {
+            return Err("incompatible selected descriptor metadata");
         }
+        Ok(first)
+    }
+
+    /// The used-resource entry of a single descriptor.
+    fn leaf_kind(&self, src: &Source) -> Option<&'a UsedResource> {
         if let Source::Built { address, .. } = src {
             let rp = self.x.native.layout.get(address.param)?;
             return self
@@ -17037,10 +17058,8 @@ impl<'a> Lower<'a> {
             .copied()
             .ok_or("an untracked image")?;
         let store = name.starts_with("image_store");
-        let uav = store
-            || self
-                .used_kind(src)
-                .is_some_and(|u| u.kind == ResourceType::Uav);
+        let used = self.used_kind(src, false)?;
+        let uav = store || used.is_some_and(|u| u.kind == ResourceType::Uav);
         let props = (kind | if uav { 0x1000 } else { 0 }, 0x409);
         if let Some(op) = name.strip_prefix("image_atomic_") {
             // GLC returns the old value. DXIL implements subtraction by adding
@@ -18101,7 +18120,8 @@ impl<'a> Lower<'a> {
             .get(&(site, false))
             .copied()
             .ok_or("an untracked buffer")?;
-        let used = self.used_kind(src);
+        let raw_srv = !typed && !store && atomic.is_none() && !*idxen;
+        let used = self.used_kind(src, raw_srv)?;
         let scalar_uint = typed && !d16 && used.is_some_and(|u| {
             u.kind == ResourceType::Uav
                 && super::by_hash::current_lowering().uint_buffer == Some((u.user_data, u.table_offset_dwords))
