@@ -3395,8 +3395,9 @@ pub(super) fn scalar_escapes(p: &Program, st: &Structured) -> Option<Vec<(usize,
 /// of them is a branch whose wave-wide meaning is not known ([`Structured::wave_any`]).
 pub(super) fn branches_around(st: &Structured, needs: &[usize]) -> Option<Vec<usize>> {
     let mut out = Vec::new();
+    let tests = own_loop_tests(st)?;
     for (d, region) in lane_regions(st)? {
-        if needs.iter().any(|&b| region.get(b).copied().unwrap_or(false)) {
+        if needs.iter().any(|&b| b == d && tests[d] || region.get(b).copied().unwrap_or(false)) {
             st.wave_any.get(d).copied().flatten()?;
             out.push(d);
         }
@@ -5315,7 +5316,20 @@ impl<'a> Lower<'a> {
                         Some(a) => Some(a.all.clone()),
                         None => fixed.whole_blocks(x.st).map(<[bool]>::to_vec),
                     };
-                    if let Some(all) = every {
+                    // A loop's test can postdominate its entry but run a
+                    // different number of times in each half. No inserted
+                    // barrier, including a register exchange, can meet there.
+                    if let Some(mut all) = every
+                        && let Some(tests) = own_loop_tests(x.st)
+                    {
+                        for (b, (can_meet, test)) in all.iter_mut().zip(tests).enumerate() {
+                            // A proof for one console wave covers the group only
+                            // if that wave is the entire group and both halves
+                            // actually exchange (no independent-wave retry).
+                            let together = group == 64 && !LOCAL_WAVES.get()
+                                && alike.as_ref().is_some_and(|a| a.together[b]);
+                            *can_meet &= !test || together;
+                        }
                         let within = |blocks: &[bool]| {
                             p.blocks.iter().enumerate().all(|(b, blk)| {
                                 blk.insts.iter().all(|inst| {
@@ -5325,34 +5339,11 @@ impl<'a> Lower<'a> {
                         };
                         let split = s.lds_dwords > 0 && group > 32;
                         let mut lds_ok = !split || within(&all);
-                        // A barrier is passed by every thread of the group, each time: not so
-                        // in the test of a loop each lane leaves on its own, which the lanes
-                        // pass a different number of times ([`own_loop_tests`]) – a thread
-                        // that left early would wait at the barrier behind the loop while the
-                        // others wait at this one, and from there on the group's barriers are
-                        // no longer the same ones for all (CS_SortRayTiles, a1bf269d5b19f025:
-                        // its four loops over a thread's share of the tile list, `ds_add_u32`
-                        // and `ds_add_rtn_u32` in them; on an RTX 5090 tiles drop out of the
-                        // list whenever the host waves of the group go around a different
-                        // number of times). For the accesses' barriers such a block counts
-                        // with those only some lanes run: the waves meet before the loop and
-                        // behind it ([`lds_meetings`]), as the console has no barrier in the
-                        // loop either. Where that cannot keep the order (a read and a write
-                        // in the loop) the accesses keep their barriers as before.
-                        let tests = own_loop_tests(x.st).unwrap_or_default();
-                        let once: Vec<bool> = all
-                            .iter()
-                            .enumerate()
-                            .map(|(b, &a)| a && !tests.get(b).copied().unwrap_or(false))
-                            .collect();
-                        if split && !own_barriers && !within(&once) {
+                        // Hold both halves together outside a varying region
+                        // only when the LDS dependencies inside allow it.
+                        if !lds_ok && !own_barriers {
                             let lane = half_lane(p, x.native);
-                            if let Some(meet) = lds_meetings(p, x.st, &once, lane) {
-                                lds_meet = Some((once, meet));
-                                lds_ok = true;
-                            } else if !lds_ok
-                                && let Some(meet) = lds_meetings(p, x.st, &all, lane)
-                            {
+                            if let Some(meet) = lds_meetings(p, x.st, &all, lane) {
                                 lds_meet = Some((all.clone(), meet));
                                 lds_ok = true;
                             }
@@ -5370,9 +5361,6 @@ impl<'a> Lower<'a> {
                             wave = 32;
                             split_lds = s.lds_dwords > 0 && group > 32 && !own_barriers;
                             if split_lds {
-                                // (over the blocks the accesses' meetings were placed by: with
-                                // `lds_meet`, its own, which leave out the tests of loops each
-                                // lane leaves on its own)
                                 let (blocks, meet) = match &lds_meet {
                                     Some((blocks, meet)) => (&blocks[..], Some(&meet[..])),
                                     None => (&all[..], None),
@@ -14606,6 +14594,12 @@ impl<'a> Lower<'a> {
                     && self.inner.get(self.cur_ir).copied().flatten().is_none();
                 let r = if halves && !alike {
                     if !self.all_lanes(self.cur_ir) {
+                        // Even when every thread reached the loop header on
+                        // entry, only the ones still iterating reach it again.
+                        if self.whole_blocks().is_some_and(|all| all[self.cur_ir]) {
+                            need(self.cur_ir);
+                            return Err("a first-lane read where not every lane runs");
+                        }
                         // shortcut: this takes the host wave's own first lane, exact when
                         // the value is the same in every lane of the console wave (the
                         // ray-tracing builder's scans read a sum of scalars this way, inside
@@ -20411,5 +20405,68 @@ mod walked_tests {
             resolve_heap_nonuniform(false, &parsed),
             vec![0x3e28_ebd6_128b_d351, 0x59b1_ba49_4f18_c894]
         );
+    }
+}
+
+#[cfg(test)]
+mod meeting_tests {
+    use super::*;
+    use crate::native::ComputeIo;
+
+    // Inspect the initial (not retried) plan. Executing a bad plan could hang
+    // the adapter. A refusal to split on the first attempt is a valid result.
+    fn plan(words: &[u32], group: u32, lds: bool, inspect: impl FnOnce(&Lower<'_>)) {
+        let native = NativeProgram {
+            stage: HwStage::Cs, wave64: true, vgprs: 8,
+            layout: vec![], used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (u32::from(lds) << 15) | (1 << 7),
+                threads: [group, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = crate::ir::build(&native.code, true, 8).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let res = crate::resource::track(&p, &[], HwStage::Cs, Some(&st)).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let parts = Parts {
+            native: &native, p: &p, st: &st, io: &io, res: &res,
+            inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0,
+        };
+        let fixed = Fixed::new(&parts);
+        let was = TEST_HOST_WAVE32.replace(Some(true));
+        take_needs();
+        let bad = HashMap::new();
+        let none = HashSet::new();
+        let l = Lower::new(&parts, &fixed, &bad, &none, &none, &none);
+        TEST_HOST_WAVE32.set(was);
+        take_needs();
+        inspect(&l);
+    }
+
+    #[test]
+    fn loop_test_cannot_exchange_or_meet_in_lds() {
+        for lds in [false, true] {
+            let mut words = vec![
+                0xd765_0007, 193 | (128 << 9), // mbcnt_lo
+                0xbe88_047e, // save exec
+                0x7e0c_0500, // loop: readfirstlane s6, v0
+            ];
+            if lds {
+                words.extend([0xd834_0000, 0x0000_0306, 0xd8d8_0000, 0x0400_0006]);
+            }
+            words.extend([
+                0xd4c2_0002, 0x0002_0006, 0xbe82_2402, 0xbefc_0306, 0x7e02_0302, 0x89fe_027e,
+                if lds { 0xbf89_fff4 } else { 0xbf89_fff8 },
+                0xbefe_0408, 0xbf81_0000,
+            ]);
+            plan(&words, 64, lds, |l| {
+                let b = l.x.p.blocks.iter().position(|b| b.offset == 12).unwrap();
+                assert!(own_loop_tests(l.x.st).unwrap()[b]);
+                assert!(!l.split_lds || l.lds_meet.as_ref().is_some_and(|(sites, _)| !sites[b]));
+                assert!(l.exchange.is_none() || !l.all_lanes(b));
+                assert!(branches_around(l.x.st, &[b]).unwrap().contains(&b));
+            });
+        }
     }
 }

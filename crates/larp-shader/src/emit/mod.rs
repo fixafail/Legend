@@ -740,6 +740,17 @@ fn emit_forms(
                 return again.map(|(shader, _)| shader);
             }
         }
+        // A loop's first-lane read can be the only use of the other
+        // half. Try the console backedge before any independent-wave
+        // retry. Widening requires a group of one console wave.
+        if matches!(&original, Err(ShaderError::Unsupported {
+            what: "a first-lane read where not every lane runs", ..
+        })) {
+            let again = widen(c, native, p, false, Some((st, io, res)));
+            if done(&again) {
+                return again.map(|(shader, _)| shader);
+            }
+        }
         let forms = [form(ir::without_early_outs(p)), form(ir::without_skips(p, false))];
         for f in &forms {
             if let Some((p, st, io, res)) = f {

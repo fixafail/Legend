@@ -1799,6 +1799,26 @@ pub(super) mod gpu {
         (handles, super::super::WIDENED.get())
     }
 
+    /// A lane leaves the loop as soon as its thread ID is selected. The
+    /// first-lane read on the next trip must still see both host waves.
+    #[test]
+    fn loop_header_readfirstlane_takes_the_backedge_together() {
+        let body = [
+            0xbe94_047e, // save exec in s[20:21]
+            0x7e0c_0500, // loop: readfirstlane s6, v0
+            0xd4c2_0002, 0x0002_0006, // v_cmp_eq_u32 s[2:3], s6, v0
+            0xbe82_2402, // saveexec
+            vop1(1, 1, sgpr(6)),
+            0x89fe_027e, // exec ^= saved
+            0xbf89_fff9, // s_cbranch_execnz loop
+            0xbefe_0414, // restore exec
+            v_cmp_eq_v0(0), s_and_saveexec_vcc64(20),
+            0x7e00_0301, // lane 0 stores v1
+        ];
+        let (_, widened) = translated(&body, 64, true, true);
+        assert_eq!(widened, 1);
+    }
+
     /// [`translated`] for a wave32 program in a group of 32 threads.
     fn handles_of(body: &[u32]) -> (Vec<(bool, bool)>, usize) {
         translated(body, 32, false, false)
