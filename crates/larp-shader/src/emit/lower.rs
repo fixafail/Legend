@@ -14442,62 +14442,70 @@ impl<'a> Lower<'a> {
                     self.s.m.i32(0xFF),
                     self.s.m.i32(0x7FFF_FFFF),
                 );
-                let (zero, k23_exp, k232_exp, k96) = (
-                    self.s.m.i32(0),
-                    self.s.m.i32(23),
-                    self.s.m.i32(232),
-                    self.s.m.i32(96),
-                );
-                let exp_of = |l: &mut Self, x: V| {
-                    let s = l.s.m.bin(c, Bin::LShr, x, k23);
-                    l.s.m.bin(c, Bin::And, s, k255)
+                let zero = self.s.m.i32(0);
+                let min_norm = self.s.m.i32(1 << 23);
+                let step = self.s.m.i32(64 << 23);
+                let normalize = |l: &mut Self, x: V| {
+                    let abs = l.s.m.bin(c, Bin::And, x, kabs);
+                    let tiny = l.s.m.cmp(c, pred::IULT, abs, min_norm);
+                    // Express the magnitude as a signed biased exponent
+                    // plus fraction, even for subnormals on an FTZ host.
+                    let m = l.s.m.cast(c, Cast::UiToFp, abs, l.s.t.f32);
+                    let unit = l.s.m.f32((127 - 85) << 23);
+                    let scaled = l.s.m.bin(c, Bin::Mul, m, unit);
+                    let bits = l.as_int(scaled);
+                    let extended = l.s.m.bin(c, Bin::Sub, bits, step);
+                    let mag = l.s.m.select(c, tiny, extended, abs);
+                    let exp = l.s.m.bin(c, Bin::AShr, mag, k23);
+                    let is_zero = l.s.m.cmp(c, pred::EQ, abs, zero);
+                    (mag, exp, is_zero)
                 };
-                let (e1, e2) = (exp_of(self, ni), exp_of(self, di));
-                let n_abs = self.s.m.bin(c, Bin::And, ni, kabs);
-                let d_abs = self.s.m.bin(c, Bin::And, di, kabs);
-                let z1 = self.s.m.cmp(c, pred::EQ, n_abs, zero);
-                let z2 = self.s.m.cmp(c, pred::EQ, d_abs, zero);
-                let any_zero = self.s.m.bin(c, Bin::Or, z1, z2);
-                let special = {
-                    let s1 = self.s.m.cmp(c, pred::EQ, e1, k255);
-                    let s2 = self.s.m.cmp(c, pred::EQ, e2, k255);
-                    let a12 = self.s.m.bin(c, Bin::Or, s1, s2);
-                    self.s.m.bin(c, Bin::Or, a12, any_zero)
-                };
+                let (n, ne, nz) = normalize(self, ni);
+                let (d, de, dz) = normalize(self, di);
+                let any_zero = self.s.m.bin(c, Bin::Or, nz, dz);
+                let ns = self.s.m.cmp(c, pred::EQ, ne, k255);
+                let ds = self.s.m.cmp(c, pred::EQ, de, k255);
+                let special = self.s.m.bin(c, Bin::Or, ns, ds);
+                let special = self.s.m.bin(c, Bin::Or, special, any_zero);
+
+                // Both DIV_SCALEs must agree on VCC. When the ratio is
+                // large, raise D alone. When the quotient is subnormal,
+                // raise N alone, or lower D alone if 1/D is also tiny.
+                // Otherwise move both operands together or neither one.
                 let is_den = self.s.m.cmp(c, pred::EQ, ai, di);
-                let diff = self.s.m.bin(c, Bin::Sub, e2, e1);
-                let den_tiny = self.s.m.cmp(c, pred::IULE, e2, k23_exp);
-                let den_huge = self.s.m.cmp(c, pred::IUGE, e2, k232_exp);
-                let num_tiny_exp = self.s.m.cmp(c, pred::IULE, e1, k23_exp);
-                let num_huge = self.s.m.cmp(c, pred::IUGE, e1, k232_exp);
-                let num_gap = self.s.m.cmp(c, pred::SGE, diff, k96);
-                let not_den_huge = {
-                    let t = self.s.m.bool(true);
-                    self.s.m.bin(c, Bin::Xor, den_huge, t)
-                };
-                let num_gap = self.s.m.bin(c, Bin::And, num_gap, not_den_huge);
-                let num_tiny = self.s.m.bin(c, Bin::Or, num_tiny_exp, num_gap);
-                let up_raw = self.s.m.select(c, is_den, den_tiny, num_tiny);
-                let dn_raw = self.s.m.select(c, is_den, den_huge, num_huge);
-                let not_special = {
-                    let t = self.s.m.bool(true);
-                    self.s.m.bin(c, Bin::Xor, special, t)
-                };
-                let up = self.s.m.bin(c, Bin::And, up_raw, not_special);
-                let dn = self.s.m.bin(c, Bin::And, dn_raw, not_special);
-                let uncancelled = {
-                    let x_tiny = self.s.m.bin(c, Bin::Xor, den_tiny, num_tiny);
-                    let x_huge = self.s.m.bin(c, Bin::Xor, den_huge, num_huge);
-                    self.s.m.bin(c, Bin::Or, x_tiny, x_huge)
-                };
-                let flag_raw = self.s.m.select(c, is_den, uncancelled, up_raw);
-                let flag = self.s.m.bin(c, Bin::And, flag_raw, not_special);
-                let k_up = self.s.m.f32(0x5F80_0000);
-                let k_dn = self.s.m.f32(0x1F80_0000);
-                let a_up = self.s.m.bin(c, Bin::Mul, a, k_up);
-                let a_dn = self.s.m.bin(c, Bin::Mul, a, k_dn);
-                let r = self.s.m.select(c, dn, a_dn, a);
-                let r = self.s.m.select(c, up, a_up, r);
+                let gap = self.s.m.bin(c, Bin::Sub, ne, de);
+                let k96 = self.s.m.i32(96);
+                let large = self.s.m.cmp(c, pred::SGE, gap, k96);
+                let k126 = self.s.m.i32(126 << 23);
+                let edge = self.s.m.bin(c, Bin::Sub, d, k126);
+                let small = self.s.m.cmp(c, pred::SLT, n, edge);
+                let limit = self.s.m.i32(253 << 23);
+                let rcp_small = self.s.m.cmp(c, pred::SGT, d, limit);
+                let k_tiny = self.s.m.i32(23);
+                let n_tiny = self.s.m.cmp(c, pred::SLE, ne, k_tiny);
+                let d_tiny = self.s.m.cmp(c, pred::SLT, d, min_norm);
+                let both_up = self.s.m.bin(c, Bin::Or, n_tiny, d_tiny);
+                let no = self.s.m.bool(false);
+                let up = self.s.m.select(c, large, is_den, both_up);
+                let not_den = self.s.m.cmp(c, pred::NE, ai, di);
+                let up = self.s.m.select(c, small, not_den, up);
+                let up = self.s.m.select(c, rcp_small, no, up);
+                let down = self.s.m.select(c, small, is_den, rcp_small);
+                let down = self.s.m.bin(c, Bin::And, down, rcp_small);
+                let single = self.s.m.bin(c, Bin::Or, small, large);
+                let flag = self.s.m.select(c, special, no, single);
+
+                let mag = self.s.m.select(c, is_den, d, n);
+                let raised = self.s.m.bin(c, Bin::Add, mag, step);
+                let lowered = self.s.m.bin(c, Bin::Sub, mag, step);
+                let sign = self.s.m.i32(0x8000_0000);
+                let sign = self.s.m.bin(c, Bin::And, ai, sign);
+                let abs = self.s.m.bin(c, Bin::And, ai, kabs);
+                let scaled = self.s.m.select(c, up, raised, abs);
+                let scaled = self.s.m.select(c, down, lowered, scaled);
+                let scaled = self.s.m.bin(c, Bin::Or, sign, scaled);
+                let scaled = self.as_float(scaled);
+                let r = self.s.m.select(c, special, a, scaled);
                 let qnan = self.s.m.f32(0x7FC0_0000);
                 let r = self.s.m.select(c, any_zero, qnan, r);
                 float(self, r)?;
@@ -14529,6 +14537,56 @@ impl<'a> Lower<'a> {
                 let (k_up, k_dn) = (self.s.m.f32(0x5F80_0000), self.s.m.f32(0x1F80_0000));
                 let scale = self.s.m.select(c, exp_ge, k_up, k_dn);
                 let scaled = self.s.m.bin(c, Bin::Mul, tmp, scale);
+                // For a downscale below MIN_NORMAL, round directly in
+                // units of 2^-149. A float multiply can flush the result.
+                let bits = self.as_int(tmp);
+                let mask = self.s.m.i32(0x7fff_ffff);
+                let mag = self.s.m.bin(c, Bin::And, bits, mask);
+                let lim = self.s.m.i32((127 - 62) << 23);
+                let tiny = self.s.m.cmp(c, pred::IULT, mag, lim);
+                let no = self.s.m.bool(false);
+                let tiny = self.s.m.select(c, exp_ge, no, tiny);
+                let zero = self.s.m.i32(0);
+                let part = self.s.m.select(c, tiny, mag, zero);
+                let part = self.as_float(part);
+                let unit = self.s.m.f32((127 + 85) << 23);
+                let units = self.s.m.bin(c, Bin::Mul, part, unit);
+                // A rounded FMA may land exactly halfway between two
+                // subnormals. In reciprocal refinement cc is already the
+                // approximate quotient. cc - tmp is exact (Sterbenz).
+                // Recover the residual sign before rounding, keeping the
+                // correction away from FTZ by scaling it by 2^48.
+                let nearest = self.unary(26, units);
+                let diff = self.s.m.bin(c, Bin::Sub, units, nearest);
+                let distance = self.unary(6, diff);
+                let half = self.s.m.f32(0x3f00_0000);
+                let tie = self.s.m.cmp(c, pred::OEQ, distance, half);
+                let factor = self.s.m.f32((127 + 48) << 23);
+                let rest = self.s.m.bin(c, Bin::Sub, cc, tmp);
+                let rest = self.s.m.bin(c, Bin::Mul, rest, factor);
+                let a = self.s.m.bin(c, Bin::Mul, a, factor);
+                let error = self.fmad(a, bb, rest);
+                let sign = self.s.m.i32(0x8000_0000);
+                let sign = self.s.m.bin(c, Bin::And, bits, sign);
+                let error = self.as_int(error);
+                let error = self.s.m.bin(c, Bin::Xor, error, sign);
+                let error = self.as_float(error);
+                let z = self.s.m.f32(0);
+                let less = self.s.m.cmp(c, pred::OLT, error, z);
+                let more = self.s.m.cmp(c, pred::OGT, error, z);
+                let one = self.s.m.i32(1);
+                let minus = self.s.m.i32(u32::MAX);
+                let step = self.s.m.select(c, less, minus, zero);
+                let step = self.s.m.select(c, more, one, step);
+                let step = self.s.m.select(c, tie, step, zero);
+                let raw = self.as_int(units);
+                let nudged = self.s.m.bin(c, Bin::Add, raw, step);
+                let nudged = self.as_float(nudged);
+                let rounded = self.unary(26, nudged);
+                let sub = self.s.m.cast(c, Cast::FpToUi, rounded, self.s.t.i32);
+                let sub = self.s.m.bin(c, Bin::Or, sub, sign);
+                let sub = self.as_float(sub);
+                let scaled = self.s.m.select(c, tiny, sub, scaled);
                 let r = self.s.m.select(c, vcc, scaled, tmp);
                 float(self, r)
             }

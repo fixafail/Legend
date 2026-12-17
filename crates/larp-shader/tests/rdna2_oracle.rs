@@ -557,3 +557,66 @@ fn single_rounding_for_scalar_and_packed_half_fma() {
         assert_eq!(report.outputs[0], [0x1234_6a05, 0x6a04_5678, 0x8400_6a05, 0x6a04_6a05]);
     }
 }
+
+#[test]
+fn division_extreme_exponents() {
+    use rdna2_oracle::asm::{assemble_compute_program, vop1, vop3a, vop3a_mod};
+    use rdna2_oracle::{compare_outputs, gpu};
+
+    // Test the whole reciprocal refinement against CPU division. This oracle
+    // must not share the translator's exponent thresholds or scaling logic.
+    let pow = |n: i32| f32::from_bits(((127 + n) as u32) << 23);
+    let inputs = [
+        (pow(105), pow(104)), (1., pow(-110)), (pow(-110), pow(-50)),
+        (f32::MAX, 2.), (f32::MIN_POSITIVE, 2.), (-pow(95), 1.),
+        (pow(96), -1.), (1., f32::MAX), (pow(-126), pow(-126)),
+        (pow(104), pow(105)), (pow(126), pow(127)), (pow(-110), pow(20)),
+        (pow(95), pow(-32)), (pow(96), pow(-31)), (pow(-123), pow(3)),
+        (pow(-122), pow(5)), (f32::from_bits(1), f32::from_bits(1)),
+        (f32::from_bits(1), 1.), (1., f32::from_bits(1)),
+        (f32::from_bits(3), 2.), (f32::from_bits(1), f32::MAX),
+        (f32::MIN_POSITIVE, 1.5), (f32::MIN_POSITIVE, -1.5),
+        (1., pow(127)), (pow(-126), pow(24)), (-pow(-126), pow(23)),
+        (0., 1.), (-1., 0.), (f32::INFINITY, 2.), (-2., f32::INFINITY),
+        (f32::from_bits(0x007f_ffff), 1.), (pow(105), -pow(104)),
+    ];
+    for numerator_last in [true, false] {
+        let scale = |v, src| {
+            let mut op = vop3a(0x16d, v, vgpr(src), vgpr(2), vgpr(1));
+            op[0] |= 106 << 8;
+            op
+        };
+        let mut scales = [scale(5, 2), scale(6, 1)];
+        if !numerator_last {
+            scales.reverse();
+        }
+        let mut body = scales.concat();
+        body.push(vop1(0x2a, 7, vgpr(5)));
+        let neg_mul_add = |dst, x, y, z| vop3a_mod(0x14b, dst, vgpr(x), vgpr(y), z, 0, 1, 0, false, 0);
+        body.extend(neg_mul_add(12, 5, 7, 242)); // 1 - d * r
+        body.extend(vop3a(0x14b, 7, vgpr(12), vgpr(7), vgpr(7)));
+        body.push(v_mul_f32(13, vgpr(6), 7));
+        body.extend(neg_mul_add(14, 5, 13, vgpr(6)));
+        body.extend(vop3a(0x14b, 13, vgpr(14), vgpr(7), vgpr(13)));
+        body.extend(neg_mul_add(14, 5, 13, vgpr(6)));
+        body.extend(vop3a(0x16f, 15, vgpr(14), vgpr(7), vgpr(13)));
+        body.extend(vop3a(0x15f, 8, vgpr(15), vgpr(2), vgpr(1)));
+        for lanes in [32, 64] {
+            let code = assemble_compute_program(&body, lanes == 64, lanes, 1);
+            let mut rows = Vec::new();
+            let mut want = Vec::new();
+            for (n, d) in inputs.into_iter().cycle().take(lanes as usize) {
+                rows.push([n.to_bits(), d.to_bits(), 0, 0]);
+                want.push([(n / d).to_bits(), 0, 0, 0]);
+            }
+            let run = gpu::run_on_gpu(&code, rows.len(), 1, [0; 4], &rows).unwrap();
+            if let Some(got) = run.outputs {
+                compare_outputs("division", lanes == 64, rows.len(), 1, &want, &got)
+                    .unwrap_or_else(|e| panic!("numerator_last={numerator_last} {e}"));
+                eprintln!("{} Wave{lanes} numerator_last={numerator_last}", run.adapter_name);
+            } else {
+                assert!(run.is_warp);
+            }
+        }
+    }
+}
