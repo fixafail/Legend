@@ -1207,6 +1207,10 @@ impl<'a> Tracer<'a> {
             {
                 (hi, bits) = (x, bits | more);
             }
+            // The descriptor carries the scalar offset captured at the
+            // producer. Reusing the index VGPR here would address a
+            // different byte in every lane after EXEC is restored.
+            let previous = self.read_first_lane.replace(true);
             let address = self.address(
                 lo,
                 hi,
@@ -1215,9 +1219,10 @@ impl<'a> Tracer<'a> {
                     offset: 0,
                     dynamic: None,
                 },
-            )?;
+            );
+            self.read_first_lane.set(previous);
             return Ok(Source::Built {
-                address,
+                address: address?,
                 bits,
                 words: [w2, w3],
             });
@@ -2429,6 +2434,32 @@ pub(crate) fn inline(code: u8) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn built_descriptor_keeps_the_scalar_selected_before_exec_changes() {
+        let layout = [RootParam {
+            root: RootType::Descriptor, table_offset_dwords: 0, sgprs: 2,
+            base_register: 0, user_data: 0, slot: 0,
+        }];
+        let words = [
+            0x7d84_0081u32, 0xbe94_246a, // EXEC = lane 1
+            0x7e04_0500, // v_readfirstlane_b32 s2, v0
+            0x88fe_147e, // restore EXEC
+            0x8004_0200, 0x8205_8001, // add s2 to the root address
+            0xbe86_0380, 0xbe87_0380, // constant descriptor tail
+            0xe030_0000, 0x8001_0100, // buffer_load_dword v1, off, s[4:7], 0
+            0xbf81_0000,
+        ];
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let p = crate::ir::build(&bytes, true, 8).unwrap();
+        let lanes = crate::structure::structure(&p).unwrap();
+        let r = track(&p, &layout, HwStage::Cs, Some(&lanes)).unwrap();
+        let scalar = p.blocks[0].insts[2].write(Reg::S(2)).unwrap();
+        let Source::Built { address, .. } = r.descriptors[0].source else {
+            panic!("expected a built descriptor");
+        };
+        assert_eq!(address.dynamic, Some(scalar));
+    }
 
     #[test]
     fn root_constants_are_offsets_even_at_dword_zero() {
