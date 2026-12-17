@@ -236,6 +236,17 @@ pub(super) mod gpu {
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
         let _limit = VIEW_LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
+        let native = cs_native(body, heap, threads, wave64, extra_view);
+        finish_cs(native, emitted, check)
+    }
+
+    fn cs_native(
+        body: &[u32],
+        heap: bool,
+        threads: [u32; 3],
+        wave64: bool,
+        extra_view: Option<(u32, ResourceType)>,
+    ) -> NativeProgram {
         let mut words = vec![s_mov_b32(5, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(8, 4));
         for i in 0..4u8 {
@@ -299,7 +310,42 @@ pub(super) mod gpu {
                 threads,
             });
         }
-        finish_cs(native, emitted, check)
+        native
+    }
+
+    /// The table address was taken from the first active lane before EXEC
+    /// changed. A second first-lane read at the load itself would use lane 0.
+    #[test]
+    fn code_table_keeps_the_producers_first_active_lane() {
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        for lane in [0u32, 1, 31, 32, 37, 63] {
+            let mut body = vec![
+                0xbe80_1f00, // getpc s[0:1]
+                0x8000_ff00, 0, // s0 += table offset (filled below)
+                0x8201_8001, // addc s1, s1, 0
+                0x3002_009f, // v1 = v0 >> 31 (signed)
+                0xd6ff_0001, 0x0002_0082, // v[1:2] = v[0:1] << 2
+                0xd70f_6a01, 0x0000_0101, 0x5004_0401, // add s[0:1] with carry
+                v_cmp_eq_v0(lane), s_and_saveexec_vcc64(20),
+                0x7e04_0501, 0x7e06_0502, // s[2:3] = first active address
+                s_or_exec64(20),
+                0xf400_0181, 0xfa00_0000, // s_load_dword s6, s[2:3], null
+                v_cmp_eq_v0(0), s_and_saveexec_vcc64(20),
+                vop1(1, 0, sgpr(6)), // only lane 0 stores
+            ];
+            body[2] = 4 * (body.len() as u32 - 1 + 3); // epilogue is store + end
+            let mut native = cs_native(&body, false, [64, 1, 1], true, None);
+            native.code.extend((0..64u32).flat_map(|i| (0xbf80_0000 | i).to_le_bytes()));
+            let shader = {
+                let _limit = VIEW_LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
+                finish_cs(native, false, |_| {})
+            };
+            validate_dxil(&shader.dxil, "code table load");
+            run_cases(&shader, &[[0; 4]], |device, _, value| {
+                assert_eq!(value, 0xbf80_0000 | lane, "{device} selected lane {lane}");
+            });
+        }
+        lower::TEST_HOST_WAVE32.set(was);
     }
 
     fn finish_cs(native: NativeProgram, emitted: bool, check: impl FnOnce(&lower::Lowered)) -> HostShader {

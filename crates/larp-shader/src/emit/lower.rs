@@ -5222,6 +5222,7 @@ impl<'a> Lower<'a> {
         let mut alike: Option<super::alike::Alike> = None;
         let mut batch_slots: Option<(u32, u32)> = None;
         let mut gone_slot: Option<u32> = None;
+        let mut initial_rfl = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = super::by_hash::lds_bytes(&x.native.code, &cs) / 4;
@@ -5250,6 +5251,32 @@ impl<'a> Lower<'a> {
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
+            // A standalone read of the first active lane must see the
+            // console wave too, even without mbcnt, shuffle or ballot ops.
+            let has_first = |i: &Inst| {
+                i.name() == "v_readfirstlane_b32"
+                    && !i.writes.first().is_some_and(|w| x.res.waterfall.reads.contains(&w.1))
+            };
+            // If a standalone read caused a retry without an exchange, its
+            // other proven uniform sites still need no host wave operation.
+            let local = LOCAL_WAVES.get();
+            let first_lane = if x.native.wave64 && (!local || !console_lanes && !one_wave)
+                && insts().any(has_first)
+            {
+                let proof = super::uniform_rfl::find(
+                    p, x.st, x.io, x.res, fixed.whole_blocks(x.st), &x.res.waterfall.reads,
+                );
+                let unproven = p.blocks.iter().enumerate().any(|(b, block)| {
+                    block.insts.iter().enumerate().any(|(i, inst)| {
+                        has_first(inst) && !proof.demoted.contains(&(b, i))
+                    })
+                });
+                initial_rfl = Some(proof);
+                !local && unproven
+            } else {
+                !x.native.wave64 && insts().any(has_first)
+            };
+            console_lanes |= first_lane;
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
             // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
             // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there – runs
@@ -5260,7 +5287,7 @@ impl<'a> Lower<'a> {
             // masks), nor when LDS may be shared within the console wave without barriers (a
             // group over 32 threads with LDS): those still need 64-lane waves.
             if wave == 64 && host_uses_wave32() && (console_lanes || one_wave && s.lds_dwords > 0) {
-                let crosses = insts().any(|i| {
+                let crosses = first_lane || insts().any(|i| {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
                         || matches!(n, "v_readlane_b32" | "v_writelane_b32")
@@ -5499,20 +5526,15 @@ impl<'a> Lower<'a> {
             Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
             _ => Default::default(),
         };
-        let uniform_rfl = if x.native.stage == HwStage::Cs
-            && x.native.wave64
-            && !LOCAL_WAVES.get()
-            && insts().any(|i| i.name() == "v_readfirstlane_b32")
-        {
-            let all = match &exchange {
-                Some((_, false, all)) => Some(all.as_slice()),
-                _ => fixed.whole_blocks(x.st),
-            };
-            let mut per_lane = x.res.waterfall.reads.clone();
-            per_lane.extend(own_bits.totals.iter().chain(&own_bits.alike).copied());
-            super::uniform_rfl::find(p, x.st, x.io, x.res, all, &per_lane)
-        } else {
-            Default::default()
+        let uniform_rfl = match (&exchange, initial_rfl) {
+            // Exchanged programs can have additional lane-dependent inputs
+            // and fewer all-lane regions than the preflight proof assumed.
+            (Some((_, false, all)), Some(_)) => {
+                let mut per_lane = x.res.waterfall.reads.clone();
+                per_lane.extend(own_bits.totals.iter().chain(&own_bits.alike).copied());
+                super::uniform_rfl::find(p, x.st, x.io, x.res, Some(all), &per_lane)
+            }
+            (_, proof) => proof.unwrap_or_default(),
         };
         Lower {
             s,
@@ -11908,22 +11930,34 @@ impl<'a> Lower<'a> {
             _ => return Err("a scalar load from the code"),
         };
         let c = self.cur;
-        let mut addr = self.s.m.i32(a.offset);
-        if let Some(value) = a.dynamic {
-            let mut d = self.i32_of(value)?;
-            // A term held per lane reached the address through
-            // `v_readfirstlane_b32`: the first lane's.
+        let addr = if let Some(value) = a.dynamic {
             let per_lane = self.def_block.get(&value).is_some_and(|&b| {
                 let writes = |i: &Inst| i.writes.iter().any(|w| w.1 == value && matches!(w.0, Reg::V(_)));
                 self.x.p.blocks[b].insts.iter().any(writes)
             });
             if per_lane {
-                self.s.flags |= flags::WAVE_OPS;
-                let i32t = self.s.t.i32;
-                d = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[d]);
+                // Tracking folds a readfirstlane around a PC-relative sum into
+                // the vector term. Use the actual scalar address instead: the
+                // first active lane was selected at the producer, before EXEC
+                // could change. s_getpc already uses a code-relative PC here.
+                let Fields::Smem { base: Operand::Scalar { code: base, .. }, ref soffset, offset, .. } = inst.fields
+                    else { return Err("a non-scalar code address") };
+                let base = inst.read(Reg::S(base)).ok_or("missing code address base")?;
+                let mut addr = self.i32_of(base)?;
+                if !matches!(*soffset, Operand::Scalar { code: NULL, .. }) {
+                    let so = self.operand(inst, soffset)?;
+                    addr = self.s.m.bin(c, Bin::Add, addr, so);
+                }
+                let off = self.s.m.i32(offset as u32);
+                self.s.m.bin(c, Bin::Add, addr, off)
+            } else {
+                let d = self.i32_of(value)?;
+                let k = self.s.m.i32(a.offset);
+                self.s.m.bin(c, Bin::Add, k, d)
             }
-            addr = self.s.m.bin(c, Bin::Add, addr, d);
-        }
+        } else {
+            self.s.m.i32(a.offset)
+        };
         for k in 0..count {
             let off = self.s.m.i32(4 * k);
             let at = self.s.m.bin(c, Bin::Add, addr, off);

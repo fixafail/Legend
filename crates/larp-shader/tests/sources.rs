@@ -195,10 +195,13 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/lower.rs", "ray_queries: HashMap<u32, rayquery::OpenQuery>,"),
         ("emit/lower.rs", "return super::alike::find(p, st, &res.waterfall.reads)?.branches_around(p, st, needs);"),
         ("emit/lower.rs", "let mut alike: Option<super::alike::Alike> = None;"),
+        // Preflight and final proof both operate on Wave64 CS with a first-lane read.
+        // Tag 18 already includes the proof in every such program's key.
+        ("emit/lower.rs", "let proof = super::uniform_rfl::find("),
         ("emit/lower.rs", "alike = super::alike::find(p, x.st, &x.res.waterfall.reads);"),
         ("emit/lower.rs", "let own_bits: super::own_bits::OwnBits = match &exchange {"),
         ("emit/lower.rs", "super::own_bits::find(p, x.st)"),
-        ("emit/lower.rs", "super::uniform_rfl::find(p, x.st, x.io, x.res, all, &per_lane)"),
+        ("emit/lower.rs", "super::uniform_rfl::find(p, x.st, x.io, x.res, Some(all), &per_lane)"),
         ("emit/lower.rs", "&& counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back).is_none();"),
         ("emit/lower.rs", "self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;"),
         ("emit/lower.rs", "self.spanned(inst, live, |l| l.bvh(inst, b, i)).map_err(|why| unsupported(offset, why))?;"),

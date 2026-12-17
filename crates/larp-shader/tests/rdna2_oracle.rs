@@ -241,3 +241,20 @@ fn smoke_negative_detects_single_bit_divergence() {
         other => panic!("expected OracleError::Mismatch, got {other}"),
     }
 }
+
+/// No mbcnt, lane shuffle or mask-as-data op to request WaveSize for us.
+#[test]
+fn first_active_lane_without_another_wave_instruction() {
+    let case = OracleCase {
+        name: "standalone_first_lane",
+        wave64: true,
+        lanes: 64,
+        output_dwords: 1,
+        uniforms: [0; 4],
+        lane_inputs: (0..64).map(|i| [3 + 17 * i, 0, 0, 0]).collect(),
+        body: vec![v_readfirstlane_b32(12, 1), v_mov_b32(8, sgpr(12))],
+    };
+    let report = run_differential(&case).unwrap_or_else(|e| panic!("{e}"));
+    assert!(report.emitted_wave_size.is_some());
+    assert!(report.gpu_executed || report.is_warp);
+}
