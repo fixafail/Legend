@@ -773,7 +773,8 @@ fn data_dwords(name: &str) -> u8 {
 }
 
 /// Address dwords of an image opcode: offset, bias, compare, derivatives,
-/// coordinates, then LOD/clamp/mip, packed in pairs with `a16`.
+/// coordinates, then LOD/clamp/mip. RDNA 2 packs gradients by opcode
+/// (G16) and coordinates plus LOD/clamp/mip by A16 independently.
 fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     // (coordinates, derivatives per direction) for 1D 2D 3D CUBE 1D_ARRAY
     // 2D_ARRAY 2D_MSAA 2D_MSAA_ARRAY.
@@ -810,9 +811,23 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     } else if name.contains("_mip") {
         packed += 1;
     }
+    if name.ends_with("_g16") {
+        derivs = derivs.div_ceil(2);
+    }
     if a16 {
-        whole + 2 * derivs.div_ceil(2) + packed.div_ceil(2)
-    } else {
-        whole + 2 * derivs + packed
+        packed = packed.div_ceil(2);
+    }
+    whole + 2 * derivs + packed
+}
+
+#[test]
+fn image_gradient_width_is_independent_of_a16() {
+    // RDNA 2: 2D (two components) and 3D (three, padded per axis).
+    for (dim, coords, gradients) in [(1, 2u8, 2u8), (2, 3, 3), (3, 3, 2), (5, 3, 2)] {
+        for a16 in [false, true] {
+            let count = if a16 { coords.div_ceil(2) } else { coords };
+            assert_eq!(image_addr_dwords("image_sample_d", dim, a16), 2 * gradients + count);
+            assert_eq!(image_addr_dwords("image_sample_d_g16", dim, a16), 2 * gradients.div_ceil(2) + count);
+        }
     }
 }

@@ -1345,6 +1345,37 @@ pub(super) mod gpu {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    #[test]
+    fn image_gradient_width_is_independent_of_a16_on_gpu() {
+        let tex = Typed {
+            slot: 1, format: DXGI_FORMAT_R32_FLOAT, stride: 0,
+            view: TestView::Texture { width: 16, levels: 5 },
+        };
+        let mut body = vec![s_mov_b32(7, 0x80)];
+        body.extend([0x3D << 26 | 0x03 << 18 | 12 << 6 | 6 >> 1, 3 << 25]);
+        for (reg, word) in [(20, 0x92), (21, 4 << 20), (22, 1 << 26)] {
+            body.extend([s_mov_b32(reg, 0xff), word]);
+        }
+        // ddx=(s0,0), ddy=(s1,0) occupy four 32-bit words. Only
+        // (0.59375, 0.5) in v4 is packed. Each mip stores its x index.
+        body.push(s_mov_b32(23, 0x80));
+        body.extend([vop1(1, 0, sgpr(0)), vop1(1, 1, 128)]);
+        body.extend([vop1(1, 2, sgpr(1)), vop1(1, 3, 128)]);
+        body.extend([vop1(1, 4, 255), 0x3800_38c0]);
+        body.extend([0x3C << 26 | 0x22 << 18 | 0x108, 3 << 16 | 5 << 21 | 1 << 30]);
+        let cases = [
+            [0.0625f32.to_bits(), 0, 0, 32], [0, 0.125f32.to_bits(), 0, 32],
+            [0.25f32.to_bits(), 0, 0, 32], [0, 0.5f32.to_bits(), 0, 32],
+        ];
+        for wave64 in [false, true] {
+            let shader = build_cs_full(&body, true, [1, 1, 1], wave64, true, None, |_| {});
+            let mut want = [9.0f32, 4.0, 2.0, 1.0].into_iter().cycle();
+            run_cases_with(&shader, &cases, Some(tex), |backend, _, got| {
+                assert_eq!(f32::from_bits(got), want.next().unwrap(), "{backend} wave64={wave64}");
+            });
+        }
+    }
+
     // RDNA 2 MIMG 0x23. Keep the sampler and gradient operands independent of
     // the clamp. The 16-bit layout packs the face and clamp into one VGPR.
     fn cube_grad_shader(clamped: bool, a16: bool, wave64: bool, bias: i32, min: u32, max: u32) -> HostShader {
@@ -1358,10 +1389,10 @@ pub(super) mod gpu {
         // s0 = derivative, s1 = face (packed with clamp for A16), s2 = clamp.
         body.push(vop1(1, 0, sgpr(0)));
         body.push(vop1(1, 1, 128));
+        body.extend([vop1(1, 2, 128), vop1(1, 3, 128)]);
         if a16 {
-            body.extend([vop1(1, 2, 255), 0x3e00_3e00, vop1(1, 3, sgpr(1))]);
+            body.extend([vop1(1, 4, 255), 0x3e00_3e00, vop1(1, 5, sgpr(1))]);
         } else {
-            body.extend([vop1(1, 2, 128), vop1(1, 3, 128)]);
             for reg in [4, 5] {
                 body.extend([vop1(1, reg, 255), 1.5f32.to_bits()]);
             }
@@ -1424,7 +1455,7 @@ pub(super) mod gpu {
                             expected.push((face, gradient, clamp, (1.0 + 16.0 * face as f32 + level).to_bits()));
                             let half = |n: f32| ref_f16_bits(n.to_bits(), false);
                             cases.push(if a16 {
-                                [half(gradient), half(face as f32) | half(clamp) << 16, 0, 32]
+                                [gradient.to_bits(), half(face as f32) | half(clamp) << 16, 0, 32]
                             } else {
                                 [gradient.to_bits(), (face as f32).to_bits(), clamp.to_bits(), 32]
                             });
