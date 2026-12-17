@@ -3458,7 +3458,7 @@ pub(super) mod gpu {
             ]
         };
 
-        let lower_title_mesh = |non_uniform_counts: bool| -> (lower::Lowered, Vec<String>) {
+        let lower_title_mesh = |non_uniform_counts: bool, guarded_count: bool| -> (lower::Lowered, Vec<String>) {
             let mut w: Vec<u32> = Vec::new();
             // Compute flat thread ID in v0 (the title's wave64 pattern):
             //   s_bfe_u32 s10, s3 (MergedWaveInfo), (4 << 16) | 24
@@ -3537,7 +3537,18 @@ pub(super) mod gpu {
             let bb_join = w.len();
             w.push(sop1(0x04, 126, 0)); // s_mov_b64 EXEC, s[0:1]
             w.push(sopp(0x0A, 0)); // s_barrier
-            w.push(vopc(0xC4, 0, 28)); // v_cmp_gt_u32 vcc, s28, v0
+            if guarded_count {
+                // Only thread zero receives s28. After EXEC is restored,
+                // all other threads still compare against zero.
+                w.push(vop1(1, 4, 128));
+                w.push(vopc(0xC2, 0, 128));
+                w.push(s_and_saveexec_vcc64(10));
+                w.push(vop1(1, 4, 28));
+                w.push(s_or_exec64(10));
+                w.push(vopc(0xC4, 0, 256 + 4));
+            } else {
+                w.push(vopc(0xC4, 0, 28)); // v_cmp_gt_u32 vcc, s28, v0
+            }
             w.push(sop2(0x0F, 0, 106, 4)); // s_and_b64 s[0:1], vcc, s[4:5]
             w.push(sop1(0x24, 6, 0)); // s_and_saveexec_b64 s[6:7], s[0:1]
             let br_skip_prim = w.len();
@@ -3630,7 +3641,7 @@ pub(super) mod gpu {
 
         // 1. The title's mesh shader: pure group-uniform counts via MeshGroup (v5) +
         //    user data + v_cndmask_b32/v_readfirstlane_b32 `oob` (1,1)->(0,0) + Phase B!
-        let (std_mesh, std_ops) = lower_title_mesh(false);
+        let (std_mesh, std_ops) = lower_title_mesh(false, false);
         validate_dxil(&std_mesh.dxil, "M1 standard mesh shader must pass DXIL validator");
         let std_cbuf = std_ops
             .iter()
@@ -3662,9 +3673,16 @@ pub(super) mod gpu {
             "Phase B must omit Phase-A pre-init emitIndices (leaving only BB_oob + BB_real): {std_ops:?}"
         );
 
+        let (masked, ops) = lower_title_mesh(false, true);
+        validate_dxil(&masked.dxil, "masked count must still produce valid mesh DXIL");
+        assert_eq!(
+            ops.iter().filter(|o| *o == "emitIndices").count(), 3,
+            "a masked count move cannot prove complete primitive coverage: {ops:?}"
+        );
+
         // 2. Multi-instance mesh shader: non-uniform `flat`-derived count cone
         //    with `tid == 0` guard -> M1 activates via Thread-0 LDS Broadcast + Phase A!
-        let (inst_mesh, inst_ops) = lower_title_mesh(true);
+        let (inst_mesh, inst_ops) = lower_title_mesh(true, false);
         validate_dxil(&inst_mesh.dxil, "M1 LDS-broadcast mesh shader must pass DXIL validator");
         let inst_barrier = inst_ops
             .iter()

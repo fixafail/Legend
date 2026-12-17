@@ -2531,9 +2531,14 @@ fn find_mesh_alloc(
     };
     let peel_mov = |mut v: Value| -> MeshCountSrc {
         for _ in 0..4 {
-            let Some((_, _, inst)) = def_inst(v) else {
+            let Some((b, i, inst)) = def_inst(v) else {
                 break;
             };
+            // A masked copy does not establish equality in lanes that
+            // rejoin before the primitive-export test.
+            if st.guards[b][i].is_some() {
+                break;
+            }
             match (&inst.fields, inst.name()) {
                 (Fields::Sop { src, .. }, "s_mov_b32") if src.len() == 1 => {
                     if let Some(k) = const_op(&src[0]) {
