@@ -13,12 +13,22 @@ pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        Self::for_version(converter.id(), converter.version(), input)
+    }
+
+    /// The same conversion identity for consumers retaining an in-memory result.
+    pub fn for_version(id: &str, version: u32, input: &[u8]) -> Self {
         let mut h = blake3::Hasher::new();
-        h.update(converter.id().as_bytes());
+        h.update(id.as_bytes());
         h.update(&[0]);
-        h.update(&converter.version().to_le_bytes());
+        h.update(&version.to_le_bytes());
         h.update(input);
         CacheKey(h.finalize())
+    }
+
+    /// Public conversion identity, also used to bind serialized entries.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        self.0.as_bytes()
     }
 
     pub fn to_hex(&self) -> String {
@@ -73,6 +83,54 @@ impl Cache {
         let output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
+        if let Err(error) = Self::publish(&path, &output) {
+            // A concurrent process may still hold its result open on Windows.
+            if !is_usable(&path) {
+                return Err(error);
+            }
+        }
+        Ok(path.clone())
+    }
+
+    /// A hit requires a successful decode. Hold the same per-path flight
+    /// through conversion and publication, including repairs of corrupt files.
+    /// A failed conversion is an error. A failed write leaves a usable value.
+    /// Adapted from Razor cc9017b and skuza-oss/vodka (GPL-3.0-or-later).
+    pub fn get_validated<T, E>(
+        &self,
+        key: &CacheKey,
+        decode: impl Fn(&[u8]) -> Option<T>,
+        convert: impl FnOnce() -> Result<(T, Vec<u8>), E>,
+    ) -> Result<T, E> {
+        let path = self.path_for(key);
+        let load = || {
+            let _zone = larp_tracy::zone!("cache: read");
+            decode(&std::fs::read(&path).ok()?)
+        };
+        if let Some(value) = load() {
+            return Ok(value);
+        }
+        let flight = Flight::new(&path);
+        let _guard = flight.lock().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(value) = load() {
+            return Ok(value);
+        }
+        let (value, output) = convert()?;
+        // Never unlink an invalid entry after reading it. Another process
+        // may already have published a good replacement at the same path.
+        if let Err(error) = Self::publish(&path, &output) {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            if std::fs::read(&path).ok().as_deref() != Some(output.as_slice()) {
+                WARN.call_once(|| tracing::warn!(
+                    path = %path.display(), %error,
+                    "cache write failed, retaining in-memory conversion"
+                ));
+            }
+        }
+        Ok(value)
+    }
+
+    fn publish(path: &Path, output: &[u8]) -> Result<()> {
         let _zone = larp_tracy::zone!("cache: write");
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
@@ -97,19 +155,14 @@ impl Cache {
         };
         // Sync before publishing so a crash cannot leave a renamed entry
         // whose contents never reached disk.
-        let written = file.write_all(&output).and_then(|()| file.sync_all());
+        let written = file.write_all(output).and_then(|()| file.sync_all());
         drop(file);
-        let published = written.and_then(|()| std::fs::rename(&tmp, &path));
+        let published = written.and_then(|()| std::fs::rename(&tmp, path));
         if published.is_err() {
             let _ = std::fs::remove_file(&tmp);
-            // A concurrent process may have published the same key while we
-            // converted. If the destination now exists, treat it as a hit.
-            if is_usable(&path) {
-                return Ok(path.clone());
-            }
         }
         published?;
-        Ok(path.clone())
+        Ok(())
     }
 }
 

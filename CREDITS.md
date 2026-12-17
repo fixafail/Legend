@@ -255,3 +255,8 @@ acceleration structure for an unavailable query target off NVIDIA.
 The native Windows AMD DRED default also draws on Kosko4578/yotikz
 08eba515 (GPL-3.0-or-later). Legend scopes the automatic setting to the
 runtime adapter attempt and keeps explicit user settings.
+
+Shader cache integrity and in-memory fallback follow
+[fixafail/Razor cc9017b](https://github.com/fixafail/Razor/commit/cc9017b)
+and skuza-oss/vodka (Whiskey), GPL-3.0-or-later. Legend also coalesces
+concurrent repairs and retains its separate PSO manifest and packfiles.

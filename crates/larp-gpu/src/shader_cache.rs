@@ -15,9 +15,9 @@
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use larp_pipeline::{Cache, Converter};
+use larp_pipeline::{Cache, CacheKey};
 use larp_shader::emit::{HostShader, StaticSampler, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
@@ -174,31 +174,9 @@ fn translation(
     }
 }
 
-/// The cache entry's converter: the build, host wave mode, diagnostics mark,
-/// rules and container in ([`KEYED`] bytes before the container), the encoded
-/// translation out. `ran` tells a miss from a hit.
-struct Translate<F> {
-    /// The converter's name: the translation or its quad mask variant.
-    id: &'static str,
-    translate: F,
-    ran: AtomicBool,
-}
-
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
-    fn id(&self) -> &'static str {
-        self.id
-    }
-    fn version(&self) -> u32 {
-        // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
-    }
-    fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
-        let _zone = larp_tracy::zone!("shader cache: encode");
-        Ok(encode(&shader))
-    }
-}
+// Version 2 separates 32-lane hosts. The build hash includes this entire
+// file, so an encoding change gets a separate namespace too.
+const CACHE_VERSION: u32 = 2;
 
 /// The key's bytes before the container: the build, the host wave mode, the
 /// diagnostics mark and the rules.
@@ -222,37 +200,35 @@ fn cached(
 ) -> Result<HostShader, String> {
     let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
     debug_assert_eq!(input.len(), KEYED + container.len());
-    let converter = Translate {
-        id,
-        translate,
-        ran: AtomicBool::new(false),
-    };
-    for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
-        let read = {
-            let _zone = larp_tracy::zone!("shader cache: read");
-            std::fs::read(&path).ok().and_then(|b| decode(&b))
-        };
-        if let Some(shader) = read {
-            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
-                (&MISSES, "translated and cached")
-            } else {
-                (&HITS, "from the cache")
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-            tracing::trace!(path = %path.display(), "shader cache: {what}");
-            return Ok(shader);
-        }
-        tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
-        let _ = std::fs::remove_file(&path);
-    }
-    MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+    let key = CacheKey::for_version(id, CACHE_VERSION, &input);
+    cache.get_validated(
+        &key,
+        |bytes| {
+            let shader = decode(&key, bytes)?;
+            HITS.fetch_add(1, Ordering::Relaxed);
+            Some(shader)
+        },
+        || {
+            let shader = translate(container)?;
+            MISSES.fetch_add(1, Ordering::Relaxed);
+            let _zone = larp_tracy::zone!("shader cache: encode");
+            let bytes = encode(&key, &shader);
+            Ok((shader, bytes))
+        },
+    )
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+// Razor cc9017b / skuza-oss/vodka (GPL-3.0-or-later). This detects
+// corruption and cross-key copies. The conversion key is public.
+const MAGIC: &[u8; 4] = b"VSH2";
+
+fn entry_digest(key: &CacheKey, body: &[u8]) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new();
+    hash.update(key.as_bytes());
+    hash.update(body);
+    hash.finalize()
+}
+
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -289,7 +265,7 @@ fn root_type(code: u32) -> RootType {
 }
 
 /// Little-endian words and length-prefixed lists.
-fn encode(s: &HostShader) -> Vec<u8> {
+fn encode(key: &CacheKey, s: &HostShader) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
@@ -363,10 +339,12 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    let digest = entry_digest(key, &out);
+    out.extend_from_slice(digest.as_bytes());
     out
 }
 
-fn decode(bytes: &[u8]) -> Option<HostShader> {
+fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
     struct Reader<'a>(&'a [u8]);
     impl<'a> Reader<'a> {
         fn take(&mut self, n: usize) -> Option<&'a [u8]> {
@@ -382,10 +360,12 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             Some(self.take(n)?.to_vec())
         }
     }
-    let mut r = Reader(bytes);
-    if r.take(4)? != MAGIC {
+    let (body, digest) = bytes.split_last_chunk::<{ blake3::OUT_LEN }>()?;
+    let payload = body.strip_prefix(MAGIC)?;
+    if entry_digest(key, body).as_bytes() != digest {
         return None;
     }
+    let mut r = Reader(payload);
     let stage = *STAGES.get(r.word()? as usize)?;
     let dxil = r.list()?;
     let n = r.word()? as usize;
@@ -513,6 +493,26 @@ fn page_boundary_shader_cache_replays_dispatch() {
 }
 
 #[cfg(test)]
+fn fixture(tag: u8) -> HostShader {
+    HostShader {
+        stage: HwStage::Cs,
+        dxil: vec![0x44, 0x58, 0x42, 0x43, tag],
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0, 0],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+    }
+}
+
+#[cfg(test)]
 #[test]
 fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
     use std::sync::atomic::AtomicUsize;
@@ -523,25 +523,6 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("larp-shader-scoped-{}-{unique}", std::process::id()));
     let cache = Cache::open(&dir).expect("open scoped cache");
-
-    let stub = |tag: u8| -> HostShader {
-        HostShader {
-            stage: HwStage::Cs,
-            dxil: vec![0x44, 0x58, 0x42, 0x43, tag],
-            user_data: Vec::new(),
-            samplers: Vec::new(),
-            static_samplers: Vec::new(),
-            root_cbvs: Vec::new(),
-            root_srvs: Vec::new(),
-            root_uavs: Vec::new(),
-            root_indexed_views: Vec::new(),
-            half_views: Vec::new(),
-            half_accesses: 0,
-            lds_meetings: [0, 0],
-            constant_reads: Vec::new(),
-            slot_views: Vec::new(),
-        }
-    };
 
     let build_digest = [0xAAu8; 32];
     let containers: [&[u8]; 4] = [
@@ -558,7 +539,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
             let tag = i as u8;
             let got = cached(&cache, "shader.dxil", &build_digest, true, false, &rules[i], c, |_| {
                 misses.fetch_add(1, Ordering::Relaxed);
-                Ok(stub(tag))
+                Ok(fixture(tag))
             })
             .expect("cached lookup");
             assert_eq!(got.dxil, vec![0x44, 0x58, 0x42, 0x43, tag]);
@@ -591,4 +572,76 @@ fn mesh_link_keys_distinguish_consumers_and_depth() {
     assert_ne!(mesh_rules(&rules, None), mesh_rules(&rules, Some(&[])));
     assert_ne!(mesh_rules(&rules, Some(b"ps")), mesh_rules(&rules, Some(b"quad")));
     assert_ne!(mesh_rules(&rules, Some(b"ps")), mesh_rules(&[1; 32], Some(b"ps")));
+}
+
+#[test]
+fn validate_content_and_repair_under_a_single_flight() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Barrier;
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("larp-vsh2-{}-{unique}", std::process::id()));
+    let cache = Cache::open(&dir).unwrap();
+    let calls = AtomicUsize::new(0);
+    let load = |tag: u8| {
+        cached(&cache, "shader.dxil", &[4; 32], true, false, &[2; 32], &[tag], |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(fixture(tag))
+        }).unwrap().dxil
+    };
+    let entries = || {
+        std::fs::read_dir(&dir).unwrap().flat_map(|d| {
+            std::fs::read_dir(d.unwrap().path()).unwrap().map(|f| f.unwrap().path())
+        }).collect::<Vec<_>>()
+    };
+    let first = load(1);
+    let a = entries().pop().unwrap();
+    let valid = std::fs::read(&a).unwrap();
+    let mut bad = valid.clone();
+    bad[12] ^= 1;
+    std::fs::write(&a, bad).unwrap();
+    let barrier = Barrier::new(8);
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                barrier.wait();
+                assert_eq!(load(1), first);
+            });
+        }
+    });
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(&valid[..4], b"VSH2");
+    assert_eq!(std::fs::read(&a).unwrap(), valid);
+
+    let second = load(2);
+    let b = entries().into_iter().find(|p| *p != a).unwrap();
+    std::fs::write(&b, &valid).unwrap();
+    assert_eq!(load(2), second);
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+    let mut old = valid[..valid.len() - 32].to_vec();
+    old[..4].copy_from_slice(b"VSH1");
+    assert!(old.len() > 12);
+    for broken in [&old[..], &valid[..valid.len() - 1], &valid[..0]] {
+        std::fs::write(&a, broken).unwrap();
+        assert_eq!(load(1), first);
+        assert_eq!(std::fs::read(&a).unwrap(), valid);
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 7);
+    std::fs::remove_file(&b).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    assert_eq!(load(2), second);
+    assert!(b.is_dir());
+    assert_eq!(calls.load(Ordering::Relaxed), 8);
+    std::fs::remove_dir(&b).unwrap();
+    let failed = cached(&cache, "shader.dxil", &[4; 32], true, false, &[2; 32], &[2],
+        |_| Err("translation failed".into()));
+    assert_eq!(failed.err().as_deref(), Some("translation failed"));
+    assert!(!b.exists());
+    assert_eq!(load(2), second);
+    assert_eq!(load(2), second);
+    assert_eq!(calls.load(Ordering::Relaxed), 9);
+    std::fs::remove_dir_all(dir).unwrap();
 }
