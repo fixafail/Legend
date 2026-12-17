@@ -1819,6 +1819,34 @@ pub(super) mod gpu {
         assert_eq!(widened, 1);
     }
 
+    /// Lane 32 must see the lower half's first active thread. Check a
+    /// nonzero first index too, so no missing store can pass as lane 0.
+    #[test]
+    fn first_lane_inside_a_partial_wave_branch() {
+        let mut body = [
+            0xd765_0007, 193 | (128 << 9), // mbcnt_lo
+            0x7c00_0000 | (0xc4 << 17) | (128 + 40), // 40 > v0
+            s_and_saveexec_vcc64(20), s_cbranch_execz(2),
+            0x7e0c_0500, // s6 = readfirstlane(v0)
+            vop1(1, 1, sgpr(6)),
+            s_or_exec64(20),
+            v_cmp_eq_v0(32), s_and_saveexec_vcc64(20),
+            0x7e00_0301, // lane 32 stores v1
+        ];
+        for (cmp, expected) in [(body[2], 0), (0x7d82_0087, 8)] { // second case: 7 < v0
+            body[2] = cmp;
+            let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+            super::super::WIDENED.set(0);
+            let shader = build_cs_with(&body, false, [64, 1, 1], true, true);
+            lower::TEST_HOST_WAVE32.set(was);
+            assert_eq!(super::super::WIDENED.get(), 1);
+            validate_dxil(&shader.dxil, "first lane under EXEC");
+            run_cases(&shader, &[[1; 4]], |device, _, value| {
+                assert_eq!(value, expected, "{device} value selected by lane 32");
+            });
+        }
+    }
+
     /// [`translated`] for a wave32 program in a group of 32 threads.
     fn handles_of(body: &[u32]) -> (Vec<(bool, bool)>, usize) {
         translated(body, 32, false, false)

@@ -3389,6 +3389,20 @@ pub(super) fn scalar_escapes(p: &Program, st: &Structured) -> Option<Vec<(usize,
     Some(out)
 }
 
+/// New votes for first-lane reads are limited to forward mask branches.
+/// A backedge can repeat a meeting and a separate scalar branch needs
+/// its own group-uniformity proof.
+pub(super) fn forward_wave_votes(st: &Structured) -> bool {
+    st.exits.iter().enumerate().all(|(b, e)| match *e {
+        LaneExit::End => true,
+        LaneExit::Indirect => false,
+        LaneExit::Jump(to) => to > b,
+        LaneExit::Branch { taken, not_taken, .. } => {
+            taken > b && not_taken > b && st.wave_any[b].is_some()
+        }
+    })
+}
+
 /// The per-lane branches (by block) whose regions hold a block of `needs` (blocks where two
 /// host waves must meet, [`take_needs`]): the ones to take wave-wide
 /// ([`crate::structure::structure_wide`]) so that every lane runs those blocks. None if one
@@ -14594,16 +14608,19 @@ impl<'a> Lower<'a> {
                     && self.inner.get(self.cur_ir).copied().flatten().is_none();
                 let r = if halves && !alike {
                     if !self.all_lanes(self.cur_ir) {
-                        // Even when every thread reached the loop header on
-                        // entry, only the ones still iterating reach it again.
-                        if self.whole_blocks().is_some_and(|all| all[self.cur_ir]) {
+                        // Both halves of a single console wave can vote on
+                        // the original EXEC branch. Ask for the group decision
+                        // before accepting an independently chosen lane.
+                        if self.whole_blocks().is_some_and(|all| all[self.cur_ir])
+                            || self.s.threads.is_some_and(|t| t.iter().product::<u32>() == 64)
+                                && forward_wave_votes(self.x.st)
+                        {
                             need(self.cur_ir);
                             return Err("a first-lane read where not every lane runs");
                         }
-                        // shortcut: this takes the host wave's own first lane, exact when
-                        // the value is the same in every lane of the console wave (the
-                        // ray-tracing builder's scans read a sum of scalars this way, inside
-                        // a loop whose exit is per console wave).
+                        // Separate console waves can take different branches,
+                        // so inserting a group vote there is not valid. The
+                        // existing half-wave fallback still needs a proof.
                         let (mine, _, _) = self.first_lane(a, guard);
                         return int(self, mine);
                     }

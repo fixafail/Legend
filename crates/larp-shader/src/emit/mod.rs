@@ -758,6 +758,17 @@ fn emit_forms(
                 if done(&again) {
                     return again.map(|(shader, _)| shader);
                 }
+                // A form with a proven skip removed can be the first form
+                // where shared-memory accesses allow a 32-lane exchange.
+                if matches!(&again, Err(ShaderError::Unsupported {
+                    what: "a first-lane read where not every lane runs", ..
+                })) && lower::forward_wave_votes(st)
+                {
+                    let wide = widen(c, native, p, false, Some((st, io, res)));
+                    if done(&wide) {
+                        return wide.map(|(shader, _)| shader);
+                    }
+                }
             }
         }
         // The form with every skip left out that the code after it cannot see
