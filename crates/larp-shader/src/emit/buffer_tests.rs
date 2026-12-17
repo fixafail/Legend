@@ -348,6 +348,40 @@ pub(super) mod gpu {
         lower::TEST_HOST_WAVE32.set(was);
     }
 
+    fn try_lower_buffer(native: &NativeProgram) -> Result<lower::Lowered, crate::ShaderError> {
+        let _limit = VIEW_LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
+        let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, native).unwrap();
+        lower::lower(&lower::Parts {
+            native, p: &p, st: &st, io: &io, res: &res, inputs: Vec::new(),
+            outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0,
+        })
+    }
+
+    #[test]
+    fn typed_store_requires_zero_byte_offset() {
+        for soffset in [128, 132, 0, 5] {
+            // XYZW, idxen. Inline zero, inline four, dynamic s0 or s5 = 4.
+            let mut store = mubuf(7, 1, 5, 12, true, 0);
+            store[1] = (store[1] & 0x00ff_ffff) | (soffset << 24);
+            let mut body = vec![s_mov_b32(7, 0x80), vop1(1, 5, 128)];
+            body.extend(s_load_dwordx4_at(12, 6, 3));
+            body.push(s_mov_b32(5, 132));
+            body.extend(store);
+            let native = cs_native(&body, true, [1; 3], false, None);
+            let result = try_lower_buffer(&native);
+            if soffset == 128 {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(crate::ShaderError::Unsupported {
+                    what: "a typed buffer store of some channels or at an offset", ..
+                })), "soffset={soffset} {:?}", result.err());
+            }
+        }
+    }
+
     fn finish_cs(native: NativeProgram, emitted: bool, check: impl FnOnce(&lower::Lowered)) -> HostShader {
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let st = structure::structure(&p).expect("structure");

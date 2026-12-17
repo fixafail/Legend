@@ -18428,7 +18428,9 @@ impl<'a> Lower<'a> {
             let (op, name) = if typed {
                 // shortcut: typed stores are taken to write all four channels
                 // of a float format.
-                if count != 4 || *offen || *offset != 0 {
+                // DXIL typed stores consume an element index, not a byte
+                // offset. Include scalar and descriptor contributions.
+                if count != 4 || *offen || self.s.m.int_value(off) != Some(0) {
                     return Err("a typed buffer store of some channels or at an offset");
                 }
                 if scalar_uint {
