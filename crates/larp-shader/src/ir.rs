@@ -2697,12 +2697,29 @@ fn effects(
             regs(d, &mut r)?;
         }
     }
-    let mut seen = Vec::with_capacity(r.len());
-    r.retain(|reg| {
-        let new = !seen.contains(reg);
-        seen.push(*reg);
-        new
-    });
+    // Explicit and implicit destinations can alias (e.g. saveexec
+    // writing EXEC). Keep the first occurrence and the operand order.
+    // Relative VGPR ranges may name all 256 registers twice.
+    fn unique(regs: &mut Vec<Reg>) {
+        if regs.len() < 2 {
+            return;
+        }
+        let mut seen = [0u64; 9];
+        regs.retain(|&reg| {
+            let bit = match reg {
+                Reg::S(s) => usize::from(s),
+                Reg::V(v) => 256 + usize::from(v),
+                Reg::Scc => 512,
+            };
+            let word = &mut seen[bit / 64];
+            let mask = 1u64 << (bit % 64);
+            let fresh = *word & mask == 0;
+            *word |= mask;
+            fresh
+        });
+    }
+    unique(&mut r);
+    unique(&mut w);
     Ok(Some((r, w)))
 }
 

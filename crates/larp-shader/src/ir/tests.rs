@@ -21,6 +21,25 @@ fn built_on(words: &[u32], wave64: bool, host_wave32: bool) -> Program {
     build_on(&code, wave64, 16, host_wave32).expect("ir::build")
 }
 
+#[test]
+fn aliased_destinations_create_one_definition_per_register() {
+    // v_swap_b32 v3, v3 and a control with two distinct operands.
+    let swap = |src: u32| 0x7e00_0000 | (3 << 17) | (0x65 << 9) | (256 + src);
+    for (src, expected) in [(3, vec![Reg::V(3)]), (4, vec![Reg::V(3), Reg::V(4)])] {
+        let p = built(&[swap(src)]);
+        let inst = &p.blocks[0].insts[0];
+        assert_eq!(inst.name(), "v_swap_b32");
+        assert_eq!(inst.writes.iter().map(|w| w.0).collect::<Vec<_>>(), expected);
+    }
+    // s_and_saveexec_b64 with its explicit destination aliasing EXEC.
+    let p = built(&[0xbe80_0000 | (126 << 16) | (0x24 << 8)]);
+    let inst = &p.blocks[0].insts[0];
+    assert_eq!(inst.name(), "s_and_saveexec_b64");
+    for r in [Reg::S(EXEC), Reg::S(EXEC + 1), Reg::Scc] {
+        assert_eq!(inst.writes.iter().filter(|w| w.0 == r).count(), 1);
+    }
+}
+
 fn branches_named(p: &Program, name: &str) -> usize {
     p.blocks
         .iter()
