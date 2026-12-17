@@ -499,3 +499,61 @@ fn gfx103_legacy_multiply_adds_are_fused() {
         }
     }
 }
+
+#[test]
+fn single_rounding_for_scalar_and_packed_half_fma() {
+    use rdna2_oracle::asm::{vop2, vop3a};
+
+    let mut body = vec![v_mov_b32(8, vgpr(4)), v_mov_b32(9, vgpr(4)), v_mov_b32(10, vgpr(3))];
+    body.extend(vop3a(0x34b, 8, vgpr(1), vgpr(2), vgpr(3)));
+    let mut high = vop3a(0x34b, 9, vgpr(1), vgpr(2), vgpr(3));
+    high[0] |= 15 << 11;
+    body.extend(high);
+    body.push(vop2(0x36, 10, vgpr(1), 2));
+    // v_pk_fma_f16 v11, v1, v2, v3 with op_sel_hi = [1,1,1].
+    body.extend([0xcc0e_400b, (3 << 27) | (259 << 18) | (258 << 9) | 257]);
+
+    let inputs: [[u32; 3]; 16] = [
+        [0x6a00, 0x3c03, 0x0400], [0x6a00, 0x3c03, 0x8400],
+        [0x6a00, 0x3c02, 0x0400], [0x6a00, 0x3c04, 0x0400],
+        [0x6a00, 0x3c03, 0], [0x6a00, 0x3c01, 0x8400],
+        [0xea00, 0x3c03, 0x8400], [0xea00, 0x3c03, 0x0400],
+        [1, 0x3800, 0], [3, 0x3800, 0], [0x3c00, 0x3c00, 0xbc00],
+        [0x7bff, 0x4000, 0], [0x7bff, 0x3c00, 0x4c00],
+        [0x8000, 0x3c00, 0x8000], [0x0400, 0x3800, 0x01ff],
+        [0x6a00, 0x3c03, 1],
+    ];
+    for lanes in [32, 64] {
+        let mut seed = 0xc07e_c71fu32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            // Replace infinities and NaNs, preserving finite bit patterns.
+            let mut value = seed;
+            for mask in [0x7c00, 0x7c00_0000] {
+                if value & mask == mask {
+                    value ^= mask;
+                }
+            }
+            value
+        };
+        let case = OracleCase {
+            name: "half_fma_rne", wave64: lanes == 64, lanes,
+            output_dwords: 4, uniforms: [0; 4],
+            lane_inputs: (0..lanes as usize).map(|i| {
+                if i >= inputs.len() {
+                    return [random(), random(), random(), random()];
+                }
+                let lo = inputs[i];
+                let hi = inputs[(i + 1) % inputs.len()];
+                let pair = |j: usize| lo[j] | (hi[j] << 16);
+                [pair(0), pair(1), pair(2), 0x1234_5678]
+            }).collect(),
+            body: body.clone(),
+        };
+        let report = run_differential(&case).unwrap_or_else(|e| panic!("wave{lanes}: {e}"));
+        assert!(report.gpu_executed || report.is_warp);
+        eprintln!("wave{lanes} {} GPU={}", report.adapter_name, report.gpu_executed);
+        // 3081 + 2^-14 rounds up, 3081 - 2^-14 rounds down.
+        assert_eq!(report.outputs[0], [0x1234_6a05, 0x6a04_5678, 0x8400_6a05, 0x6a04_6a05]);
+    }
+}

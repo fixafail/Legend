@@ -348,6 +348,38 @@ fn rdna2_mul_legacy_f32(a: f32, b: f32) -> f32 {
     }
 }
 
+/// Independent finite binary16 FMA, round to nearest, ties to even. Every
+/// half is an integer multiple of 2^-24, so the exact sum fits in 81 bits
+/// in units of 2^-48. No intermediate host floating-point operation.
+fn half_fma_rne(a: u16, b: u16, c: u16) -> Option<u16> {
+    let units = |h: u16| {
+        let exponent = (h >> 10) & 31;
+        let fraction = i128::from(h & 1023);
+        let n = match exponent {
+            31 => return None,
+            0 => fraction,
+            e => (1024 + fraction) << (e - 1),
+        };
+        Some(if h >> 15 == 0 { n } else { -n })
+    };
+    let product = units(a)? * units(b)?;
+    let sum = product + (units(c)? << 24);
+    if sum == 0 {
+        return Some(if product == 0 { (a ^ b) & c & 0x8000 } else { 0 });
+    }
+    let sign = if sum < 0 { 0x8000 } else { 0 };
+    let n = sum.unsigned_abs();
+    let shift = n.ilog2().max(34) - 10;
+    let q = n >> shift;
+    let half = 1u128 << (shift - 1);
+    let tail = n - (q << shift);
+    let inc = tail > half || (tail == half && q & 1 != 0);
+    // A significand carry advances the exponent, including at the
+    // subnormal/normal boundary. Overflow rounds to infinity.
+    let magnitude = ((shift - 24) << 10) + q as u32 + u32::from(inc);
+    Some(sign | magnitude.min(0x7c00) as u16)
+}
+
 /// Executes a decoded RDNA 2 compute program on the CPU reference oracle.
 pub fn execute(input: &CpuRunInput<'_>) -> Result<CpuRunOutput, CpuError> {
     let insts = gfx10::decode(input.code).map_err(|e| CpuError::Decode(e.to_string()))?;
@@ -939,6 +971,36 @@ fn exec_valu(
             "v_subrev_f32" => Machine::apply_f32_out_mods(v, f(1) - f(0)),
             "v_mul_f32" => Machine::apply_f32_out_mods(v, f(0) * f(1)),
             "v_mul_legacy_f32" => Machine::apply_f32_out_mods(v, rdna2_mul_legacy_f32(f(0), f(1))),
+            "v_fma_f16" | "v_fmac_f16" | "v_pk_fma_f16"
+                if v.abs == 0 && v.neg == 0 && v.neg_hi == 0 && !v.clamp
+                    && v.omod == 0 && v.sdwa.is_none() && v.dpp.is_none()
+                    && v.src.iter().all(|s| matches!(s, Operand::Vector { .. })) =>
+            {
+                let old = m.vgpr[vdst as usize][lane];
+                let high = v.opsel & 8 != 0;
+                let eval = |sel: u8| {
+                    let part = |k: usize| (u(k) >> (16 * ((sel >> k) & 1))) as u16;
+                    let addend = if name == "v_fmac_f16" {
+                        (old >> (16 * u32::from(high))) as u16
+                    } else {
+                        part(2)
+                    };
+                    half_fma_rne(part(0), part(1), addend)
+                        .map(u32::from)
+                        .ok_or_else(|| CpuError::UnsupportedFeature {
+                            offset: inst.offset,
+                            detail: "nonfinite binary16 oracle input".into(),
+                        })
+                };
+                let result = eval(v.opsel)?;
+                if name == "v_pk_fma_f16" {
+                    result | (eval(v.opsel_hi)? << 16)
+                } else if high {
+                    (old & 0xffff) | (result << 16)
+                } else {
+                    (old & 0xffff_0000) | result
+                }
+            }
             "v_fma_legacy_f32" | "v_fmac_legacy_f32" => {
                 let addend = if v.src.len() == 2 {
                     f32::from_bits(m.vgpr[vdst as usize][lane])
