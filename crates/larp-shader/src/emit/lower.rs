@@ -19849,6 +19849,7 @@ mod color_output_tests {
 
 #[cfg(test)]
 mod int_image_load_tests {
+    use crate::emit::bitcode::dxil_records;
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
@@ -20217,84 +20218,6 @@ mod int_image_load_tests {
 
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
         emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body)
-    }
-
-    /// Calls `record` with the enclosing block's id, the code and the operands of
-    /// every record of a DXIL bitcode stream produced by `emit::bitcode::Module`
-    /// (unabbreviated LLVM 3.7 records).
-    pub(super) fn dxil_records(dxil: &[u8], mut record: impl FnMut(Option<u64>, u64, &[u64])) {
-        // Bitcode begins at the `BC\xc0\xde` magic inside the DXIL part.
-        let start = dxil
-            .windows(4)
-            .position(|w| w == b"BC\xc0\xde")
-            .expect("BC magic in DXIL");
-        let bc = &dxil[start + 4..];
-        struct Bits<'a> {
-            data: &'a [u8],
-            pos: usize,
-        }
-        impl Bits<'_> {
-            fn read(&mut self, n: usize) -> u64 {
-                let mut v = 0u64;
-                for i in 0..n {
-                    let byte = self.data[self.pos / 8];
-                    let bit = (byte >> (self.pos % 8)) & 1;
-                    v |= u64::from(bit) << i;
-                    self.pos += 1;
-                }
-                v
-            }
-            fn vbr(&mut self, width: usize) -> u64 {
-                let mask = (1u64 << (width - 1)) - 1;
-                let mut v = 0u64;
-                let mut shift = 0;
-                loop {
-                    let chunk = self.read(width);
-                    v |= (chunk & mask) << shift;
-                    if chunk >> (width - 1) == 0 {
-                        return v;
-                    }
-                    shift += width - 1;
-                }
-            }
-            fn align32(&mut self) {
-                let rem = self.pos % 32;
-                if rem != 0 {
-                    self.pos += 32 - rem;
-                }
-            }
-        }
-        let mut b = Bits { data: bc, pos: 0 };
-        let mut stack: Vec<(u64, usize)> = Vec::new();
-        while b.pos + 2 <= bc.len() * 8 {
-            let width = stack.last().map_or(2, |s| s.1);
-            let abbrev = b.read(width);
-            match abbrev {
-                0 => {
-                    b.align32();
-                    if stack.pop().is_none() {
-                        break;
-                    }
-                }
-                1 => {
-                    let id = b.vbr(8);
-                    let new_width = b.vbr(4) as usize;
-                    b.align32();
-                    let _len_words = b.read(32);
-                    stack.push((id, new_width));
-                }
-                3 => {
-                    let code = b.vbr(6);
-                    let n = b.vbr(6) as usize;
-                    let mut ops = Vec::with_capacity(n);
-                    for _ in 0..n {
-                        ops.push(b.vbr(6));
-                    }
-                    record(stack.last().map(|s| s.0), code, &ops);
-                }
-                _ => break,
-            }
-        }
     }
 
     /// Binary operations in the emitted function (FUNCTION_BLOCK `INST_BINOP` records): the

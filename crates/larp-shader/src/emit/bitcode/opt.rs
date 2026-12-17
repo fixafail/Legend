@@ -6657,6 +6657,58 @@ mod tests {
     }
 
     #[test]
+    fn writer_keeps_separate_latches_for_two_loop_headers() {
+        for reverse in [false, true] {
+            let mut k = kit();
+            let [outer, inner, p, a, b, exit] = std::array::from_fn(|_| k.m.new_block());
+            let (zero, one) = (k.m.i32(0), k.m.i32(1));
+            let ty = k.m.int(32);
+            k.m.terminate(k.b, Term::Br(outer));
+            let i = k.m.phi(outer, ty);
+            let stop = k.m.cmp(outer, pred::IULT, i, one);
+            k.m.terminate(outer, Term::CondBr(stop, exit, inner));
+            let j = k.m.phi(inner, ty);
+            k.m.terminate(inner, Term::Br(p));
+            let next = k.m.bin(p, Bin::Add, j, one);
+            let c = k.m.cmp(p, pred::IULT, next, i);
+            let (yes, no) = if reverse { (b, a) } else { (a, b) };
+            k.m.terminate(p, Term::CondBr(c, yes, no));
+            k.m.terminate(a, Term::Br(outer));
+            k.m.terminate(b, Term::Br(inner));
+            k.m.set_phi(i, vec![(one, k.b), (next, a)]);
+            k.m.set_phi(j, vec![(zero, outer), (next, b)]);
+            k.m.terminate(exit, Term::Ret);
+            k.m.single_latches();
+
+            // Check the emitted LLVM records, including the rewritten phi edges.
+            let mut block = 0u64;
+            let mut edges = Vec::new();
+            let mut incoming = Vec::new();
+            crate::emit::bitcode::dxil_records(&k.m.write(), |id, code, ops| {
+                if id != Some(12) {
+                    return;
+                }
+                match code {
+                    10 => block += 1,
+                    11 => {
+                        if let &[yes, no, _] = ops {
+                            assert!(yes > block || no > block, "shared latch at {block}");
+                            edges.push((no, block));
+                        }
+                        edges.push((ops[0], block));
+                        block += 1;
+                    }
+                    16 => incoming.extend(ops[2..].iter().step_by(2).map(|&p| (block, p))),
+                    _ => {}
+                }
+            });
+            assert_eq!(block, 6, "exactly one empty latch should still fold");
+            assert_eq!(incoming.len(), 4);
+            assert!(incoming.iter().all(|edge| edges.contains(edge)));
+        }
+    }
+
+    #[test]
     fn simplify_cfg_no_shared_latch_created() {
         let mut k = kit();
         let i32t = k.m.int(32);
