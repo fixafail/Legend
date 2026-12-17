@@ -2968,25 +2968,7 @@ pub(super) mod gpu {
         }
     }
 
-    #[test]
-    fn a7_quad_live_uses_quad_op_across_x_and_y() {
-        // Pixel shader with `s_and_b32` + `s_cbranch_scc0` + `s_wqm_b32` that triggers `Atom::QuadLive`:
-        let words: &[u32] = &[
-            // v_cmp_eq_u32 vcc_lo, 0, v0
-            v_cmp_eq_v0(0),
-            // s_and_b32 s0, exec_lo, vcc_lo (SOP2 op 0x0E)
-            0x8000_0000 | (0x0E << 23) | (0 << 16) | (106 << 8) | 126,
-            // s_cbranch_scc0 +4 (SOPP op 0x04 -> skips s_wqm, v_mov, exp[2])
-            0xBF84_0004,
-            // s_wqm_b32 exec_lo, s0 (SOP1 op 0x09)
-            0xBE80_0000 | (126 << 16) | (0x09 << 8) | 0,
-            // v_mov_b32 v1, 1.0 (inline 242)
-            vop1(0x001, 1, 242),
-            // exp mrt0 v1, v1, v1, v1 done vm
-            0xF800_180F,
-            0x0101_0101,
-            S_ENDPGM,
-        ];
+    fn pixel_ops(words: &[u32]) -> Vec<String> {
         let native = NativeProgram {
             stage: HwStage::Ps,
             wave64: false,
@@ -3034,8 +3016,59 @@ pub(super) mod gpu {
         });
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = lowered.dxil.clone();
-            v.validate(&mut copy).expect("quad_live shader must validate");
+            v.validate(&mut copy).expect("pixel shader must validate");
         }
+        ops
+    }
+
+    #[test]
+    fn pixel_mask_counts_and_computed_reads_share_a_wave32_half() {
+        let words = [
+            0xd765_0000, 193 | (128 << 9), // v_mbcnt_lo v0, -1, 0
+            v_cmp_eq_v0(2),
+            0x8700_7e6a, // s_and_b32 s0, vcc_lo, exec_lo
+            0xbe81_1300, // s_ff1_i32_b32 s1, s0
+            0xd760_0002, 0x300, // v_readlane_b32 s2, v0, s1
+            0xbe83_0f00, // s_bcnt1_i32_b32 s3, s0
+            0xd765_0001, 128 << 9, // v_mbcnt_lo v1, s0, 0
+            vop1(1, 2, 2),
+            vop1(1, 3, 3),
+            0xf800_180f, 0x0302_0100, S_ENDPGM,
+        ];
+        let emit = |narrow| {
+            let prev = lower::TEST_HOST_WAVE32.replace(Some(narrow));
+            let ops = pixel_ops(&words);
+            lower::TEST_HOST_WAVE32.set(prev);
+            assert!(ops.iter().any(|op| op == "waveActiveBallot"), "{ops:?}");
+            assert!(ops.iter().any(|op| op == "waveReadLaneAt.i32"), "{ops:?}");
+            ops.iter().filter(|op| *op == "waveGetLaneIndex").count()
+        };
+        let narrow = emit(true);
+        // Both the ballot at its definition and the shuffle at its use
+        // need the half selector, in addition to the two prefixes.
+        assert_eq!(emit(false), narrow + 2);
+    }
+
+    #[test]
+    fn a7_quad_live_uses_quad_op_across_x_and_y() {
+        // Pixel shader with `s_and_b32` + `s_cbranch_scc0` + `s_wqm_b32` that triggers `Atom::QuadLive`:
+        let words: &[u32] = &[
+            // v_cmp_eq_u32 vcc_lo, 0, v0
+            v_cmp_eq_v0(0),
+            // s_and_b32 s0, exec_lo, vcc_lo (SOP2 op 0x0E)
+            0x8000_0000 | (0x0E << 23) | (0 << 16) | (106 << 8) | 126,
+            // s_cbranch_scc0 +4 (SOPP op 0x04 -> skips s_wqm, v_mov, exp[2])
+            0xBF84_0004,
+            // s_wqm_b32 exec_lo, s0 (SOP1 op 0x09)
+            0xBE80_0000 | (126 << 16) | (0x09 << 8) | 0,
+            // v_mov_b32 v1, 1.0 (inline 242)
+            vop1(0x001, 1, 242),
+            // exp mrt0 v1, v1, v1, v1 done vm
+            0xF800_180F,
+            0x0101_0101,
+            S_ENDPGM,
+        ];
+        let ops = pixel_ops(words);
         assert!(
             !ops.iter().any(|o| o == "quadReadLaneAt.i32"),
             "quad_live must not emit 4x quadReadLaneAt.i32: {ops:?}"

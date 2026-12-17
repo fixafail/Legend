@@ -1019,15 +1019,9 @@ enum MaskData {
     /// console's wave size), so ballots are the console's masks bit for bit
     /// and any use is exact.
     Console,
-    /// Pixel and vertex programs: ballots over the host's wave, whatever its
-    /// size. Only uses that mean the same on any wave are allowed: counts,
-    /// the first lane, the count below a lane, equality (the HLSL wave
-    /// operations the console compiler expands). Lanes taken out of a mask
-    /// are host lanes (`s_ff1`, then `v_readlane` at a computed lane). The
-    /// lane's own number (`v_mbcnt` of all lanes) stays in the console's wave:
-    /// a wave32 program counts 0 to 31, and the host may run it in waves of 64
-    /// (RADV does with pixel programs, and neither a pixel nor a vertex
-    /// program can declare its wave size), which are then two of its waves.
+    /// Pixel and vertex programs cannot declare a wave size. A Wave32
+    /// program uses a separate 32-bit ballot per aligned run of 32 host
+    /// lanes. Prefix counts and computed lane reads use that same origin.
     Host,
     /// Mesh programs: their lanes and waves (LDS per console wave) are the
     /// console's but no host wave size can be declared.
@@ -7566,6 +7560,13 @@ impl<'a> Lower<'a> {
                             return Err("a lane mask read as data in a half-wave");
                         }
                         xy = self.exchange_halves(at, xy.0);
+                    } else if self.host_halves() {
+                        // Cache the selection at the ballot's definition, not at
+                        // one of its uses (which might not dominate the others).
+                        let lane = self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+                        let k32 = self.s.m.i32(32);
+                        let low = self.s.m.cmp(at, pred::IULT, lane, k32);
+                        xy.0 = self.s.m.select(at, low, xy.0, xy.1);
                     }
                     xy
                 };
@@ -9760,6 +9761,10 @@ impl<'a> Lower<'a> {
     /// The console wave size.
     fn wave(&self) -> u32 {
         if self.x.native.wave64 { 64 } else { 32 }
+    }
+
+    fn host_halves(&self) -> bool {
+        self.mask_data == MaskData::Host && !self.x.native.wave64 && !host_uses_wave32()
     }
 
     fn lane_index(&mut self) -> V {
@@ -14635,13 +14640,23 @@ impl<'a> Lower<'a> {
             }
             "v_readlane_b32" => {
                 let (a, lane) = (s(self, 0)?, s(self, 1)?);
-                // A computed lane in a pixel or vertex program is a host lane
-                // (from a mask or `v_mbcnt`); a constant one is the console's.
-                if self.mask_data == MaskData::Host && !matches!(lane, V::Const(_)) {
+                let lane = if self.mask_data == MaskData::Host && !matches!(lane, V::Const(_)) {
                     self.s.flags |= flags::WAVE_OPS;
+                    if self.host_halves() {
+                        // A computed Wave32 index (e.g. ff1 of a ballot)
+                        // is relative to this half, even in host lanes 32..63.
+                        let me = self.lane_index();
+                        let (upper, lower) = (self.s.m.i32(!31), self.s.m.i32(31));
+                        let base = self.s.m.bin(c, Bin::And, me, upper);
+                        let offset = self.s.m.bin(c, Bin::And, lane, lower);
+                        self.s.m.bin(c, Bin::Or, base, offset)
+                    } else {
+                        lane
+                    }
                 } else {
                     self.cross_lane(false)?;
-                }
+                    lane
+                };
                 if let Some(slot) = self.exchange.as_ref().map(|e| e.0) {
                     if self.local && self.local_any {
                         // this host wave's lane of that number (lanes 32..63 are 0..31 here)
@@ -15961,7 +15976,7 @@ impl<'a> Lower<'a> {
                     self.cross_lane(false)?;
                 }
                 let mut lane = self.console_lane();
-                if every_lane && !self.x.native.wave64 {
+                if (every_lane && !self.x.native.wave64) || self.host_halves() {
                     // The lane's own number in a wave32 program is 0 to 31, and a
                     // host wave of 64 is two of its waves: lanes 32 to 63 are 0 to
                     // 31 of the second. Left as the host's lane, the count below
