@@ -755,6 +755,9 @@ impl Module {
         if passes & LOADS != 0 {
             self.narrow_raw_loads();
         }
+        if passes & LICM != 0 {
+            self.sink_branch_words();
+        }
         if passes & (DEAD | FOLD | INT_RANGE | GUARDS | IDIOMS | FIXED | LOADS | DOM_LOADS) != 0 {
             // The writer omits unreachable blocks. Even without general
             // DCE, detach their uses before renumbering declarations.
@@ -772,6 +775,99 @@ impl Module {
             }
             self.drop_unused_functions();
             self.drop_unused_tables();
+        }
+    }
+
+    /// Place single-use integer address arithmetic on just the edge that needs it.
+    /// A unique incoming edge keeps execution a subset of the original lanes and
+    /// iterations. Nothing reads memory or other lanes here. One dynamic dword
+    /// at most replaces one live result, even when moving a whole chain.
+    fn sink_branch_words(&mut self) {
+        if !self
+            .blocks
+            .iter()
+            .any(|b| matches!(b.term, Some(Term::CondBr(..))))
+        {
+            return;
+        }
+        let mut incoming = vec![0u8; self.blocks.len()];
+        let mut site = vec![None; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &to in successors(blk.term).iter() {
+                incoming[to] = incoming[to].saturating_add(1);
+            }
+            // Phi uses are on incoming edges. Neither they nor branch
+            // conditions are body uses, so never try to move their definitions.
+            let mut record = |v, block| {
+                if let V::Inst(i) = v {
+                    let s = &mut site[i as usize];
+                    *s = Some(if s.is_none() { block } else { usize::MAX });
+                }
+            };
+            for &id in &blk.phis {
+                for_each_operand(&self.insts[id as usize].op, |v| record(v, usize::MAX));
+            }
+            if let Some(Term::CondBr(v, ..)) = blk.term {
+                record(v, usize::MAX);
+            }
+            for &id in &blk.body {
+                for_each_operand(&self.insts[id as usize].op, |v| record(v, b));
+            }
+        }
+
+        // Defer insertions so block numbering cannot change the result.
+        let mut moves = Vec::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            let Some(Term::CondBr(_, yes, no)) = blk.term else {
+                continue;
+            };
+            let mut arms = [Vec::new(), Vec::new()];
+            for &id in blk.body.iter().rev() {
+                let Some(to) = site[id as usize] else {
+                    continue;
+                };
+                if (to != yes && to != no) || to == 0 || to == b || incoming[to] != 1 {
+                    continue;
+                }
+                let inst = &self.insts[id as usize];
+                let Op::Bin(op, lhs, rhs) = inst.op else {
+                    continue;
+                };
+                if !matches!(self.types[inst.ty.0 as usize], TypeDef::Int(32)) {
+                    continue;
+                }
+                let src = match (op, lhs, rhs) {
+                    (
+                        Bin::And | Bin::Or | Bin::Xor | Bin::Add | Bin::Sub | Bin::Mul,
+                        V::Inst(src),
+                        V::Const(_),
+                    ) => src,
+                    (Bin::Shl | Bin::LShr | Bin::AShr, V::Inst(src), _)
+                        if matches!(self.int_k(rhs), Some((32, 0..=31))) =>
+                    {
+                        src
+                    }
+                    _ => continue,
+                };
+                arms[usize::from(to == no)].push(id);
+                if site[src as usize] == Some(b) {
+                    site[src as usize] = Some(to);
+                }
+            }
+            for (to, mut words) in [yes, no].into_iter().zip(arms) {
+                if !words.is_empty() {
+                    words.reverse();
+                    moves.push((b, to, words));
+                }
+            }
+        }
+        for (from, to, mut words) in moves {
+            let mut next = words.iter().copied().peekable();
+            self.blocks[from]
+                .body
+                .retain(|id| next.next_if_eq(id).is_none());
+            words.append(&mut self.blocks[to].body);
+            self.blocks[to].body = words;
         }
     }
 
@@ -6329,6 +6425,80 @@ mod tests {
             reads,
             writes,
         }
+    }
+
+    #[test]
+    fn sink_only_total_word_ops_on_their_unique_edge() {
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+        } = kit();
+        let (yes, no, join) = (m.new_block(), m.new_block(), m.new_block());
+        let (zero, one, wide) = (m.i32(0), m.i32(1), m.i32(32));
+        let input = m.call(b, reads, vec![one, zero]);
+        let addr = m.bin(b, Bin::Shl, input, one);
+        let tag = m.bin(b, Bin::Or, addr, one);
+        let other = m.bin(b, Bin::Xor, input, one);
+        let shared = m.bin(b, Bin::Sub, input, one);
+        let merged = m.bin(b, Bin::Add, input, one);
+        let far = m.bin(b, Bin::And, input, wide);
+        let div = m.bin(b, Bin::UDiv, one, input);
+        let cond = m.cmp(b, pred::NE, input, zero);
+        m.terminate(b, Term::CondBr(cond, yes, no));
+        m.call(yes, writes, vec![tag, shared]);
+        m.call(yes, writes, vec![input, div]);
+        m.terminate(yes, Term::Br(join));
+        m.call(no, writes, vec![shared, other]);
+        m.terminate(no, Term::Br(join));
+        let i32t = m.int(32);
+        let phi = m.phi(join, i32t);
+        m.set_phi(phi, vec![(merged, yes), (input, no)]);
+        m.call(join, writes, vec![far, phi]);
+        m.terminate(join, Term::Ret);
+        m.optimise(LICM);
+        let body = |block: usize| {
+            m.blocks[block]
+                .body
+                .iter()
+                .copied()
+                .map(V::Inst)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(body(b), [input, shared, merged, far, div, cond]);
+        assert_eq!(body(yes)[..2], [addr, tag]);
+        assert_eq!(body(no)[0], other);
+        m.write();
+    }
+
+    #[test]
+    fn sink_rejects_loop_headers_and_dynamic_shifts() {
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+        } = kit();
+        let (header, end) = (m.new_block(), m.new_block());
+        let (zero, one) = (m.i32(0), m.i32(1));
+        let input = m.call(b, reads, vec![one, zero]);
+        let step = m.bin(b, Bin::Add, input, one);
+        let dynamic = m.bin(b, Bin::Shl, input, input);
+        let cond = m.cmp(b, pred::NE, input, zero);
+        m.terminate(b, Term::CondBr(cond, header, end));
+        m.call(header, writes, vec![step, one]);
+        let next = m.call(header, reads, vec![zero, zero]);
+        let more = m.cmp(header, pred::NE, next, zero);
+        let exit = m.new_block();
+        m.terminate(header, Term::CondBr(more, header, exit));
+        m.call(end, writes, vec![dynamic, one]);
+        m.terminate(end, Term::Ret);
+        m.terminate(exit, Term::Ret);
+        let before = m.blocks[b].body.clone();
+        m.optimise(LICM);
+        assert_eq!(m.blocks[b].body, before);
+        m.write();
     }
 
     fn stores(m: &Module, b: usize) -> Vec<Vec<V>> {
