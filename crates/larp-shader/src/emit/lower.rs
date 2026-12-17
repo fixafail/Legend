@@ -794,6 +794,7 @@ struct Lower<'a> {
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
     wave_base: Option<V>,
+    partial_thread: Option<V>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
     half_outputs: &'a HashMap<u8, (bool, Option<u8>)>,
@@ -5686,6 +5687,7 @@ impl<'a> Lower<'a> {
             guard_depth: 0,
             halves,
             wave_base: None,
+            partial_thread: None,
             flat: None,
             mesh_alloc,
             mesh_counts: None,
@@ -8380,9 +8382,54 @@ impl<'a> Lower<'a> {
         Some(base)
     }
 
+    /// A short wave must not win a full wave's range. Return the logical
+    /// thread id, computed once while every thread is still in the entry.
+    fn partial_thread(&mut self, slot: u32, group: u32) -> V {
+        if let Some(thread) = self.partial_thread {
+            return thread;
+        }
+        let (e, i32t) = (self.s.entry, self.s.t.i32);
+        let lds = self.s.lds();
+        let k = self.s.m.i32(slot);
+        let ptr = self.s.m.element(e, lds, k);
+        let zero = self.s.m.i32(0);
+        // Reserve complete waves from the beginning and partial ones
+        // from the end. Count threads, not arrivals, in two halves of
+        // the same counter. At most 1024 threads can claim either half.
+        self.s.m.atomic(e, Rmw::Xchg, ptr, zero);
+        self.group_sync(e);
+        let yes = self.s.m.bool(true);
+        let rank = self.s.op(e, "wavePrefixOp", Attr::NoUnwind, i32t, 136, &[yes]);
+        let count = self.s.op(e, "waveAllOp", Attr::NoUnwind, i32t, 135, &[yes]);
+        let (width, shift, mask) = (self.s.m.i32(32), self.s.m.i32(16), self.s.m.i32(0xffff));
+        let full = self.s.m.cmp(e, pred::EQ, count, width);
+        let high = self.s.m.bin(e, Bin::Shl, count, shift);
+        let delta = self.s.m.select(e, full, width, high);
+        let first = self.s.m.cmp(e, pred::EQ, rank, zero);
+        let add = self.s.m.select(e, first, delta, zero);
+        let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
+        let prior = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
+        let front = self.s.m.bin(e, Bin::And, prior, mask);
+        let back = self.s.m.bin(e, Bin::LShr, prior, shift);
+        let size = self.s.m.i32(group);
+        let end = self.s.m.bin(e, Bin::Sub, size, back);
+        let start = self.s.m.bin(e, Bin::Sub, end, count);
+        let base = self.s.m.select(e, full, front, start);
+        self.s.flags |= flags::WAVE_OPS;
+        let thread = self.s.m.bin(e, Bin::Add, base, rank);
+        self.partial_thread = Some(thread);
+        thread
+    }
+
     /// The console thread index of this thread in the group: `wave_base` plus the host lane
     /// (host waves of 32), else the wave's first thread index rounded down plus the lane.
     fn console_thread(&mut self) -> V {
+        if let (Some(slot), Some(threads)) = (self.halves, self.s.threads) {
+            let group = threads.iter().product::<u32>();
+            if group > 32 && !group.is_multiple_of(32) {
+                return self.partial_thread(slot, group);
+            }
+        }
         let (e, i32t) = (self.s.entry, self.s.t.i32);
         let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         if let Some(base) = self.wave_base() {
@@ -20594,6 +20641,33 @@ mod meeting_tests {
                 assert!(l.exchange.is_none() || !l.all_lanes(b));
                 assert!(branches_around(l.x.st, &[b]).unwrap().contains(&b));
             });
+        }
+    }
+
+    #[test]
+    fn short_wave_never_claims_a_full_range() {
+        // Exhaust every position of the final partial wave in the atomic
+        // order. Full waves have identical claims and are interchangeable.
+        for group in 33u32..=1024 {
+            let (full, tail) = (group / 32, group % 32);
+            if tail == 0 {
+                continue;
+            }
+            for first_short in 0..=full {
+                let mut ids = vec![false; group as usize];
+                let mut state = 0u32;
+                for wave in 0..=full {
+                    let count = if wave == first_short { tail } else { 32 };
+                    let prior = state;
+                    state += if count == 32 { count } else { count << 16 };
+                    let base = if count == 32 { prior & 0xffff } else { group - (prior >> 16) - count };
+                    assert_eq!(base % 32, 0);
+                    for id in base..base + count {
+                        assert!(!std::mem::replace(&mut ids[id as usize], true));
+                    }
+                }
+                assert!(ids.into_iter().all(|assigned| assigned));
+            }
         }
     }
 

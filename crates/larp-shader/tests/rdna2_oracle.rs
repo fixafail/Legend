@@ -328,3 +328,22 @@ fn raw_lane_moves_in_whole_wave_sections() {
         }
     }
 }
+
+/// The thread id addresses both the input and the result, so missing
+/// threads leave holes. Each lane writes a nonzero, distinct value.
+#[test]
+fn partial_wave_threads_cover_the_output() {
+    for lanes in [33, 36, 48, 63, 64] {
+        let case = OracleCase {
+            name: "partial_group", wave64: true, lanes,
+            output_dwords: 2, uniforms: [0; 4],
+            lane_inputs: (0..lanes).map(|i| [3 + 17 * i, 0, 0, 0]).collect(),
+            body: vec![v_readfirstlane_b32(6, 1), v_mov_b32(8, vgpr(1)), v_mov_b32(9, sgpr(6))],
+        };
+        let report = run_differential(&case).unwrap_or_else(|e| panic!("lanes {lanes}: {e}"));
+        assert!(report.gpu_executed || report.is_warp);
+        for (i, out) in report.outputs.iter().enumerate() {
+            assert_eq!(out[..2], [3 + 17 * i as u32, 3]);
+        }
+    }
+}

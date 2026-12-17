@@ -1819,6 +1819,23 @@ pub(super) mod gpu {
         assert_eq!(widened, 1);
     }
 
+    #[test]
+    fn partial_split_assigns_every_thread_once() {
+        for threads in [[6, 6, 1], [8, 6, 1], [48, 1, 1], [64, 1, 1], [8, 14, 1]] {
+            let group = threads.iter().product::<u32>();
+            let body = [0x7e0c_0500, vop1(1, 0, sgpr(6))]; // readfirstlane s6, v0
+            let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+            let (shader, ops) = super::super::shader::recording(|| {
+                build_cs_with(&body, false, threads, true, true)
+            });
+            lower::TEST_HOST_WAVE32.set(was);
+            validate_dxil(&shader.dxil, "partial split group");
+            for op in ["waveAllOp", "wavePrefixOp"] {
+                assert_eq!(ops.iter().filter(|name| *name == op).count(), usize::from(!group.is_multiple_of(32)), "{group} {ops:?}");
+            }
+        }
+    }
+
     /// Lane 32 must see the lower half's first active thread. Check a
     /// nonzero first index too, so no missing store can pass as lane 0.
     #[test]
