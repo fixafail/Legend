@@ -2796,6 +2796,43 @@ pub(super) mod gpu {
         }
     }
 
+    /// Store the scalar iteration to disjoint halves of view 0 through one
+    /// table descriptor. View 1 and every byte outside the stores stay zero.
+    #[test]
+    fn loop_header_table_word_addresses_the_same_view_on_gpu() {
+        let body = [
+            0x1A << 25 | 1 << 17 | (128 + 2), // v_lshlrev_b32 v1, 2, v0
+            s_mov_b32(13, 128),
+            0x8000_0000 | 13 << 16 | 129 << 8 | 13, // s_add_u32 s13, s13, 1
+            vop1(1, 2, sgpr(13)),
+            0x38 << 26 | 0x1C << 18 | 1 << 12, // buffer_store_dword v2, v1, s[8:11], 0 offen
+            0x80 << 24 | (8 >> 2) << 16 | 2 << 8 | 1,
+            0x25 << 25 | 1 << 17 | 1 << 9 | (128 + 64), // v_add_nc_u32 v1, 64, v1
+            0x25 << 25 | 1 << 17 | 1 << 9 | (128 + 64),
+            0xBF06_0000 | 130 << 8 | 13, // s_cmp_eq_u32 s13, 2
+            0xBF84_FFF8, // s_cbranch_scc0 to s_add_u32
+        ];
+        let shader = build_two_view_cs(&body);
+        let gbv = std::env::var_os("LARP_TEST_GBV").is_some();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = match checked_device(false) {
+            Ok(host) => host,
+            Err(e) if gbv => panic!("missing debug device: {e}"),
+            Err(_) => return,
+        };
+        clear_debug_messages(&host);
+        let got = run_two_views(&host, &shader).expect("two-view loop readback");
+        let mut expected = [0; 128];
+        expected[..32].fill(1);
+        expected[32..64].fill(2);
+        assert_eq!(got, expected);
+        if gbv {
+            for (severity, message) in debug_messages(&host).expect("info queue") {
+                assert!(severity > 2, "loop readback: {message}");
+            }
+        }
+    }
+
     /// Lanes 0..7 of a wave of 32 load the table's second descriptor in a region the others
     /// skip (`s_and_saveexec` of `v_cmp_gt_u32 8, v0`, `s_cbranch_execz`), and after the join
     /// every lane stores 1 at byte `4 * (lane + 1)` through `s[8:11]`. On the console the

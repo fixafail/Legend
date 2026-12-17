@@ -33,7 +33,8 @@
 //!   own tables (the lists of view slots, the views' shifts and strides).
 //!   The handles and bounds made from a slot so read are then one value
 //!   for [`REUSE`]. A read whose first place is inside a branch or a loop
-//!   stays there. Not by the view's kind alone: a program can hold a
+//!   stays there during FIXED. LICM separately checks loop headers.
+//!   Not by the view's kind alone: a program can hold a
 //!   writable view of memory its read-only views lie in (one of the whole
 //!   graphics heap, where its constants are).
 //!
@@ -72,7 +73,7 @@ pub const INT_RANGE: u32 = 256;
 pub const GUARDS: u32 = 512;
 /// Bit-exact integer idioms (`Ubfe`/`Ibfe`, `countbits`/`mbcnt`) and select-tree simplification.
 pub const IDIOMS: u32 = 1024;
-/// Conservative loop-invariant code motion for pure, non-trapping ops with a live-in VGPR budget.
+/// Loop-invariant code motion with a live-in budget. FIXED also permits immutable header words.
 pub const LICM: u32 = 2048;
 /// Not a pass over the module: the lowering of a first-lane read in a
 /// wave64 program run as two host waves skips the exchange that asks which
@@ -705,7 +706,7 @@ impl Module {
                     changed |= self.coalesce_raw_loads(effects);
                 }
                 if passes & LICM != 0 {
-                    changed |= self.hoist_loop_invariant(effects);
+                    changed |= self.hoist_loop_invariant(effects, passes & FIXED != 0);
                 }
                 let mut reached = None;
                 if passes & FOLD != 0 {
@@ -1409,12 +1410,47 @@ impl Module {
         }
     }
 
+    /// A single immutable host word can replace its byte offset as a loop
+    /// live-in. Demand a dedicated i32 offset, a single payload use (never
+    /// residency status), and a singleton root SRV. An arbitrary read-only
+    /// view can alias memory written via a different descriptor.
+    fn invariant_table_word(&self, id: u32, next: Option<u32>, uses: &[u32], ff: &FixedFuncs) -> bool {
+        let Op::Call(f, args) = &self.insts[id as usize].op else { return false };
+        let [op, handle, V::Inst(addr), V::Const(off), lanes, align] = args[..] else {
+            return false;
+        };
+        if self.funcs[*f as usize].name != "dx.op.rawBufferLoad.i32"
+            || self.int_k(op) != Some((32, 139))
+            || self.int_k(lanes) != Some((8, 1))
+            || self.int_k(align) != Some((32, 4))
+            || !matches!(self.consts[off as usize].1, Const::Undef)
+            || uses[addr as usize] != 1
+            || uses[id as usize] != 1
+            || !next.is_some_and(|i| matches!(self.insts[i as usize].op, Op::Extract(V::Inst(r), 0) if r == id))
+            || !matches!(self.insts[addr as usize].op, Op::Bin(Bin::Shl, _, k) if self.int_k(k) == Some((32, 2)))
+            || self.coalesce_handle_kind(handle, ff, None) != Some(CoalesceHandle::HostTable)
+        {
+            return false;
+        }
+        let V::Inst(h) = handle else { return false };
+        let Op::Call(_, annotation) = &self.insts[h as usize].op else { return false };
+        let Some(V::Inst(source)) = annotation.get(1) else { return false };
+        let Op::Call(_, made) = &self.insts[*source as usize].op else { return false };
+        let [_, V::Const(binding), V::Const(index), non_uniform] = made[..] else {
+            return false;
+        };
+        matches!(&self.consts[binding as usize].1, Const::Aggregate(fields)
+            if matches!(fields.as_slice(), [lo, hi, _, _] if *lo == index && *hi == index))
+            && self.int_k(non_uniform) == Some((1, 0))
+    }
+
     /// [`LICM`]: conservatively hoists pure, non-trapping, loop-invariant
     /// instructions out of reducible natural loops into their single
     /// unconditional preheader, with a live-in VGPR-pressure cap.
     ///
     /// Safety guarantees:
-    /// - Only `Effect::Pure`, non-trapping ops (never memory loads/stores,
+    /// - Pure, non-trapping ops plus a single-use host word in a loop header
+    ///   when FIXED is enabled (never other memory loads/stores,
     ///   `Effect::Lanes` wave/quad ops, quad derivatives 83..=86, barriers,
     ///   unknown-divisor integer divisions, or non-uniform heap handles).
     /// - Only blocks dominating every back-edge latch of the loop (never
@@ -1424,7 +1460,7 @@ impl Module {
     /// - Enforces [`MAX_LOOP_LIVE_INS`] on distinct non-free SSA values live-in
     ///   to the loop (while always permitting net-delta `<= 0` chains and
     ///   zero-VGPR bitcasts/uniform handles), keeping the pass 100% idempotent.
-    fn hoist_loop_invariant(&mut self, effects: &[Effect]) -> bool {
+    fn hoist_loop_invariant(&mut self, effects: &[Effect], fixed: bool) -> bool {
         let n = self.blocks.len();
         if n < 2 {
             return false;
@@ -1447,6 +1483,7 @@ impl Module {
             return false;
         }
 
+        let tables = fixed.then(|| self.fixed_funcs());
         let call_kinds: Vec<HoistCallKind> = self
             .funcs
             .iter()
@@ -1607,9 +1644,18 @@ impl Module {
                     }
                     let body = std::mem::take(&mut self.blocks[b].body);
                     let mut keep = Vec::with_capacity(body.len());
-                    for id in body {
+                    // A latch dominator can still be bypassed on an early
+                    // exit. A header after an unconditional preheader cannot.
+                    let mut words = tables.as_ref().filter(|_| in_header);
+                    for (pos, &id) in body.iter().enumerate() {
+                        if self.class(effects, id) == Effect::Writes {
+                            words = None;
+                        }
                         if total_uses[id as usize] == 0
-                            || !self.is_hoistable_pure(effects, &call_kinds, id, in_header)
+                            || !(self.is_hoistable_pure(effects, &call_kinds, id, in_header)
+                                || words.is_some_and(|ff| {
+                                    self.invariant_table_word(id, body.get(pos + 1).copied(), &total_uses, ff)
+                                }))
                         {
                             keep.push(id);
                             continue;
@@ -10177,6 +10223,71 @@ mod tests {
                 "select with undef arm must NOT be rewritten"
             );
             k.m.write();
+        }
+    }
+
+    #[test]
+    fn licm_moves_only_unconditional_scalar_host_words_with_a_dead_address() {
+        // The loop can leave immediately. The body dominates its latch but
+        // does not execute on that exit. Its load must stay conditional.
+        for (slot, class, mask, reuse, conditional, expected) in [
+            (SLOT_TABLES, 0, 1, false, false, true),
+            (SLOT_SHIFTS, 0, 1, false, false, true),
+            (SLOT_STRIDES, 0, 1, false, false, true),
+            (SLOT_MEMORY, 0, 1, false, false, false),
+            (SLOT_TABLES, 1, 1, false, false, false),
+            (SLOT_TABLES, 0, 3, false, false, false),
+            (SLOT_TABLES, 0, 1, true, false, false),
+            (SLOT_TABLES, 0, 1, false, true, false),
+        ] {
+            let Kit { mut m, b, reads, writes } = kit();
+            let (i1t, i8t, i32t) = (m.int(1), m.int(8), m.int(32));
+            let bind = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+            let props = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+            let ptr = m.ptr(i8t);
+            let ht = m.named_struct("dx.types.Handle", vec![ptr]);
+            let rt = m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+            let f = m.func_ty(ht, vec![i32t, bind, i32t, i1t]);
+            m.ptr(f);
+            let make = m.function("dx.op.createHandleFromBinding", f, Some(Attr::ReadNone), false);
+            let f = m.func_ty(ht, vec![i32t, ht, props]);
+            m.ptr(f);
+            let ann = m.function("dx.op.annotateHandle", f, Some(Attr::ReadNone), false);
+            let f = m.func_ty(rt, vec![i32t, ht, i32t, i32t, i8t, i32t]);
+            m.ptr(f);
+            let read = m.function("dx.op.rawBufferLoad.i32", f, Some(Attr::ReadOnly), false);
+            let (z, two, four, raw) = (m.i32(0), m.i32(2), m.i32(4), m.i32(11));
+            let (s, space, kind) = (m.i32(u32::from(slot)), m.i32(ROOT_CBV_SPACE), m.i8(class));
+            let binding = m.aggregate(bind, &[s, s, space, kind]);
+            let properties = m.aggregate(props, &[raw, z]);
+            let (op, uniform) = (m.i32(217), m.bool(false));
+            let h = m.call(b, make, vec![op, binding, s, uniform]);
+            let op = m.i32(216);
+            let h = m.call(b, ann, vec![op, h, properties]);
+            let base = m.call(b, reads, vec![z, z]);
+            let addr = m.bin(b, Bin::Shl, base, two);
+            let (header, body, exit) = (m.new_block(), m.new_block(), m.new_block());
+            m.terminate(b, Term::Br(header));
+            let count = m.phi(header, i32t);
+            let keep = m.cmp(header, pred::IULT, count, base);
+            let site = if conditional { body } else { header };
+            let (op, undef, lanes) = (m.i32(139), m.undef(i32t), m.i8(mask));
+            let r = m.call(site, read, vec![op, h, addr, undef, lanes, four]);
+            let value = m.extract(site, r, 0);
+            m.terminate(header, Term::CondBr(keep, body, exit));
+            m.call(body, writes, vec![value, if reuse { addr } else { count }]);
+            let next = m.bin(body, Bin::Add, count, four);
+            m.terminate(body, Term::Br(header));
+            m.set_phi(count, vec![(z, b), (next, body)]);
+            m.terminate(exit, Term::Ret);
+            m.optimise(LICM);
+            let V::Inst(i) = r else { unreachable!() };
+            assert!(m.blocks[site].body.contains(&i));
+            m.optimise(LICM | FIXED);
+            for v in [r, value] {
+                let V::Inst(i) = v else { unreachable!() };
+                assert!(m.blocks[if expected { b } else { site }].body.contains(&i));
+            }
         }
     }
 
