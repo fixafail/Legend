@@ -3115,7 +3115,7 @@ pub(super) mod gpu {
         let sopc = |op: u32, src0: u8, src1: u8| -> u32 {
             0xBF00_0000 | (op << 16) | (u32::from(src1) << 8) | u32::from(src0)
         };
-        let lower_mesh = |verts_sgpr: u8, prims_sgpr: u8| -> (lower::Lowered, Vec<String>) {
+        let lower_mesh = |verts_sgpr: u8, prims_sgpr: u8, unconditional: bool| -> (lower::Lowered, Vec<String>) {
             let words: &[u32] = &[
                 // BB0 (idom, uniform across all 128 threads):
                 // s_lshr_b32 s10, s3 (MergedWaveInfo), 24
@@ -3146,9 +3146,26 @@ pub(super) mod gpu {
                 0x0101_0101,
                 S_ENDPGM,
             ];
+            let words = if unconditional {
+                let mut whole = words[3..7].to_vec(); // unconditional GS_ALLOC_REQ
+                whole.extend([
+                    0xd765_0000, 193 | (128 << 9), // mbcnt_lo
+                    0xd766_0000, 193 | (256 << 9), // mbcnt_hi
+                    0x3404_0082, // v2 = 4 * lane
+                    0xd834_0000, 0x0000_0002, // LDS[v2] = v0
+                    0xbf8a_0000, // s_barrier
+                    0x3a04_04ff, 128, // v2 ^= 32 * 4
+                    0xd8d8_0000, 0x0100_0002, // v1 = LDS[v2] from the other half
+                    vop1(1, 0, 128),
+                ]);
+                whole.extend_from_slice(&words[9..]); // exports
+                whole
+            } else {
+                words.to_vec()
+            };
             let native = NativeProgram {
                 stage: HwStage::Ms,
-                wave64: false,
+                wave64: unconditional,
                 vgprs: 4,
                 layout: vec![RootParam {
                     root: RootType::Constants,
@@ -3162,11 +3179,11 @@ pub(super) mod gpu {
                 io: StageIo::Ms(crate::native::MeshIo {
                     outputs: Vec::new(),
                     clip_cntl: 0,
-                    threads: 128,
+                    threads: if unconditional { 64 } else { 128 },
                     max_vertices: 128,
                     max_primitives: 128,
                     topology: 2,
-                    lds_bytes: 0,
+                    lds_bytes: if unconditional { 256 } else { 0 },
                 }),
                 code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
             };
@@ -3202,8 +3219,13 @@ pub(super) mod gpu {
             })
         };
 
+        // An unconditional request does not replace the following LDS fence.
+        let (whole, ops) = lower_mesh(8, 9, true);
+        validate_dxil(&whole.dxil, "all-lane mesh alloc and LDS barrier");
+        assert_eq!(ops.iter().filter(|op| *op == "barrier").count(), 1);
+
         // 1. Uniform user-data counts (s8, s9): M1 activates -> deferred dynamic SetMeshOutputCounts!
-        let (dyn_mesh, dyn_ops) = lower_mesh(8, 9);
+        let (dyn_mesh, dyn_ops) = lower_mesh(8, 9, false);
         validate_dxil(&dyn_mesh.dxil, "M1 dynamic deferred mesh shader must pass DXIL validator");
         let cbuf_pos = dyn_ops
             .iter()
@@ -3236,7 +3258,7 @@ pub(super) mod gpu {
         );
 
         // 2. Non-uniform count (`s3` MergedWaveInfo): M1 MUST reject and fall back to static prologue!
-        let (fb_mesh, fb_ops) = lower_mesh(3, 9);
+        let (fb_mesh, fb_ops) = lower_mesh(3, 9, false);
         validate_dxil(&fb_mesh.dxil, "M1 fallback mesh shader must pass DXIL validator");
         let fb_counts = fb_ops
             .iter()

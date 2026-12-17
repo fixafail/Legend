@@ -5572,11 +5572,17 @@ impl<'a> Lower<'a> {
                 max_primitives: ms.max_primitives,
                 topology: ms.topology,
             });
-            // Barriers order the lanes' LDS accesses; the console's
-            // allocation request needs them too, but the host does not. One
-            // lane sends that request, and what it dominates (the path for
-            // counts out of range) runs in that lane alone, so its barrier
-            // would hang the host.
+            // The request can be sent by thread zero OR by the whole
+            // group. Preserve an LDS fence every thread reaches once.
+            // Count even scalar branches here: a merged wave id may
+            // differ within the group. A loop needs a separate proof.
+            let straight = ms.lds_bytes != 0 && x.st.exits.iter().enumerate().all(|(b, e)| match *e {
+                LaneExit::End => true,
+                LaneExit::Jump(t) => t > b,
+                LaneExit::Branch { taken, not_taken, .. } => taken > b && not_taken > b,
+                LaneExit::Indirect => false,
+            });
+            let regions = straight.then(|| branch_regions(x.st, true)).flatten();
             let order = crate::ir::reverse_postorder(&p.blocks);
             let mut index = vec![usize::MAX; p.blocks.len()];
             for (n, &b) in order.iter().enumerate() {
@@ -5602,7 +5608,8 @@ impl<'a> Lower<'a> {
                     }
                     d = idom[d];
                 };
-                if ms.lds_bytes == 0 || dominated {
+                let mandatory = regions.as_ref().is_some_and(|rs| rs.iter().all(|(_, r)| !r[b]));
+                if ms.lds_bytes == 0 || (dominated && !mandatory) {
                     no_barrier.insert(b);
                 }
             }
