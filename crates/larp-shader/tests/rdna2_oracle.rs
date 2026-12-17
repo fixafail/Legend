@@ -662,3 +662,41 @@ fn inline_binary64_constants_keep_both_words() {
         }
     }
 }
+
+#[test]
+fn legacy_products_and_proven_median_operands_keep_their_bits() {
+    use rdna2_oracle::asm::{SRC_LITERAL, vop1, vop2, vop3a};
+
+    // v5 and v6 are finite unsigned conversions. v7 is also finite and
+    // cannot be -0. v2 has no such guarantee.
+    let mut body = vec![
+        vop1(0x06, 5, vgpr(1)),
+        vop1(0x06, 6, vgpr(4)),
+        v_mul_f32(7, vgpr(5), 6),
+        vop2(0x07, 8, vgpr(5), 7),
+    ];
+    body.extend(vop3a(0x157, 9, vgpr(2), vgpr(5), vgpr(6)));
+    body.extend(vop3a(0x157, 10, vgpr(5), vgpr(6), vgpr(7)));
+    body.extend([v_mul_f32(12, SRC_LITERAL, 5), (1.0f32 / 1024.0).to_bits(), vop1(0x20, 11, vgpr(12))]);
+    let cases = [
+        [0, 0x7fc0_0001, 0, 1],
+        [3, 0xff80_0000, 0, 0],
+        [7, 0x7f80_0000, 0, 3],
+        [9, 0x8000_0000, 0, 23],
+        [65, 0x0000_0001, 0, 64],
+        [1025, 0x8000_0001, 0, 123],
+        [u32::MAX, 0x7f80_0001, 0, 32767],
+        [12345, 0x4000_0000, 0, 1],
+    ];
+    for lanes in [32, 64] {
+        let case = OracleCase {
+            name: "finite_legacy_med3_fract", wave64: lanes == 64, lanes,
+            output_dwords: 4, uniforms: [0; 4],
+            lane_inputs: cases.into_iter().cycle().take(lanes as usize).collect(),
+            body: body.clone(),
+        };
+        let report = run_differential(&case).unwrap_or_else(|e| panic!("wave{lanes}: {e}"));
+        assert!(report.gpu_executed || report.is_warp);
+        eprintln!("wave{lanes} {} GPU={}", report.adapter_name, report.gpu_executed);
+    }
+}

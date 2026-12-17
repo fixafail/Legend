@@ -3135,7 +3135,8 @@ impl Module {
                         && (z_arg == ma || z_arg == mb)
                     {
                         // Half-finite legacy_mul: `select(fcmp oeq z_arg, 0.0, 0.0, fmul(ma, mb))`.
-                        if self.is_provably_nonzero_finite_f32(z_arg) {
+                        // A flushed subnormal also squares to +0 under RTNE.
+                        if ma == mb || self.is_provably_nonzero_finite_f32(z_arg) {
                             return Some(f);
                         }
                         let fin_a = self.is_provably_finite_f32(ma, 6);
@@ -3154,6 +3155,9 @@ impl Module {
                         && ((z1 == ma && z2 == mb) || (z1 == mb && z2 == ma))
                     {
                         // Full legacy_mul: `select(or(fcmp oeq a, 0.0, fcmp oeq b, 0.0), 0.0, fmul(a, b))`.
+                        if ma == mb {
+                            return Some(f);
+                        }
                         let nz_a = self.is_provably_nonzero_finite_f32(ma);
                         let nz_b = self.is_provably_nonzero_finite_f32(mb);
                         if nz_a && nz_b {
@@ -8554,6 +8558,37 @@ mod tests {
             "select with non-dominating c_late must remain Select"
         );
         k3.m.write();
+    }
+
+    #[test]
+    fn legacy_classes_include_both_zero_signs_and_do_not_assume_loop_inputs() {
+        let Kit { mut m, b, reads, .. } = kit();
+        let f = m.float();
+        let zero = m.f32(0);
+        let minus = m.f32(1 << 31);
+        let one = m.f32(1f32.to_bits());
+        let index = m.i32(0);
+        let bits = m.call(b, reads, vec![index, index]);
+        let x = m.cast(b, Cast::Bitcast, bits, f);
+        let square = m.bin(b, Bin::Mul, x, x);
+        assert!(m.is_provably_nonneg_f32(square, 6));
+        assert!(!m.is_provably_finite_f32(square, 6));
+        let p = m.phi(b, f);
+        m.set_phi(p, vec![(zero, 1), (one, 2)]);
+        assert!(m.is_provably_nonneg_f32(p, 6));
+        assert!(!m.is_provably_nonzero_finite_f32(p));
+        m.set_phi(p, vec![(minus, 1), (one, 2)]);
+        assert!(!m.is_provably_nonneg_f32(p, 6));
+        m.set_phi(p, vec![(one, 1), (p, 2)]);
+        assert!(!m.is_provably_nonneg_f32(p, 6));
+        assert!(!m.is_provably_nonzero_finite_f32(p));
+        let sub = m.f32(1);
+        m.set_phi(p, vec![(one, 1), (sub, 2)]);
+        assert!(!m.is_provably_nonzero_finite_f32(p));
+        let neg = m.f32((-2f32).to_bits());
+        m.set_phi(p, vec![(one, 1), (neg, 2)]);
+        assert!(m.is_provably_nonzero_finite_f32(p));
+        assert!(!m.is_provably_nonneg_f32(p, 6));
     }
 
     /// The legacy-multiply selects keep their compares for finite factors of unknown

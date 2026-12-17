@@ -299,6 +299,50 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
 }
 
+/// Possible f32 classes. Each sign has a zero, subnormal, normal, infinity,
+/// quiet NaN and signalling NaN bit. Keep subnormals separate: a compare
+/// may flush them even when the raw payload is nonzero.
+#[derive(Clone, Copy)]
+struct FpClasses(u16);
+
+impl FpClasses {
+    const ZERO: u16 = 1;
+    const SUB: u16 = 2;
+    const NORMAL: u16 = 4;
+    const INF: u16 = 8;
+    const QNAN: u16 = 16;
+    const SNAN: u16 = 32;
+    const POS: u16 = 63;
+    const ALL: Self = Self(Self::POS | Self::POS << 6);
+    const NAN: u16 = Self::both(Self::QNAN | Self::SNAN);
+    const NONNEG: Self = Self(Self::ZERO | Self::SUB | Self::NORMAL | Self::INF | Self::NAN);
+
+    const fn both(bits: u16) -> u16 {
+        bits | bits << 6
+    }
+
+    fn exact(k: f32) -> Self {
+        use std::num::FpCategory;
+        let bit = match k.classify() {
+            FpCategory::Zero => Self::ZERO,
+            FpCategory::Subnormal => Self::SUB,
+            FpCategory::Normal => Self::NORMAL,
+            FpCategory::Infinite => Self::INF,
+            FpCategory::Nan if k.to_bits() & (1 << 22) != 0 => Self::QNAN,
+            FpCategory::Nan => Self::SNAN,
+        };
+        Self(if k.is_sign_negative() { bit << 6 } else { bit })
+    }
+
+    fn nonnegative(self) -> bool {
+        self.0 & !Self::NONNEG.0 == 0
+    }
+
+    fn normal(self) -> bool {
+        self.0 & !Self::both(Self::NORMAL) == 0
+    }
+}
+
 impl Module {
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
@@ -738,7 +782,7 @@ impl Module {
     /// Whether `v` is a provably finite, non-zero, normal `f32` value (never 0,
     /// subnormal, Inf, or NaN).
     pub fn is_provably_nonzero_finite_f32(&self, v: V) -> bool {
-        if self.is_provably_nonzero_finite_f32_rec(v, 4) {
+        if self.is_provably_nonzero_finite_f32_rec(v, 4) || self.fp_classes(v, 6, &mut 48).normal() {
             return true;
         }
         let mut min_vis = Vec::new();
@@ -1484,31 +1528,69 @@ impl Module {
         self.max_abs_f32(v, depth, &mut visiting).is_some()
     }
 
-    /// Whether `v` (an `f32` value) is provably non-negative with positive sign bit
-    /// (never `-0.0` or negative).
-    pub fn is_provably_nonneg_f32(&self, v: V, depth: u32) -> bool {
+    /// Signs and classes complement the existing magnitude bounds. In
+    /// particular a lower bound of 0.0 does not exclude a negative zero.
+    /// The depth and visit limits make a cyclic phi or a large DAG safe.
+    fn fp_classes(&self, v: V, depth: u32, budget: &mut u32) -> FpClasses {
+        use FpClasses as C;
         if let Some(k) = self.float_k(v) {
-            return !k.is_nan() && k.is_sign_positive();
+            return C::exact(k);
         }
-        if depth == 0 {
-            return false;
+        let V::Inst(i) = v else { return C::ALL };
+        let inst = &self.insts[i as usize];
+        if depth == 0 || *budget == 0 || self.types[inst.ty.0 as usize] != TypeDef::Float {
+            return C::ALL;
         }
-        let V::Inst(idx) = v else {
-            return false;
-        };
-        let next = depth - 1;
-        match &self.insts[idx as usize].op {
-            Op::Cast(Cast::UiToFp, _) => true,
-            Op::Select(_, x, y) => {
-                self.is_provably_nonneg_f32(*x, next) && self.is_provably_nonneg_f32(*y, next)
+        *budget -= 1;
+        let mut of = |x| self.fp_classes(x, depth - 1, budget);
+        match &inst.op {
+            Op::Cast(Cast::UiToFp, x) if matches!(self.types[self.type_of(*x).0 as usize], TypeDef::Int(1..=64)) => {
+                C(C::ZERO | C::NORMAL)
             }
-            Op::Call(f, args) => {
-                self.funcs[*f as usize].name == "dx.op.unary.f32"
-                    && args.len() == 2
-                    && self.int_value(args[0]) == Some(6) // FAbs clears sign bit
+            Op::Cast(Cast::SiToFp, x) if matches!(self.types[self.type_of(*x).0 as usize], TypeDef::Int(1..=64)) => {
+                C(C::ZERO | C::both(C::NORMAL))
             }
-            _ => false,
+            Op::Select(_, a, b) => C(of(*a).0 | of(*b).0),
+            Op::Phi(inc) if !inc.is_empty() && inc.len() <= 16 => {
+                let mut bits = 0;
+                for &(x, _) in inc {
+                    bits |= of(x).0;
+                    if bits == C::ALL.0 {
+                        break;
+                    }
+                }
+                C(bits)
+            }
+            Op::Bin(Bin::Mul, a, b) if a == b => C::NONNEG,
+            Op::Bin(Bin::Add | Bin::Mul, a, b) if of(*a).nonnegative() && of(*b).nonnegative() => {
+                C::NONNEG
+            }
+            Op::Call(f, args) => match (self.funcs[*f as usize].name.as_str(), args.as_slice()) {
+                ("dx.op.unary.f32", [op, x]) => match self.int_value(*op) {
+                    Some(6) => {
+                        let bits = of(*x).0;
+                        let positive = (bits | bits >> 6) & C::POS;
+                        C(if positive & C::SNAN != 0 { positive | C::QNAN } else { positive })
+                    }
+                    // Saturate and Frc need not clear a negative zero.
+                    Some(21) => C::NONNEG,
+                    Some(24) if of(*x).nonnegative() => C::NONNEG,
+                    _ => C::ALL,
+                },
+                ("dx.op.binary.f32", [op, a, b]) if self.int_value(*op) == Some(35)
+                    && [*a, *b].into_iter().any(|x| {
+                        self.float_k(x).is_some_and(|k| k >= f32::MIN_POSITIVE)
+                    }) => C(C::NORMAL | C::INF | C::NAN),
+                _ => C::ALL,
+            },
+            _ => C::ALL,
         }
+    }
+
+    /// No negative number or negative zero. A NaN is still possible,
+    /// so legacy products separately require finite operands.
+    pub fn is_provably_nonneg_f32(&self, v: V, depth: u32) -> bool {
+        self.fp_classes(v, depth, &mut 48).nonnegative()
     }
 
     #[cfg(all(test, windows))]

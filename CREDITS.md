@@ -269,3 +269,8 @@ places explicit TGSM rendezvous outside lane-varying regions.
 Explicit-level gather address and mip handling builds on
 larpcity/larp #171 (Logan, b824b0d2, GPL-3.0-or-later).
 Legend also supports Texture2DArray and tests all four taps.
+
+[fixafail/Razor 6305ef3](https://github.com/fixafail/Razor/commit/6305ef31c762d2625432993be8a18a2b9e1d10c8)
+(GPL-3.0-or-later) informed the finite median and fractional-part tests
+and legacy square folding. Legend uses its own bounded sign and class
+analysis and keeps the intermediate underflow bounds.

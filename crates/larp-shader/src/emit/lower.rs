@@ -8332,12 +8332,23 @@ impl<'a> Lower<'a> {
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
         let median = self.binary(35, lo, t);
+        // Keep the original minimum for every possible NaN. Only omit
+        // predicates whose result is statically false, including +/-Inf.
+        let mut any = None;
+        for x in [a, b, third] {
+            if self.s.m.float_k(x).is_some_and(|k| !k.is_nan())
+                || self.s.m.is_provably_finite_f32(x, 6)
+            {
+                continue;
+            }
+            let test = self.is_nan_f32(x);
+            any = Some(match any {
+                None => test,
+                Some(prev) => self.s.m.bin(c, Bin::Or, prev, test),
+            });
+        }
+        let Some(nan) = any else { return median };
         let least = self.binary(36, lo, third);
-        let nan_a = self.is_nan_f32(a);
-        let nan_b = self.is_nan_f32(b);
-        let nan_3 = self.is_nan_f32(third);
-        let nan_ab = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
-        let nan = self.s.m.bin(c, Bin::Or, nan_ab, nan_3);
         self.s.m.select(c, nan, least, median)
     }
 
@@ -8350,6 +8361,14 @@ impl<'a> Lower<'a> {
     fn fract(&mut self, a: V, threshold: f32, below_one: f32) -> V {
         let c = self.cur;
         let r = self.unary(22, a);
+        // For finite nonnegative f32 the fractional part is exact and
+        // strictly below one. Keep the guard for narrower thresholds.
+        if threshold == 1.0
+            && self.s.m.is_provably_finite_f32(a, 6)
+            && self.s.m.min_val_f32(a, 6, &mut Vec::new()).is_some_and(|lo| lo >= 0.0)
+        {
+            return r;
+        }
         let limit = self.s.m.f32(threshold.to_bits());
         let k = self.s.m.f32(below_one.to_bits());
         let over = self.s.m.cmp(c, pred::OGE, r, limit);
