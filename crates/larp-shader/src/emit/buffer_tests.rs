@@ -1074,6 +1074,56 @@ pub(super) mod gpu {
     }
 
     #[test]
+    fn paired_lds_tickets_agree_across_two_distinct_counters() {
+        let body = [
+            0xbe86_047e, 0x7da4_0080, // save EXEC, select lane 0
+            0xd838_0100, 0x0001_0104, // initialize both counters from v1
+            0xbefe_0406, // all 64 lanes
+            0xd880_0000, 0x0500_0204, // ticket v5 from counter 0
+            0xd880_0004, 0x0600_0204, // ticket v6 from counter 1
+            0xbf8c_0000,
+            0x7da4_0103, // select the ID in v3
+            0x3a00_0d05, // xor v0, v5, v6
+            0x3a00_0101, // xor v0, v1, v0 (nonzero sentinel on success)
+        ];
+        let shader = {
+            let _lock = VIEW_LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
+            let mut native = cs_native(&body, false, [64, 1, 1], true, None);
+            let StageIo::Cs(ref mut io) = native.io else { unreachable!() };
+            io.rsrc2 |= 1 << 15;
+            lower::with_lane_pairs(|| finish_cs(native, false, |l| assert_eq!(l.wave_size, Some(32))))
+        };
+        let cases: Vec<_> = (0..64)
+            .flat_map(|lane| [[0xa100 + lane, 1, lane, 0], [u32::MAX - lane, 3, lane, 0]])
+            .collect();
+        run_cases(&shader, &cases, |label, c, got| assert_eq!(got, c[0], "{label} {c:?}"));
+    }
+
+    #[test]
+    fn one_wave_pair_orders_returning_lds_counters() {
+        let body = [
+            0xbe86_047e, 0x7da4_0080, // save EXEC, select lane 0
+            0xd834_0000, 0x0000_0104, // LDS[0] = v1
+            0xbefe_0406, 0x7da4_00a0, // restore, select lane 32
+            0xd880_0000, 0x0500_0204, // v5 = atomic_add(LDS[0], v2)
+            0xbefe_0406, 0x7da4_0080, // restore, select lane 0
+            0xd880_0000, 0x0000_0304, // v0 = atomic_add(LDS[0], v3)
+            0xbf8c_0000,
+        ];
+        let shader = {
+            let _lock = VIEW_LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
+            let mut native = cs_native(&body, false, [64, 1, 1], true, None);
+            let StageIo::Cs(ref mut io) = native.io else { unreachable!() };
+            io.rsrc2 |= 1 << 15;
+            lower::with_lane_pairs(|| finish_cs(native, false, |l| assert_eq!(l.wave_size, Some(32))))
+        };
+        let cases = [[1, 7, 3, 0], [u32::MAX, 1, 7, 0], [0xbabe_1234, 3, 9, 0]];
+        run_cases(&shader, &cases, |label, c, got| {
+            assert_eq!(got, c[0].wrapping_add(c[1]), "{label}");
+        });
+    }
+
+    #[test]
     fn varying_store_precedes_other_half_returning_atomic() {
         let body = [
             0x7daa_0081, 0xbf88_0008, // v_cmpx_ne 1, v0; skip on empty EXEC

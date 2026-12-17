@@ -1500,6 +1500,14 @@ mod tests {
         let _ = rules_digest(h_pairs, Some(&cs64), Rules::default(), false, Some(&mut tags));
         assert!(!tags.contains(&14), "wave64 host must not emit tag 14: {tags:?}");
 
+        // #132 also pairs the particle visibility loop. The scoped
+        // source must follow it on Wave32, and stay out on Wave64.
+        for host32 in [false, true] {
+            tags.clear();
+            let _ = rules_digest(0x369cbe906ea72764, Some(&cs64), Rules::default(), host32, Some(&mut tags));
+            assert_eq!(tags.contains(&14), host32);
+        }
+
         // Tag 15: BVH opcode (`image_bvh64_intersect_ray`: MIMG op 0xE7 => bit 7 in bit 0).
         let mut p_bvh = cs_program(false, [64, 1, 1]);
         p_bvh.code = to_bytes(&[0xF000_0000 | (0x67u32 << 18) | 1, 0x0000_0000, 0xBF81_0000]);

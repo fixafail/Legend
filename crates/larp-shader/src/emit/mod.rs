@@ -663,6 +663,23 @@ fn emit_forms(
     let _hash = by_hash::enter_hash(by_hash::hash(c));
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    // A single guest wave may reuse a counter between two atomic sites
+    // without an explicit rendezvous. Use the original control flow and
+    // pair before any stripped or independent-wave retry. The scoped rule
+    // includes pairs.rs in this program's cache identity (tag 14).
+    if host_uses_wave32()
+        && native.wave64
+        && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+        && by_hash::rule(c) == Some(by_hash::Rule::LanePairs)
+        && p.blocks.iter().flat_map(|b| &b.insts)
+            .filter(|i| matches!(i.name(), "ds_add_rtn_u32" | "ds_sub_rtn_u32")).nth(1).is_some()
+    {
+        let (shader, wave) = lane_pairs(c, native, p)?;
+        if wave != Some(32) {
+            return Err(ShaderError::Unsupported { offset: 0, what: "expected paired 32-lane LDS counters" });
+        }
+        return Ok(shader);
+    }
     // Keep the normal retry ladder, including the host wave-size check.
     let (together, tracked);
     let (st, res) = if let Some(votes) = full_exec_votes(native, p, st) {
@@ -1204,9 +1221,8 @@ fn widen_with(
 /// `n + 32` of a console wave: a host wave of 32 holds all 64, and a ballot, a reduction, a
 /// first-lane read is the console wave's without anything crossing between host waves.
 ///
-/// For a thread group of whole console waves that uses no group memory (the console waves of
-/// a group then share nothing; each is a host wave of the group's `threads / 2` host
-/// threads).
+/// Whole console waves. Group memory is permitted only for one wave,
+/// with TGSM synchronization outside lane-varying regions.
 fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
     let per_lane = structure::structure(p)?;
     let wide: std::collections::HashSet<usize> =

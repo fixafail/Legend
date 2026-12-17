@@ -5530,7 +5530,8 @@ impl<'a> Lower<'a> {
             } else {
                 !x.native.wave64 && insts().any(has_first)
             };
-            console_lanes |= first_lane;
+            // Pairing maps both guest thread IDs through one host lane.
+            console_lanes |= first_lane || (LANE_PAIRS.get() && s.lds_dwords != 0);
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
             // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
             // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there – runs

@@ -260,3 +260,8 @@ Shader cache integrity and in-memory fallback follow
 [fixafail/Razor cc9017b](https://github.com/fixafail/Razor/commit/cc9017b)
 and skuza-oss/vodka (Whiskey), GPL-3.0-or-later. Legend also coalesces
 concurrent repairs and retains its separate PSO manifest and packfiles.
+
+Paired single-wave LDS counters follow Logan and contributors,
+larpcity/larp #132 (38d35b8a) and skuza-oss/vodka 0585b408,
+GPL-3.0-or-later. Legend restricts selection to audited programs and
+places explicit TGSM rendezvous outside lane-varying regions.

@@ -23,8 +23,11 @@
 //! - The wave operations are the 64-lane wave's: see [`Pairing::wave_op`].
 //!
 //! Anything else (a wave operation inside a per-lane region, a lane ending the program inside
-//! one, group memory, a barrier) is refused with its reason, and the program keeps its other
-//! forms.
+//! one, or shared memory across paired waves) is refused. For one console
+//! wave, fence TGSM accesses at group-uniform points. A varying region is
+//! replayed twice, so it must have no internal memory dependency.
+//! Reference: larpcity/larp #132, 38d35b8a, and pairs.rs at 03514fe8
+//! (GPL-3.0-or-later). Preserve Legend's ballot and lane-read handling.
 
 use std::collections::{HashMap, HashSet};
 
@@ -177,9 +180,11 @@ impl Module {
     /// dword, the group meets, each wave's first lane adds 64 and the wave takes what it
     /// found. In the entry block, which every thread runs.
     pub fn pair_lanes(&mut self, counter: Option<(V, u32, u32)>) -> Result<(), Why> {
-        // (no group memory but the counter's)
+        // Several waves may share only their wave-ID counter.
         let own = counter.map(|c| c.0);
-        if (0..self.globals.len()).any(|g| self.globals[g].init.is_none() && own != Some(V::Global(g as u32))) {
+        if counter.is_some()
+            && (0..self.globals.len()).any(|g| self.globals[g].init.is_none() && own != Some(V::Global(g as u32)))
+        {
             return Err(MEMORY);
         }
         let (rpo, preds, _) = self.analyze();
@@ -291,11 +296,29 @@ impl Module {
 
         // what the rewrite cannot carry
         let mut ballots: HashSet<u32> = HashSet::new();
+        let mut uniform_access = HashSet::new();
+        let mut regional_access = HashMap::new();
         for &b in &rpo {
             for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
                 let inst = &self.insts[i as usize];
-                if matches!(inst.op, Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..)) {
-                    return Err(MEMORY);
+                if let Some((ptr, kind)) = group_access(&inst.op) {
+                    if !matches!(self.types[self.type_of(ptr).0 as usize], TypeDef::Ptr(_, 3)) {
+                        if kind != Access::Read {
+                            return Err(MEMORY);
+                        }
+                    } else if counter.is_some() {
+                        return Err(MEMORY);
+                    } else if let Some(h) = head[b] {
+                        // Only a single RMW, a read, or one instruction's
+                        // component stores may run under a per-lane guard.
+                        if let Some(old) = regional_access.insert(h, kind)
+                            && (old != kind || kind == Access::Atomic)
+                        {
+                            return Err("lane pairs: dependent group memory inside a varying region");
+                        }
+                    } else {
+                        uniform_access.insert(i);
+                    }
                 }
                 let Some(code) = self.dx_code(i) else { continue };
                 // (whatever else asks which lanes run it)
@@ -306,7 +329,7 @@ impl Module {
                     return Err(NOT_KNOWN);
                 }
                 match code {
-                    BARRIER => return Err(MEMORY),
+                    BARRIER if counter.is_some() || head[b].is_some() => return Err(MEMORY),
                     THREAD_ID | THREAD_ID_IN_GROUP | WAVE_IS_FIRST_LANE | WAVE_LANE_COUNT | WAVE_ALL_EQUAL | QUAD_READ_AT
                     | QUAD_OP | WAVE_ALL_BIT_COUNT | WAVE_PREFIX_BIT_COUNT => return Err(NOT_KNOWN),
                     WAVE_ANY | WAVE_ALL | WAVE_BALLOT | WAVE_READ_AT | WAVE_READ_FIRST | WAVE_ACTIVE_OP | WAVE_ACTIVE_BIT
@@ -367,6 +390,31 @@ impl Module {
             let code = self.i32(WAVE_LANE_INDEX as u32);
             self.make(&mut pro, i32t, Op::Call(f, vec![code]))
         };
+        // Interlocked operations alone are not memory barriers. Every
+        // physical thread runs the head, even if neither of its lanes
+        // enters the region. Insert the rendezvous before the access,
+        // never in a divergent arm or between halves of one operation.
+        if !uniform_access.is_empty() || !regional_access.is_empty() {
+            let void = self.void();
+            let f = self.dx_func("barrier", Attr::NoDuplicate, void, &[i32t]);
+            let (code, mode) = (self.i32(BARRIER as u32), self.i32(1 | 8));
+            for &b in &rpo {
+                if head[b].is_some() {
+                    continue;
+                }
+                let mut out = Vec::new();
+                for i in std::mem::take(&mut self.blocks[b].body) {
+                    if uniform_access.contains(&i) {
+                        self.make(&mut out, void, Op::Call(f, vec![code, mode]));
+                    }
+                    out.push(i);
+                }
+                if regional_access.contains_key(&b) {
+                    self.make(&mut out, void, Op::Call(f, vec![code, mode]));
+                }
+                self.blocks[b].body = out;
+            }
+        }
         let k32 = self.i32(32);
         let lane_b = self.make(&mut pro, i32t, Op::Bin(Bin::Add, lane_a, k32));
         let base = match counter {
@@ -546,6 +594,22 @@ impl Module {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    Write,
+    Atomic,
+}
+
+fn group_access(op: &Op) -> Option<(V, Access)> {
+    match *op {
+        Op::Load(ptr) => Some((ptr, Access::Read)),
+        Op::Store(ptr, _) => Some((ptr, Access::Write)),
+        Op::AtomicRmw(_, ptr, _) | Op::CmpXchg(ptr, _, _) => Some((ptr, Access::Atomic)),
+        _ => None,
+    }
+}
+
 impl Pairing<'_> {
     /// `v` in the thread's lane `lane` (0: the first, 1: the second).
     fn at(&self, v: V, lane: usize) -> V {
@@ -693,6 +757,10 @@ impl Pairing<'_> {
         let code = self.m.dx_code(i);
         if let (Some(WAVE_LANE_INDEX | FLAT_THREAD_ID), _) = (code, &inst.op) {
             return Ok(()); // named before (`map`)
+        }
+        if code == Some(BARRIER) {
+            out.push(i);
+            return Ok(());
         }
         if let Some(dword) = self.ballot_dword(&inst.op) {
             // dword 0 is the first lanes' ballot, dword 1 the second lanes'
@@ -891,6 +959,53 @@ mod tests {
             }
         }
         found
+    }
+
+    #[test]
+    fn paired_lds_rendezvous_is_outside_the_guard() {
+        for dependent in [false, true] {
+            let Kit { mut m, lane_index, .. } = kit();
+            let ty = m.int(32);
+            let slot = m.global("counter", ty, 3);
+            let (entry, arm, join) = (m.new_block(), m.new_block(), m.new_block());
+            let (id, zero, one) = (m.i32(111), m.i32(0), m.i32(1));
+            let lane = m.call(entry, lane_index, vec![id]);
+            let first = m.cmp(entry, pred::EQ, lane, zero);
+            m.terminate(entry, Term::CondBr(first, arm, join));
+            m.atomic(arm, Rmw::Sub, slot, one);
+            if dependent {
+                m.load(arm, slot);
+            }
+            m.terminate(arm, Term::Br(join));
+            m.load(join, slot);
+            m.terminate(join, Term::Ret);
+            let paired = m.pair_lanes(None);
+            if dependent {
+                assert!(paired.is_err());
+                continue;
+            }
+            paired.unwrap();
+            let calls = calls_of(&m, "dx.op.barrier");
+            assert_eq!(calls.len(), 2);
+            for b in [entry, join] {
+                assert!(m.blocks[b].body.iter().any(|i| calls.contains(i)));
+            }
+        }
+    }
+
+    #[test]
+    fn paired_group_memory_rejects_multiple_waves_and_private_writes() {
+        for space in [0, 3] {
+            let Kit { mut m, .. } = kit();
+            let ty = m.int(32);
+            let slot = m.global("slot", ty, space);
+            let entry = m.new_block();
+            let zero = m.i32(0);
+            m.store(entry, slot, zero);
+            m.terminate(entry, Term::Ret);
+            let counter = (space == 3).then(|| (m.global("wave_id", ty, 3), 0, 9));
+            assert_eq!(m.pair_lanes(counter), Err(MEMORY));
+        }
     }
 
     /// The ballot reads of a per-lane region, `dword` of the 64-lane ballot of `lane & 1`:

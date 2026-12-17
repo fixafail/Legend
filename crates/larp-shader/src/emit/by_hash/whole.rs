@@ -2,6 +2,19 @@
 // an entry means); not part of the translator's identity (`crate::sources`): each
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
 &[
+    // One wave, shared LDS and multiple returning counter updates.
+    // Reference: larpcity/larp #132 (38d35b8a, GPL-3.0-or-later).
+    (0xa09f0c1fae2b5ca3, Rule::LanePairs), // CS_UpdateProjDecalTrailAttachment_Nodes
+    (0xa4cb3ce527ad8569, Rule::LanePairs), // CS_PackProjDecalTrailVertexBuffer
+    (0xaeac9d880daff3ba, Rule::LanePairs), // CS_UpdateProjDecalTrailAttachment
+    (0x369cbe906ea72764, Rule::LanePairs), // CS_Visibility
+    (0xa40ae27594631121, Rule::LanePairs), // CS_EmitCounts_Dynamic_Edge
+    (0x57f1b81de55c2842, Rule::LanePairs), // CS_Emit_Dynamic_Model_EdgeHashGrid
+    (0x5e3dd99e0f067aee, Rule::LanePairs), // CS_Emit_Dynamic_Model_AttachMesh_Skinned
+    (0x407eca669212d400, Rule::LanePairs), // CS_Emit_Dynamic_Model_AttachMesh
+    (0x9fe711566bec0d0a, Rule::LanePairs), // CS_Emit_Dynamic_Model_Edge
+    (0xae0deeafe219c15c, Rule::LanePairs), // CS_Emit_Dynamic_Model_Skinned
+    (0x18d957e62926ed3e, Rule::LanePairs), // CS_Emit_Dynamic_Model
     // CS_ShadowRenderTiledMiscCB (8 x 16 threads: one 16 x 16-pixel tile of checkerboarded
     // local-light shadows per group, two console waves). Its stripped form (deep
     // `without_skips`, the two host waves exchanging) translates but stands on an RTX 5070 Ti
