@@ -10320,6 +10320,15 @@ impl<'a> Lower<'a> {
         if (0..3u8).any(|c| cs.threads[usize::from(c)] > 1 && !parts.contains(&c)) {
             return None;
         }
+        // Only fill a previously undefined word. A predecessor from this
+        // block or later can revisit the store. Treat any earlier LDS
+        // writer (including atomics) as a possible alias.
+        if p.blocks[..=b].iter().any(|block| block.preds.iter().any(|&pred| pred >= b))
+            || p.blocks[..b].iter().flat_map(|blk| &blk.insts)
+                .chain(&insts[..i]).any(|op| lds_use(op) == LdsUse::Write)
+        {
+            return None;
+        }
         let constant = |op: &Operand| -> Option<u32> {
             let Operand::Vector { reg, .. } = *op else { return None };
             let k = (j + 1..i).rev().find(|&k| insts[k].write(Reg::V(reg)).is_some())?;
