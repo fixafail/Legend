@@ -754,13 +754,23 @@ impl Module {
         if passes & LOADS != 0 {
             self.narrow_raw_loads();
         }
-        if passes & DEAD != 0 {
+        if passes & (DEAD | FOLD | INT_RANGE | GUARDS | IDIOMS | FIXED | LOADS | DOM_LOADS) != 0 {
+            // The writer omits unreachable blocks. Even without general
+            // DCE, detach their uses before renumbering declarations.
+            // Otherwise a declaration referenced only there is unused
+            // in the serialized module and fails DXIL validation.
+            if passes & DEAD == 0 {
+                let reached = self.reached();
+                for (blk, live) in self.blocks.iter_mut().zip(reached) {
+                    if !live {
+                        blk.phis.clear();
+                        blk.body.clear();
+                        blk.term = None;
+                    }
+                }
+            }
             self.drop_unused_functions();
             self.drop_unused_tables();
-        } else if passes & (FOLD | INT_RANGE | GUARDS | IDIOMS | FIXED | LOADS | DOM_LOADS) != 0 {
-            // Folding or range simplification can remove the last call to an
-            // intrinsic; leaving an unused declaration fails DXIL validation.
-            self.drop_unused_functions();
         }
     }
 
@@ -5618,7 +5628,7 @@ impl Module {
             used[old - 1]
         });
         let renumber = |v: V| match v {
-            V::Global(g) if used[g as usize] => V::Global(new[g as usize]),
+            V::Global(g) if used.get(g as usize) == Some(&true) => V::Global(new[g as usize]),
             v => v,
         };
         for inst in &mut self.insts {
@@ -6596,6 +6606,36 @@ mod tests {
         assert_eq!(inc, &[(k0, k.b), (next, h)]);
         k.m.single_latches();
         k.m.write();
+    }
+
+    #[test]
+    fn unreachable_calls_and_tables_do_not_keep_declarations_without_dce() {
+        for passes in [FOLD, ALL] {
+            let mut k = kit();
+            let dead = k.m.new_block();
+            let live = k.m.new_block();
+            let c = k.m.bool(false);
+            let one = k.m.i32(1);
+            let ty = k.m.int(32);
+            let unused = k.m.constant_global("dead_table", one);
+            let used = k.m.constant_global("live_table", one);
+            k.m.global("lds", ty, 3);
+            k.m.terminate(k.b, Term::CondBr(c, dead, live));
+            let x = k.m.load(dead, unused);
+            k.m.call(dead, k.reads, vec![one, x]);
+            k.m.terminate(dead, Term::Ret);
+            let y = k.m.load(live, used);
+            k.m.call(live, k.writes, vec![one, y]);
+            k.m.terminate(live, Term::Ret);
+            for _ in 0..2 {
+                k.m.optimise(passes);
+                assert!(!k.m.func_ids.contains_key("dx.op.bufferLoad.i32"));
+                assert!(k.m.func_ids.contains_key("dx.op.bufferStore.i32"));
+                let names: Vec<_> = k.m.globals.iter().map(|g| g.name.as_str()).collect();
+                assert_eq!(names, ["live_table", "lds"]);
+                k.m.write();
+            }
+        }
     }
 
     #[test]
