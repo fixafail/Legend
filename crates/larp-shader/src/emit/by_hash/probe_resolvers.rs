@@ -1,3 +1,5 @@
+// The entries of by_hash::PROBE_RESOLVERS are data only. Rule tag 19 keys
+// the matching resolver's kind and byte PC for each translated program.
 // SPDX-License-Identifier: GPL-3.0-or-later
 // CS_RaytracingResolve materials with the screen-probe branch, keyed by container.
 // Values are byte PCs of the ray extraction. All 340 sites load the list word
