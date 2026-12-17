@@ -870,6 +870,33 @@ pub(super) mod gpu {
     }
 
     #[test]
+    fn varying_store_precedes_other_half_returning_atomic() {
+        let body = [
+            0x7daa_0081, 0xbf88_0008, // v_cmpx_ne 1, v0; skip on empty EXEC
+            0xbe86_047e, // save EXEC
+            0x7da4_0080, // lane 0
+            0xd834_0000, 0x0000_0104, // ds_write_b32 v4, v1 (address 0)
+            0xbefe_0406, // restore EXEC
+            0x7da4_00a0, // lane 32
+            0xd880_0000, 0x0000_0204, // ds_add_rtn_u32 v0, v4, v2
+            // Only lane 32 stores the previous value into the output buffer.
+        ];
+        let shader = {
+            let _lock = VIEW_LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
+            let mut native = cs_native(&body, false, [64, 1, 1], true, None);
+            let StageIo::Cs(ref mut io) = native.io else { unreachable!() };
+            io.rsrc2 |= 1 << 15;
+            let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+            let shader = finish_cs(native, true, |_| {});
+            lower::TEST_HOST_WAVE32.set(was);
+            shader
+        };
+        assert!(shader.lds_meetings[0] >= 2);
+        let cases = [[1, 7, 0, 0], [u32::MAX, 1, 0, 0], [0xbabe_1234, 3, 0, 0]];
+        run_cases(&shader, &cases, |label, c, got| assert_eq!(got, c[0], "{label}"));
+    }
+
+    #[test]
     fn screen_probe_packers_keep_ray_and_probe_disjoint() {
         let cases = [
             [0, 0, 0, 0],

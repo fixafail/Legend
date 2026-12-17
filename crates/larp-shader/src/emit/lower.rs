@@ -4197,6 +4197,48 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
 /// a wait for the group with a shared-memory fence.
 const MEETING_MODE: u32 = 1 | 8;
 
+/// The byte address of an integer LDS atomic through a zero VGPR.
+/// Require the same active lanes at the move and use in the same block.
+fn lds_zero_base(st: &Structured, b: usize, block: &crate::ir::Block, j: usize) -> Option<u16> {
+    let access = &block.insts[j];
+    let Fields::Ds { addr: Some(Operand::Vector { reg, .. }), offset0, offset1, gds: false, .. } = access.fields else {
+        return None;
+    };
+    let value = access.read(Reg::V(reg))?;
+    let (i, def) = block.insts[..j].iter().enumerate().rev()
+        .find(|(_, def)| def.write(Reg::V(reg)) == Some(value))?;
+    let Fields::Valu(v) = &def.fields else { return None };
+    let off = u16::from_le_bytes([offset0, offset1]);
+    (def.name() == "v_mov_b32" && def.machine.encoding == crate::gfx10::Encoding::Vop1
+        && v.dpp.is_none() && v.sdwa.is_none() && matches!(v.src.as_slice(), [Operand::Const(128)])
+        && st.guards[b][i] == st.guards[b][j] && off.is_multiple_of(4)).then_some(off)
+}
+
+/// A single instruction executed once has no inter-instruction dependency.
+/// Otherwise accept only commuting, non-returning integer atomics. Different
+/// operations require proof that they affect different aligned dwords.
+fn ordered_writes(sites: &[(&str, Option<u16>)], repeats: bool) -> bool {
+    if sites.is_empty() || (sites.len() == 1 && !repeats) {
+        return false;
+    }
+    let mut at = HashMap::new();
+    let same = sites.iter().all(|s| s.0 == sites[0].0);
+    for &(name, offset) in sites {
+        if !matches!(name, "ds_add_u32" | "ds_sub_u32" | "ds_and_b32" | "ds_or_b32"
+            | "ds_xor_b32" | "ds_min_i32" | "ds_max_i32" | "ds_min_u32" | "ds_max_u32")
+        {
+            return true;
+        }
+        if !same {
+            let Some(off) = offset else { return true };
+            if at.insert(off, name).is_some_and(|old| old != name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// LDS accesses of a console wave run as two host waves, where some sit in blocks that only
 /// some lanes run (`all` is [`all_lane_blocks`]): per IR block, whether the host waves meet (a
 /// group barrier) at its start and before its exit. `None` if barriers cannot keep the
@@ -4210,7 +4252,9 @@ const MEETING_MODE: u32 = 1 | 8;
 /// start of an all-lane block entered from one. Accesses in all-lane blocks get their own
 /// barrier as before. What that cannot order is a write and a read inside one region (blocks
 /// joined without an all-lane block between them): refused.
-/// shortcut: two writes in one region are taken not to hit the same dword from both halves.
+/// For a single console wave, also refuse unordered writes so the caller can
+/// retry with a wave-wide branch. That retry cannot in general make separate
+/// console waves agree. The multi-wave case still needs a group-wide proof.
 ///
 /// `lane`: the lanes' numbers in a thread group that is one console wave ([`half_lane`]). A
 /// region that only lanes of one half of the console wave enter (lanes 0..31, or 32..63: one
@@ -4224,6 +4268,7 @@ fn lds_meetings(
     st: &Structured,
     all: &[bool],
     lane: Option<Value>,
+    one_wave: bool,
 ) -> Option<Vec<Meetings>> {
     let n = st.exits.len();
     let succ = |b: usize| -> Vec<usize> {
@@ -4250,29 +4295,32 @@ fn lds_meetings(
             }
         }
     }
-    // per region: LDS reads, LDS writes
     let mut reads = vec![false; n];
     let mut writes = vec![false; n];
+    let mut sites = vec![Vec::new(); n];
+    let mut repeats = vec![false; n];
     for (b, block) in p.blocks.iter().enumerate().take(n) {
         if all[b] {
             continue;
         }
         let r = find(&mut region, b);
-        for i in &block.insts {
-            let name = i.name();
-            if !matches!(i.fields, Fields::Ds { .. }) || name.starts_with("ds_swizzle") || name.contains("permute") {
-                continue;
-            }
-            if name.starts_with("ds_read") {
-                reads[r] = true;
-            } else {
-                writes[r] = true;
+        repeats[r] |= succ(b).into_iter().any(|t| !all[t] && t <= b);
+        for (j, i) in block.insts.iter().enumerate() {
+            match lds_use(i) {
+                LdsUse::Read => reads[r] = true,
+                LdsUse::Write => {
+                    writes[r] = true;
+                    if one_wave {
+                        sites[r].push((i.name(), lds_zero_base(st, b, block, j)));
+                    }
+                }
+                LdsUse::None | LdsUse::Barrier => {}
             }
         }
     }
     let halves = lane.map(|v| half_atoms(p, v));
     let mut memo: HashMap<(Bool, Atom), bool> = HashMap::new();
-    for r in (0..n).filter(|&r| reads[r] && writes[r]) {
+    for r in (0..n).filter(|&r| writes[r] && (reads[r] || ordered_writes(&sites[r], repeats[r]))) {
         // the region's one block, between a branch of an all-lane block and that branch's
         // other way
         let blocks: Vec<usize> = (0..n).filter(|&b| !all[b] && find(&mut region, b) == r).collect();
@@ -5428,7 +5476,7 @@ impl<'a> Lower<'a> {
                         // only when the LDS dependencies inside allow it.
                         if !lds_ok && !own_barriers {
                             let lane = half_lane(p, x.native);
-                            if let Some(meet) = lds_meetings(p, x.st, &all, lane) {
+                            if let Some(meet) = lds_meetings(p, x.st, &all, lane, one_wave) {
                                 lds_meet = Some((all.clone(), meet));
                                 lds_ok = true;
                             }
@@ -20651,6 +20699,34 @@ mod meeting_tests {
         TEST_HOST_WAVE32.set(was);
         take_needs();
         inspect(&l);
+    }
+
+    #[test]
+    fn varying_lds_writes_need_an_order_or_a_proof() {
+        let allowed = |first, second| {
+            let words = [
+                0x7daa_0080, 0xbf88_0005, // cmpx_ne_u32 0, v0; skip region on empty EXEC
+                0x7e02_0280, // v1 = 0
+                first, 0x0600_0001, second, 0x0600_0001,
+                0xbf81_0000,
+            ];
+            let mut ok = None;
+            plan(&words, 64, true, |l| {
+                assert_eq!(l.x.st.exits.len(), 3);
+                ok = Some(lds_meetings(l.x.p, l.x.st, &[true, false, true], None, true).is_some());
+            });
+            ok.unwrap()
+        };
+        let (store, add_old, or, min) = (0xd834_0000, 0xd880_0000, 0xd828_0000, 0xd81c_0000);
+        assert!(allowed(or, or));
+        assert!(allowed(or + 4, min));
+        assert!(!allowed(or, min));
+        assert!(!allowed(store, store));
+        assert!(!allowed(store, add_old));
+        assert!(!allowed(add_old, add_old));
+        assert!(ordered_writes(&[("ds_write_b32", None)], true));
+        assert!(!ordered_writes(&[("ds_or_b32", None)], true));
+        assert!(ordered_writes(&[("ds_or_b32", None), ("ds_min_u32", Some(0))], false));
     }
 
     #[test]
