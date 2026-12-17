@@ -475,6 +475,51 @@ pub(super) mod gpu {
     /// against concurrent shader-lowering tests in this module.
     static VIEW_LIMIT_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
+    struct ResetLimits(u32, u32);
+    impl Drop for ResetLimits {
+        fn drop(&mut self) {
+            super::super::set_view_heap_limit(self.0);
+            super::super::set_view_title_limit(self.1);
+        }
+    }
+
+    fn check_bounded_policy(force_nonuniform: bool) {
+        use super::super::bitcode::Attr;
+        use super::super::shader::{self, HEAP_HANDLES, HeapPolicy, Shader};
+
+        let _limits = VIEW_LIMIT_LOCK.write().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetLimits(super::super::view_heap_limit(), super::super::view_title_limit());
+        super::super::set_view_heap_limit(999_999);
+        super::super::set_view_title_limit(606_782);
+        for (sampler, bounded) in [(false, true), (false, false), (true, false)] {
+            let mut ps = Shader::new(true);
+            let block = ps.entry;
+            let z = ps.m.i32(0);
+            let ty = ps.t.i32;
+            let raw = ps.op(block, "cbufferLoadLegacy.i32", Attr::ReadOnly, ty, 59, &[z, z]);
+            let title = ps.m.i32(super::super::view_title_limit());
+            let index = ps.op(block, "binary.i32", Attr::ReadNone, ty, 40, &[raw, title]);
+            HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+            let policy = HeapPolicy { first_lane: true, force_nonuniform, omit_clamp: bounded };
+            let (_, ops) = shader::recording(|| {
+                ps.heap_handle_with_amd(block, index, sampler, false, (11, 0), policy)
+            });
+            assert_eq!(HEAP_HANDLES.with(|h| h.take()), [(sampler, force_nonuniform)]);
+            assert_eq!(ops.iter().any(|op| op == "waveReadLaneFirst.i32"), !force_nonuniform);
+            assert_eq!(ops.iter().any(|op| op == "binary.i32"), !bounded);
+        }
+    }
+
+    #[test]
+    fn bounded_pixel_handle_keeps_amd_first_lane() {
+        check_bounded_policy(false);
+    }
+
+    #[test]
+    fn bounded_handle_keeps_forced_nonuniform_instead_of_scalarizing() {
+        check_bounded_policy(true);
+    }
+
     fn device(warp: bool) -> Result<Host, String> {
         let err = |e: windows::core::Error| e.message().to_string();
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
@@ -3898,14 +3943,6 @@ pub(super) mod gpu {
 
     #[test]
     fn p3c1_t252_packed_shift_eliminates_t253_and_preserves_safety() {
-        struct ResetLimits(u32, u32);
-        impl Drop for ResetLimits {
-            fn drop(&mut self) {
-                super::super::set_view_heap_limit(self.0);
-                super::super::set_view_title_limit(self.1);
-            }
-        }
-
         let _gpu_lock = super::super::host::GPU_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());

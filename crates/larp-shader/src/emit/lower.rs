@@ -12691,29 +12691,10 @@ impl<'a> Lower<'a> {
         props: (u32, u32),
         bounded: bool,
     ) -> V {
-        if sampler || !bounded {
-            return self.s.heap_handle(block, index, sampler, nonuniform, props);
-        }
-        self.s.flags |= flags::RESOURCE_HEAP;
-        #[cfg(test)]
-        super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().push((false, nonuniform)));
-        let (s, n) = (self.s.m.bool(false), self.s.m.bool(nonuniform));
-        let h = self.s.op(
-            block,
-            "createHandleFromHeap",
-            Attr::ReadNone,
-            self.s.t.handle,
-            218,
-            &[index, s, n],
-        );
-        // a UAV (bit 12) of a program of ordered views: rasterizer ordered (bit 13)
-        let props0 = if self.s.ordered_views && props.0 & 0x1000 != 0 {
-            self.s.flags |= flags::ROVS;
-            props.0 | 0x2000
-        } else {
-            props.0
-        };
-        self.s.annotate(block, h, props0, props.1)
+        self.s.heap_handle_with_amd(
+            block, index, sampler, nonuniform, props,
+            super::shader::HeapPolicy::for_program(bounded && !sampler),
+        )
     }
 
     /// AMD `amdxc64` (RX 9060 XT / 9070 / 9070 XT) crash fix (port of DexNom/VIctory PR 62 / Darner amd.rs):

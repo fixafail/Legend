@@ -639,6 +639,30 @@ const PORTABLE_VIEWS: u32 = 1_000_000;
 /// or past it reads.
 const UNCAPPED_VIEWS: u32 = 1 << 21;
 
+/// Only these two sizes have matching replacement shaders. Never select
+/// the wide set unless the package and the device can both supply it.
+fn view_heap_size(
+    windows_amd: bool,
+    requested: Option<&str>,
+    missing_wide: usize,
+    fits: impl FnOnce(u32) -> bool,
+) -> u32 {
+    let wide = match requested.map(str::trim) {
+        Some("1000000") => false,
+        Some("2097152") => true,
+        None | Some("") => !windows_amd,
+        Some(_) => {
+            tracing::warn!("ignoring unsupported LARP_VIEW_HEAP (expected 1000000 or 2097152)");
+            !windows_amd
+        }
+    };
+    if wide && missing_wide == 0 && fits(UNCAPPED_VIEWS) {
+        UNCAPPED_VIEWS
+    } else {
+        PORTABLE_VIEWS
+    }
+}
+
 /// Picks, once, the null slot at the end of every host view heap and tells
 /// the translator now (`set_view_heap_limit`) instead of when the title's
 /// heap is made: a shader keeps the limit it was translated with, and the
@@ -670,13 +694,14 @@ pub(crate) fn probe_view_limit() {
             made.is_ok()
         };
         let missing_wide_variants = crate::shader_replace::missing_wide_variants();
-        let views = if missing_wide_variants == 0 && fits(UNCAPPED_VIEWS) {
-            UNCAPPED_VIEWS
-        } else {
-            PORTABLE_VIEWS
-        };
+        let windows_amd = host.is_amd() && !crate::host::on_wine();
+        let requested = std::env::var("LARP_VIEW_HEAP").ok();
+        let views = view_heap_size(
+            windows_amd, requested.as_deref(), missing_wide_variants, fits,
+        );
         tracing::info!(
             views,
+            windows_amd,
             missing_wide_variants,
             "host view heaps: hold {views} views, view indices are clamped to the null slot at the end from the first \
              shader on"
@@ -5125,6 +5150,22 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_heap_size_observes_native_amd_default_override_and_package() {
+        let no_probe = |_| panic!("unexpected wide-heap probe");
+        assert_eq!(view_heap_size(true, None, 0, no_probe), PORTABLE_VIEWS);
+        assert_eq!(view_heap_size(true, Some("garbage"), 0, no_probe), PORTABLE_VIEWS);
+        assert_eq!(view_heap_size(false, Some("1000000"), 0, no_probe), PORTABLE_VIEWS);
+        assert_eq!(view_heap_size(false, None, 0, |_| true), UNCAPPED_VIEWS);
+        assert_eq!(view_heap_size(false, None, 0, |_| false), PORTABLE_VIEWS);
+        let wide = Some("2097152");
+        assert_eq!(view_heap_size(true, wide, 1, no_probe), PORTABLE_VIEWS);
+        assert_eq!(view_heap_size(true, wide, 0, |_| false), PORTABLE_VIEWS);
+        assert_eq!(view_heap_size(true, wide, 0, |n| n == 2_097_152), UNCAPPED_VIEWS);
+        assert_eq!(title_end(PORTABLE_VIEWS), 606_782);
+        assert_eq!(title_end(UNCAPPED_VIEWS), 1_703_934);
+    }
 
     #[test]
     fn typed_views_reach_the_ray_tile_lists_overflow_within_their_copy() {
