@@ -33,53 +33,77 @@ pub struct StaticSampler {
 // The floats come from fixed-point fields: never NaN.
 impl Eq for StaticSampler {}
 
+/// The D3D12 fields that depend on the filter, shared by immediate
+/// samplers and CreateSamplerX descriptors in the sampler heap.
+pub struct SamplerFilter {
+    pub filter: u32,
+    pub max_anisotropy: u32,
+    pub min_lod: f32,
+    pub max_lod: f32,
+}
+
+impl SamplerFilter {
+    /// RDNA 2 SQ_IMG_SAMP, words 0-2. The comparison bit comes from
+    /// the operation. D3D12 encodes a single reduction mode in bits 8:7.
+    pub fn decode(
+        [mag, min, mip]: [u32; 3],
+        mode: u32,
+        ratio: u32,
+        compare: bool,
+        lod: [f32; 2],
+    ) -> Self {
+        let reduction = match (compare, mode) {
+            (true, _) => 1,
+            (false, 1) => 2,
+            (false, 2) => 3,
+            _ => 0,
+        };
+        // At 1x, ANISO_POINT on both axes is one point tap. D3D12's
+        // anisotropic filter would also force linear mip filtering.
+        let point_1x = mag == 2 && min == 2 && ratio == 1;
+        let (base, max_anisotropy) = if !point_1x && (mag >= 2 || min >= 2) {
+            (0x55, ratio.clamp(1, 16))
+        } else {
+            ((min & 1) << 4 | (mag & 1) << 2 | u32::from(mip == 2), 1)
+        };
+        // MIP_FILTER_NONE uses the view's base level, even for MinLOD > 0.
+        let [min_lod, max_lod] = if mip == 0 { [0.0, 0.0] } else { lod };
+        Self { filter: base | reduction << 7, max_anisotropy, min_lod, max_lod }
+    }
+}
+
 impl StaticSampler {
-    /// Selects the sampler category required by the instruction.
-    pub fn from_words_for(w: [u32; 4], compare: bool) -> Self {
-        let mut s = Self::from_words(w);
-        if compare {
-            // Bits 8:7 encode a single D3D12 reduction mode. Setting bit
-            // 7 alone would turn minimum into maximum, not comparison.
-            s.filter = (s.filter & !0x180) | 0x80;
-        }
-        s
+    /// Decodes a non-comparison sampler.
+    pub fn from_words(w: [u32; 4]) -> Self {
+        Self::from_words_for(w, false)
     }
 
-    /// Decodes the four sampler words.
-    pub fn from_words(w: [u32; 4]) -> Self {
+    /// Selects the sampler category required by the instruction.
+    pub fn from_words_for(w: [u32; 4], compare: bool) -> Self {
         let bits = |word: u32, at: u32, n: u32| word >> at & ((1 << n) - 1);
         // wrap, mirror, clamp, mirror once; the half-border modes have no
         // D3D form and become their nearest.
         let address = |m: u32| [1, 2, 3, 5, 3, 5, 4, 5][m as usize];
         let (mag, min, mip) = (bits(w[2], 20, 2), bits(w[2], 22, 2), bits(w[2], 26, 2));
-        let reduction = match bits(w[0], 29, 2) {
-            1 => 2,
-            2 => 3,
-            _ => 0,
-        };
-        let filter = if mag >= 2 || min >= 2 {
-            0x55 | reduction << 7
-        } else {
-            (min & 1) << 4 | (mag & 1) << 2 | u32::from(mip == 2) | reduction << 7
-        };
         let lod = |v: u32| v as f32 / 256.0;
-        // Without a mip filter the base level is sampled.
-        let (min_lod, max_lod) = if mip == 0 {
-            (0.0, 0.0)
-        } else {
-            (lod(bits(w[1], 0, 12)), lod(bits(w[1], 12, 12)))
-        };
+        let f = SamplerFilter::decode(
+            [mag, min, mip],
+            bits(w[0], 29, 2),
+            1 << bits(w[0], 9, 3).min(4),
+            compare,
+            [lod(bits(w[1], 0, 12)), lod(bits(w[1], 12, 12))],
+        );
         StaticSampler {
-            filter,
+            filter: f.filter,
             address: [0, 3, 6].map(|at| address(bits(w[0], at, 3))),
             mip_lod_bias: ((bits(w[2], 0, 14) << 18) as i32 >> 18) as f32 / 256.0,
-            max_anisotropy: 1 << bits(w[0], 9, 3).min(4),
+            max_anisotropy: f.max_anisotropy,
             comparison: bits(w[0], 12, 3) + 1,
             // shortcut: a custom border colour (type 3, a table entry) becomes
             // transparent black; upgrade when a title uses one.
             border: bits(w[3], 30, 2) % 3,
-            min_lod,
-            max_lod,
+            min_lod: f.min_lod,
+            max_lod: f.max_lod,
         }
     }
 }

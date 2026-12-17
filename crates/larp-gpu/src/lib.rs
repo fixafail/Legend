@@ -91,6 +91,7 @@ pub mod device;
 mod draw;
 mod perf_flags;
 pub use perf_flags::opt_fence_wait;
+pub use sampler::set_plain_sampler_heap;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;

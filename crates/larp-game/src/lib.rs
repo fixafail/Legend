@@ -16,6 +16,9 @@ pub struct KnownBuild {
     pub label: &'static str,
     /// BLAKE3 of the original executable, hex.
     pub blake3: &'static str,
+    /// All comparison instructions in this build's shader archive
+    /// use static samplers. Recheck sampler sources for each build.
+    pub plain_sampler_heap: bool,
     /// Checked offsets for the button prompt hook.
     pub key_prompts: prompts::HookOffsets,
 }
@@ -24,6 +27,9 @@ pub struct KnownBuild {
 pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
     label: "Xbox Series master",
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    // 191,483 heap sampler uses, all non-comparison. All 15,083
+    // comparison sources are immediate, including selected samplers.
+    plain_sampler_heap: true,
     key_prompts: prompts::HookOffsets {
         movie_address_builder: prompts::PointerOffset(0x62f_3388),
         string_assign: prompts::CodeOffset(0xeb_ba60),

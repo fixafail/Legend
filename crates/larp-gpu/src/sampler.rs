@@ -5,73 +5,30 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// The fields both forms share.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Fields {
-    /// Point 0, bilinear 1, anisotropic point 2, anisotropic bilinear 3.
-    mag: u32,
-    min: u32,
-    /// None 0, point 1, linear 2.
-    mip: u32,
-    /// Plain 0, minimum 1, maximum 2.
-    mode: u32,
-    /// Host address modes.
-    address: [u32; 3],
-    anisotropy: u32,
-    /// Host comparison function.
-    compare: u32,
-    min_lod: f32,
-    max_lod: f32,
-    bias: f32,
-    border: [f32; 4],
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static PLAIN_HEAP: AtomicBool = AtomicBool::new(false);
+
+/// Set before creating any guest descriptors, and only for a build
+/// whose comparison instructions all have immediate sampler sources.
+/// Do not infer this from the samplers seen so far during a run.
+pub fn set_plain_sampler_heap(plain: bool) {
+    PLAIN_HEAP.store(plain, Ordering::Release);
 }
 
-impl Fields {
-    fn host(&self) -> D3D12_SAMPLER_DESC {
-        let linear = |f: u32| u32::from(f == 1 || f == 3);
-        // CreateSamplerX encodes point sampling as ANISO_POINT on both
-        // axes. At 1x this is one point tap. D3D12's anisotropic filter
-        // would blend neighbouring texels and force linear mip filtering.
-        let point_1x = self.mag == 2 && self.min == 2 && self.anisotropy == 1;
-        let aniso = !point_1x && (self.mag >= 2 || self.min >= 2);
-        // The console compares when the instruction says so, with the
-        // sampler's function; the host needs a comparison sampler for that.
-        // A sampler given a real test (less ... greater-or-equal) is one;
-        // never, always and none are plain samplers.
-        const LESS: u32 = 2;
-        const GREATER_EQUAL: u32 = 7;
-        let compares = (LESS..=GREATER_EQUAL).contains(&self.compare);
-        let reduction = match self.mode {
-            1 => 2,
-            2 => 3,
-            _ => u32::from(compares),
-        };
-        let filter = if aniso {
-            0x55
-        } else {
-            linear(self.min) << 4 | linear(self.mag) << 2 | u32::from(self.mip == 2)
-        };
-        D3D12_SAMPLER_DESC {
-            Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
-            AddressU: D3D12_TEXTURE_ADDRESS_MODE(self.address[0] as i32),
-            AddressV: D3D12_TEXTURE_ADDRESS_MODE(self.address[1] as i32),
-            AddressW: D3D12_TEXTURE_ADDRESS_MODE(self.address[2] as i32),
-            MipLODBias: self.bias,
-            MaxAnisotropy: if aniso {
-                self.anisotropy.clamp(1, 16)
-            } else {
-                1
-            },
-            ComparisonFunc: D3D12_COMPARISON_FUNC(self.compare.max(1) as i32),
-            BorderColor: self.border,
-            MinLOD: self.min_lod,
-            // Without a mip filter the console samples mip 0 only.
-            MaxLOD: if self.mip == 0 {
-                self.min_lod
-            } else {
-                self.max_lod
-            },
-        }
+#[cfg(feature = "diagnostics")]
+fn note_category(compare: u32, required: bool) {
+    use std::sync::atomic::AtomicU64;
+    static PLAIN_WITH_TEST: AtomicU64 = AtomicU64::new(0);
+    static COMPARE_WITHOUT_TEST: AtomicU64 = AtomicU64::new(0);
+    let count = match (required, (2..=7).contains(&compare)) {
+        (false, true) => &PLAIN_WITH_TEST,
+        (true, false) => &COMPARE_WITHOUT_TEST,
+        _ => return,
+    };
+    let descriptors = count.fetch_add(1, Ordering::Relaxed) + 1;
+    if descriptors.is_power_of_two() {
+        tracing::info!(descriptors, compare, required, "sampler heap: operation differs from comparison function heuristic");
     }
 }
 
@@ -90,24 +47,41 @@ fn secondary_bias(bits: u32) -> f32 {
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
 /// and threshold, comparison, border color, then tuning words.
 pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
+    console_for(words, PLAIN_HEAP.load(Ordering::Acquire).then_some(false))
+}
+
+fn console_for(words: &[u32; 27], comparison: Option<bool>) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
     let bias = f(11) + secondary_bias(words[12]);
-    Fields {
-        mag: words[1],
-        min: words[2],
-        mip: words[3],
-        mode: words[5],
-        address: [words[6], words[7], words[8]],
-        min_lod: f(9),
-        max_lod: f(10),
-        // D3D12 exposes one bias per sampler. This is the full-strength
-        // setting, independent of the bound view's TexturePerfModulation.
-        bias: if bias.is_finite() { bias.clamp(-16.0, 15.99) } else { 0.0 },
-        anisotropy: words[13],
-        compare: words[16],
-        border: [f(17), f(18), f(19), f(20)],
+    let mode = words[5];
+    let compare = words[16];
+    // Unclassified builds retain the original fallback. The console
+    // encodes a comparison function even on plain samplers.
+    let required = comparison.unwrap_or(!matches!(mode, 1 | 2) && (2..=7).contains(&compare));
+    #[cfg(feature = "diagnostics")]
+    if comparison.is_some() {
+        note_category(compare, required);
     }
-    .host()
+    let filter = larp_shader::emit::SamplerFilter::decode(
+        [words[1], words[2], words[3]],
+        mode,
+        words[13],
+        required,
+        [f(9), f(10)],
+    );
+    D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER(filter.filter as i32),
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE(words[6] as i32),
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE(words[7] as i32),
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE(words[8] as i32),
+        // D3D12 exposes one bias per sampler, independent of the bound view.
+        MipLODBias: if bias.is_finite() { bias.clamp(-16.0, 15.99) } else { 0.0 },
+        MaxAnisotropy: filter.max_anisotropy,
+        ComparisonFunc: D3D12_COMPARISON_FUNC(compare.max(1) as i32),
+        BorderColor: [f(17), f(18), f(19), f(20)],
+        MinLOD: filter.min_lod,
+        MaxLOD: filter.max_lod,
+    }
 }
 
 #[cfg(test)]
@@ -122,6 +96,55 @@ mod tests {
         words[13] = 1;
         words[16] = 1;
         words
+    }
+
+    #[test]
+    fn immediate_and_dynamic_sampler_filters_match_by_instruction() {
+        use larp_shader::emit::StaticSampler;
+        let mut words = point_1x();
+        words[9] = 2.0_f32.to_bits();
+        for mag in 0..4 {
+            for min in 0..4 {
+                for mip in 0..3 {
+                    for mode in 0..3 {
+                        for log_ratio in 0..=4 {
+                            for func in 0..8 {
+                                words[1..4].copy_from_slice(&[mag, min, mip]);
+                                words[5] = mode;
+                                words[13] = 1 << log_ratio;
+                                words[16] = func + 1;
+                                let raw = [
+                                    mode << 29 | func << 12 | log_ratio << 9,
+                                    0x00c0_0200,
+                                    mip << 26 | min << 22 | mag << 20,
+                                    0,
+                                ];
+                                for compare in [false, true] {
+                                    let s = StaticSampler::from_words_for(raw, compare);
+                                    let d = console_for(&words, Some(compare));
+                                    assert_eq!(s.filter, d.Filter.0 as u32, "{raw:x?}, {compare}");
+                                    assert_eq!(s.comparison, d.ComparisonFunc.0 as u32);
+                                    assert_eq!(s.max_anisotropy, d.MaxAnisotropy);
+                                    assert_eq!((s.min_lod, s.max_lod), (d.MinLOD, d.MaxLOD));
+                                    assert_eq!((s.min_lod, s.max_lod), if mip == 0 { (0.0, 0.0) } else { (2.0, 12.0) });
+                                    assert_eq!(d.Filter.0 & 0x180 == 0x80, compare);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plain_sampler_heap_ignores_the_default_compare_function() {
+        let mut w = point_1x();
+        w[16] = D3D12_COMPARISON_FUNC_LESS_EQUAL.0 as u32;
+        assert_eq!(console_for(&w, None).Filter, D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT);
+        assert_eq!(console_for(&w, Some(false)).Filter, D3D12_FILTER_MIN_MAG_MIP_POINT);
+        w[16] = D3D12_COMPARISON_FUNC_ALWAYS.0 as u32;
+        assert_eq!(console_for(&w, Some(true)).Filter, D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT);
     }
 
     #[test]

@@ -26,6 +26,7 @@ pub fn run(
     let original_hash = prepared.original_hash.clone();
     let hash = prepared.original_hash.to_hex();
     let build = larp_game::identify(&hash);
+    larp_gpu::set_plain_sampler_heap(build.is_some_and(|b| b.plain_sampler_heap));
     match build {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
