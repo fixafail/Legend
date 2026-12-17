@@ -467,3 +467,35 @@ fn compute_lane_select_wraps_and_ignores_exec() {
         }
     }
 }
+
+#[test]
+fn gfx103_legacy_multiply_adds_are_fused() {
+    use rdna2_oracle::asm::{vop2, vop3a};
+
+    // (1 + 2^-12)^2 - (1 + 2^-11) retains exactly 2^-24 in one rounding.
+    // The following products must instead be +0 even for infinity and NaN.
+    let values = [
+        [0x3f80_0800, 0x3f80_0800, 0xbf80_1000, 0],
+        [0, f32::INFINITY.to_bits(), 1f32.to_bits(), 0],
+        [f32::NEG_INFINITY.to_bits(), (-0.0f32).to_bits(), (-2f32).to_bits(), 0],
+        [f32::NAN.to_bits(), 0, 3f32.to_bits(), 0],
+        [(-0.0f32).to_bits(), f32::NAN.to_bits(), (-0.0f32).to_bits(), 0],
+    ];
+    let mut body = vop3a(0x140, 8, vgpr(1), vgpr(2), vgpr(3)).to_vec();
+    body.extend([v_mov_b32(9, vgpr(3)), vop2(6, 9, vgpr(1), 2)]);
+    for lanes in [32, 64] {
+        let case = OracleCase {
+            name: "gfx103_legacy_fma", wave64: lanes == 64, lanes,
+            output_dwords: 2, uniforms: [0; 4],
+            lane_inputs: values.into_iter().cycle().take(lanes as usize).collect(),
+            body: body.clone(),
+        };
+        let report = run_differential(&case).unwrap_or_else(|e| panic!("wave{lanes}: {e}"));
+        assert!(report.gpu_executed || report.is_warp);
+        eprintln!("wave{lanes} {} GPU={}", report.adapter_name, report.gpu_executed);
+        for (i, out) in report.outputs.iter().enumerate() {
+            let expected = [0x3380_0000, 0x3f80_0000, 0xc000_0000, 0x4040_0000, 0];
+            assert_eq!(out[..2], [expected[i % values.len()]; 2], "lane {i}");
+        }
+    }
+}

@@ -108,7 +108,7 @@ const PURE_32BIT_VALU: &[&str] = &[
     "v_fmac_f32",
     "v_mac_f32",
     "v_mad_f32",
-    "v_mad_legacy_f32",
+    "v_fma_legacy_f32",
     "v_fma_mix_f32",
     "v_min_f32",
     "v_max_f32",

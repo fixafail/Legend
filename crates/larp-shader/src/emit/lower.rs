@@ -3646,7 +3646,7 @@ fn scalar_made(p: &Program, st: &Structured, all: &[bool], per_lane: &[Value]) -
     const PLAIN: &[&str] = &[
         "v_mov_b32", "v_add_f32", "v_sub_f32", "v_subrev_f32", "v_mul_f32", "v_mul_legacy_f32",
         "v_rcp_f32", "v_rcp_iflag_f32", "v_rsq_f32", "v_sqrt_f32", "v_max_f32", "v_min_f32",
-        "v_fma_f32", "v_mad_f32", "v_mad_legacy_f32", "v_cvt_f32_u32", "v_cvt_f32_i32",
+        "v_fma_f32", "v_mad_f32", "v_fma_legacy_f32", "v_cvt_f32_u32", "v_cvt_f32_i32",
         "v_cvt_u32_f32", "v_cvt_i32_f32", "v_add_nc_u32", "v_sub_nc_u32", "v_subrev_nc_u32",
         "v_mul_lo_u32", "v_mul_hi_u32", "v_lshlrev_b32", "v_lshrrev_b32", "v_ashrrev_i32",
         "v_and_b32", "v_or_b32", "v_xor_b32", "v_not_b32", "v_lshl_add_u32", "v_add3_u32",
@@ -7877,7 +7877,8 @@ impl<'a> Lower<'a> {
     /// (a DXIL `FMul` and `FAdd` carry no fast-math flags, so the driver keeps them apart);
     /// without, DXIL `FMad`, which the driver may fuse.
     ///
-    /// Only these four take it. `v_mad_*`/`v_mac_*` are a multiply and an add already; f16,
+    /// Legacy FMA/FMAC use this too, except for a zero factor. Unfused
+    /// `v_mad_*`/`v_mac_*` are a multiply and an add already. The f16,
     /// f64 and mixed-precision multiply-adds, `v_div_fmas_f32`, the attribute interpolation
     /// and the double-word FMA of [`Self::norm_quotient`] (which needs one rounding) keep
     /// `FMad`.
@@ -7888,6 +7889,20 @@ impl<'a> Lower<'a> {
         let blk = self.cur;
         let m = self.s.m.bin(blk, Bin::Mul, a, b);
         self.s.m.bin(blk, Bin::Add, m, c)
+    }
+
+    /// RDNA 2 VOP2 6 and VOP3 320 use the DX9 zero rule inside a fused
+    /// operation. Testing the rounded product instead would lose cancellation
+    /// and catch underflow. Add positive zero even for an addend of -0.
+    fn legacy_fma(&mut self, a: V, b: V, addend: V) -> V {
+        let c = self.cur;
+        let zero = self.s.m.f32(0);
+        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+        let either = self.s.m.bin(c, Bin::Or, az, bz);
+        let sum = self.s.m.bin(c, Bin::Add, zero, addend);
+        let fused = self.fused(a, b, addend);
+        self.s.m.select(c, either, sum, fused)
     }
 
     /// Whether a rounding to a whole number ([`RCP_QUANTIZERS`]) reads the reciprocal `inst`
@@ -14404,7 +14419,7 @@ impl<'a> Lower<'a> {
                 let rf = self.as_float(r);
                 float(self, rf)
             }
-            "v_fmac_f32" | "v_mac_f32" | "v_mac_legacy_f32" => {
+            "v_fmac_f32" | "v_mac_f32" | "v_fmac_legacy_f32" => {
                 let (a, bb) = (f(self, 0)?, f(self, 1)?);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("an accumulator");
@@ -14417,20 +14432,18 @@ impl<'a> Lower<'a> {
                         let m = self.s.m.bin(c, Bin::Mul, a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
-                    _ => {
-                        let m = self.legacy_mul(inst, a, bb);
-                        self.s.m.bin(c, Bin::Add, m, acc)
-                    }
+                    _ => self.legacy_fma(a, bb, acc),
                 };
                 float(self, r)
             }
-            "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
+            "v_fma_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let m = if name == "v_mad_legacy_f32" {
-                    self.legacy_mul(inst, a, bb)
-                } else {
-                    self.s.m.bin(c, Bin::Mul, a, bb)
-                };
+                let r = self.legacy_fma(a, bb, cc);
+                float(self, r)
+            }
+            "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" => {
+                let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
+                let m = self.s.m.bin(c, Bin::Mul, a, bb);
                 let r = self.s.m.bin(c, Bin::Add, m, cc);
                 float(self, r)
             }
@@ -19505,13 +19518,11 @@ const RCP_CARRIERS: &[&str] = &[
     "v_mul_f32",
     "v_mul_legacy_f32",
     "v_mac_f32",
-    "v_mac_legacy_f32",
     "v_fmac_f32",
     "v_fmac_legacy_f32",
     "v_mad_f32",
     "v_madak_f32",
     "v_madmk_f32",
-    "v_mad_legacy_f32",
     "v_fma_f32",
     "v_fmaak_f32",
     "v_fmamk_f32",
@@ -20638,6 +20649,23 @@ mod int_image_load_tests {
         assert_eq!(on_mul, off_mul + 4, "one multiply each");
         assert_eq!(on_add, off_add + 4, "one add each");
         assert_eq!((off_flagged, on_flagged), (0, 0), "no fast-math flag anywhere");
+    }
+
+    #[test]
+    fn legacy_fma_obeys_the_same_split_policy() {
+        let mut body = vec![vop1(1, 7, 256 + 4)];
+        body.extend(vop3(0x140, 6, 256 + 1, 256 + 2, 256 + 3));
+        body.push(vop2(6, 7, 3, 256 + 2));
+        body.push(vop2(3, 0, 7, 256 + 6));
+        let shape = |split| {
+            let prev = super::TEST_FMA_SPLIT.replace(Some(split));
+            let dxil = emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), &body);
+            super::TEST_FMA_SPLIT.set(prev);
+            float_shape(&dxil)
+        };
+        let (f, mul, add, flags) = shape(false);
+        assert_eq!((f, flags), (1, 0));
+        assert_eq!(shape(true), (0, mul + 2, add + 2, 0));
     }
 
     /// What the switch does not touch: `v_mad_f32` is a multiply and an add already, and

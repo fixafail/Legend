@@ -939,6 +939,20 @@ fn exec_valu(
             "v_subrev_f32" => Machine::apply_f32_out_mods(v, f(1) - f(0)),
             "v_mul_f32" => Machine::apply_f32_out_mods(v, f(0) * f(1)),
             "v_mul_legacy_f32" => Machine::apply_f32_out_mods(v, rdna2_mul_legacy_f32(f(0), f(1))),
+            "v_fma_legacy_f32" | "v_fmac_legacy_f32" => {
+                let addend = if v.src.len() == 2 {
+                    f32::from_bits(m.vgpr[vdst as usize][lane])
+                } else {
+                    f(2)
+                };
+                let (a, b) = (f(0), f(1));
+                let sum = if a == 0.0 || b == 0.0 {
+                    0.0 + addend
+                } else {
+                    a.mul_add(b, addend)
+                };
+                Machine::apply_f32_out_mods(v, sum)
+            }
             "v_fma_f32" => Machine::apply_f32_out_mods(v, f(0).mul_add(f(1), f(2))),
             "v_fmac_f32" => {
                 let dst_f = f32::from_bits(m.vgpr[vdst as usize][lane]);

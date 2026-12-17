@@ -512,6 +512,21 @@ mod tests {
     }
 
     #[test]
+    fn gfx103_legacy_multiply_adds_are_fused() {
+        let words = [
+            0x0c10_0501u32, // VOP2 6
+            0xd506_0008, 0x0002_0501, // VOP3 form of VOP2 6
+            0xd540_0008, 0x040e_0501, // VOP3 320
+            0xbf81_0000,
+        ];
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let ops = decode(&bytes).unwrap();
+        assert_eq!(ops[0].name(), Some("v_fmac_legacy_f32"));
+        assert_eq!(ops[1].name(), Some("v_fmac_legacy_f32"));
+        assert_eq!(ops[2].name(), Some("v_fma_legacy_f32"));
+    }
+
+    #[test]
     fn decode_handles_branches_and_sorts_by_offset() {
         // Synthetic GFX10 program: s_cbranch_scc1 +2 -> v_add_f32 -> s_endpgm | v_mul_f32 -> s_endpgm
         let words: [u32; 5] = [
