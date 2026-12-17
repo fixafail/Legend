@@ -100,8 +100,8 @@ fn buddies(a: u64, b: u64) -> bool {
 pub(crate) enum Sym {
     Unknown,
     K(u32),
-    /// The lane's own value of a VGPR value from before the section.
-    Own(Value),
+    /// A pre-section VGPR and its original lane, even after a shuffle.
+    Own(Value, u32),
     /// A uniform value from before the section.
     Uni(Value),
     /// `op` over `lanes` of `mask ? src : ident` (`op` none: one lane).
@@ -128,6 +128,10 @@ pub(crate) enum Sym {
 pub(crate) enum Shape {
     K(u32),
     Value(Value),
+    /// Every lane takes the same raw VGPR from one fixed lane.
+    Broadcast(Value, u32),
+    /// Each lane takes the raw VGPR at its index XOR a within-half mask.
+    LaneXor(Value, u32),
     /// The lane's own `mask ? src : ident`.
     Masked(Value, Value, u32),
     /// `op` over every lane.
@@ -352,7 +356,7 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                     Some(x) => vec
                         .get(&x)
                         .cloned()
-                        .unwrap_or_else(|| (0..wave).map(|_| Sym::Own(x)).collect()),
+                        .unwrap_or_else(|| (0..wave).map(|l| Sym::Own(x, l)).collect()),
                     None => one(Sym::Unknown),
                 },
                 Operand::Scalar { code, .. } if code != NULL => match inst.read(Reg::S(code)) {
@@ -572,7 +576,8 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                 let b = src(1).unwrap_or_default();
                 (0..wave as usize)
                     .map(|l| match (a[l], b.get(l).copied(), mask) {
-                        (Sym::K(ident), Some(Sym::Own(x)), Some(m)) if masked.contains(&m) => {
+                        (Sym::K(ident), Some(Sym::Own(x, from)), Some(m))
+                            if from == l as u32 && masked.contains(&m) => {
                             Sym::Red {
                                 op: None,
                                 src: x,
@@ -702,7 +707,8 @@ fn shapes(
     let mut out = HashMap::new();
     let single = |s: Sym| match s {
         Sym::K(k) => Some(Shape::K(k)),
-        Sym::Own(x) | Sym::Uni(x) => Some(Shape::Value(x)),
+        Sym::Uni(x) => Some(Shape::Value(x)),
+        Sym::Own(x, from) => Some(Shape::Broadcast(x, from)),
         Sym::Red {
             op: Some(op),
             src,
@@ -749,10 +755,17 @@ fn per_lane(lanes: &[Sym], all: u64) -> Option<Shape> {
     {
         return Some(Shape::Masked(m.0, m.1, m.2));
     }
+    if let Sym::Own(x, mask) = first
+        && mask < 32
+        && lanes.iter().enumerate().all(|(l, &s)| s == Sym::Own(x, l as u32 ^ mask))
+    {
+        return Some(if mask == 0 { Shape::Value(x) } else { Shape::LaneXor(x, mask) });
+    }
     if lanes.iter().all(|&s| s == first) {
         return match first {
             Sym::K(k) => Some(Shape::K(k)),
-            Sym::Uni(x) | Sym::Own(x) => Some(Shape::Value(x)),
+            Sym::Uni(x) => Some(Shape::Value(x)),
+            Sym::Own(x, from) => Some(Shape::Broadcast(x, from)),
             Sym::Red {
                 op: Some(op),
                 src,
@@ -822,4 +835,41 @@ fn per_lane(lanes: &[Sym], all: u64) -> Option<Shape> {
         _ => return None,
     }
     Some(Shape::Prefix(op, src, mask, ident, inclusive))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn program(words: &[u32], wave64: bool) -> Program {
+        let code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        crate::ir::build(&code, wave64, 16).unwrap()
+    }
+
+    #[test]
+    fn raw_readlane_is_not_a_lane_local_copy() {
+        let p = program(&[
+            0xbe82_3dc1, // s_or_saveexec_b32 s2, -1
+            0xd760_0006, 0x0001_0300, // v_readlane_b32 s6, v0, 1
+            0xbefe_0302, // restore
+            0x7e10_0206, // v_mov_b32 v8, s6
+            0xe070_1000, 0x8002_0800, // store v8 so the lane read is live
+            0xbf81_0000,
+        ], false);
+        let (b, i) = p.blocks.iter().enumerate()
+            .find_map(|(b, block)| block.insts.iter().find(|i| i.name() == "v_readlane_b32").map(|i| (b, i)))
+            .expect("lane read");
+        let sec = sections(&p, b);
+        assert_eq!(sec.len(), 1);
+        let src = i.read(Reg::V(0)).unwrap();
+        let dst = i.write(Reg::S(6)).unwrap();
+        assert_eq!(sec.values().next().unwrap().shapes.get(&dst), Some(&Shape::Broadcast(src, 1)));
+        for width in [32, 64] {
+            let mut raw: Vec<_> = (0..width).map(|l| Sym::Own(src, l)).collect();
+            let all = if width == 64 { u64::MAX } else { u64::from(u32::MAX) };
+            assert_eq!(per_lane(&raw, all), Some(Shape::Value(src)));
+            raw.swap(1, 2);
+            assert_eq!(per_lane(&raw, all), None);
+        }
+    }
 }

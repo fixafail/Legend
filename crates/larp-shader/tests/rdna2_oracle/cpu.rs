@@ -446,7 +446,14 @@ pub fn execute(input: &CpuRunInput<'_>) -> Result<CpuRunOutput, CpuError> {
                 None
             }
             Fields::Valu(v) => {
-                if v.sdwa.is_some() || v.dpp.is_some() {
+                // Only a full-row mirror of an unmodified source is modelled here.
+                let mirror = name == "v_mov_b32" && v.abs == 0 && v.neg == 0
+                    && !v.clamp && v.omod == 0 && m.exec_active() == m.mask_for_wave()
+                    && m.lanes == m.lane_width()
+                    && matches!(v.dpp, Some(gfx10::Dpp::Row {
+                        ctrl: 0x140, row_mask: 15, bank_mask: 15, ..
+                    }));
+                if v.sdwa.is_some() || (v.dpp.is_some() && !mirror) {
                     return Err(CpuError::UnsupportedFeature {
                         offset: inst.offset,
                         detail: format!("SDWA/DPP modifier on `{name}`"),
@@ -560,6 +567,20 @@ fn exec_sop(
             let r = s64(0) & !s64(1);
             write64(m, r);
             m.scc = r != 0;
+        }
+        "s_or_saveexec_b32" => {
+            let old = m.exec as u32;
+            let new_exec = s32(0) | old;
+            write32(m, old);
+            m.write_scalar32(126, new_exec);
+            m.scc = new_exec != 0;
+        }
+        "s_or_saveexec_b64" => {
+            let old = m.exec;
+            let new_exec = s64(0) | old;
+            write64(m, old);
+            m.exec = new_exec;
+            m.scc = new_exec != 0;
         }
         "s_and_saveexec_b32" => {
             let old = m.exec as u32;
@@ -770,6 +791,7 @@ fn exec_valu(
         let f = |i: usize| m.read_op_f32(v, i, lane);
 
         results[lane] = match name {
+            "v_mov_b32" if v.dpp.is_some() => m.read_op_u32(v.src[0], (lane / 16) * 16 + 15 - lane % 16),
             "v_mov_b32" => u(0),
             "v_not_b32" => !u(0),
             "v_and_b32" => u(0) & u(1),

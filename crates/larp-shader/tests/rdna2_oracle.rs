@@ -295,3 +295,36 @@ fn wave_mask_branches_keep_the_full_exec() {
         }
     }
 }
+
+/// Raw lane values that leave an all-lanes section must retain their
+/// source lane. Exercise the other half of a split wave as well.
+#[test]
+fn raw_lane_moves_in_whole_wave_sections() {
+    for (lanes, save, restore) in [
+        (32, 0xbe82_3dc1, 0xbefe_0302),
+        (64, 0xbe82_25c1, 0xbefe_0402),
+    ] {
+        for pick in [Some(1u32), Some(lanes - 1), None] {
+            let mut body = vec![save]; // s_or_saveexec s2, -1
+            if let Some(lane) = pick {
+                // readlane s6, v1, lane
+                body.extend([0xd760_0006, ((128 + lane) << 9) | 0x101, restore, v_mov_b32(8, sgpr(6))]);
+            } else {
+                // v_mov_b32 v8, v1 row_mirror
+                body.extend([0x7e10_02fa, 0xff09_4001, restore]);
+            }
+            let case = OracleCase {
+                name: "whole_wave_raw", wave64: lanes == 64, lanes,
+                output_dwords: 1, uniforms: [0; 4],
+                lane_inputs: (0..lanes).map(|i| [i, 0, 0, 0]).collect(),
+                body,
+            };
+            let report = run_differential(&case)
+                .unwrap_or_else(|e| panic!("lanes {lanes} pick {pick:?}: {e}"));
+            assert!(report.gpu_executed || report.is_warp);
+            for (i, out) in report.outputs.iter().enumerate() {
+                assert_eq!(out[0], pick.unwrap_or(i as u32 ^ 15));
+            }
+        }
+    }
+}

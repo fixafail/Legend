@@ -5998,6 +5998,33 @@ impl<'a> Lower<'a> {
         let (op, src, mask, ident, prefix) = match shape {
             Shape::K(k) => return Ok(self.s.m.i32(k)),
             Shape::Value(v) => return self.i32_of(v),
+            Shape::Broadcast(v, _) | Shape::LaneXor(v, _) => {
+                // Raw moves require the original lane to exist and participate.
+                // A whole-wave section inside divergent flow cannot restore
+                // host lanes that already took a different path.
+                if !self.console_lanes || self.local
+                    || !self.s.threads.is_some_and(|t| t.iter().product::<u32>() == self.wave())
+                    || !forward_wave_votes(self.x.st)
+                    || !self.whole_blocks().is_some_and(|a| a[self.cur_ir])
+                    || !self.all_lanes(self.cur_ir)
+                {
+                    return Err("a whole-wave lane move without a complete wave");
+                }
+                self.cross_lane(false)?;
+                let x = self.i32_of(v)?;
+                if let Shape::LaneXor(_, mask) = shape {
+                    let lane = self.lane_index();
+                    let k = self.s.m.i32(mask);
+                    let src = self.s.m.bin(self.cur, Bin::Xor, lane, k);
+                    return Ok(self.read_lane(x, src));
+                }
+                let Shape::Broadcast(_, from) = shape else { unreachable!() };
+                let src = self.s.m.i32(from);
+                return Ok(match self.exchange {
+                    Some((slot, false, _)) => self.exchanged_lane(slot, x, src),
+                    _ => self.read_lane(x, src),
+                });
+            }
             Shape::Active(op, src, mask, ident) => (op, src, mask, ident, None),
             Shape::ActiveF64(lo, hi, mask, high) => {
                 return self.active_f64_sum(lo, hi, mask, high);
@@ -9954,6 +9981,25 @@ impl<'a> Lower<'a> {
         let lane = self.s.m.select(c, any, flo, me);
         let at = self.read_lane(x, lane);
         self.s.m.select(c, any, at, first)
+    }
+
+    /// One source lane writes, both halves read, then release the slot.
+    /// The caller has proved that the group reaches both barriers.
+    fn exchanged_lane(&mut self, slot: u32, a: V, lane: V) -> V {
+        let cl = self.console_lane();
+        let is = self.s.m.cmp(self.cur, pred::EQ, cl, lane);
+        let k = self.exchange_pair(slot);
+        let at = self.begin_guarded(Some(is));
+        let lds = self.s.lds();
+        let ptr = self.s.m.element(self.cur, lds, k);
+        self.s.m.store(self.cur, ptr, a);
+        self.end_guarded(at, &[]);
+        let c2 = self.cur;
+        self.group_sync(c2);
+        let ptr = self.s.m.element(c2, lds, k);
+        let r = self.s.m.load(c2, ptr);
+        self.group_sync(c2);
+        r
     }
 
     fn read_lane(&mut self, x: V, lane: V) -> V {
@@ -14554,19 +14600,7 @@ impl<'a> Lower<'a> {
                         let r = self.lane_reads(inst, a, lane);
                         return int(self, r);
                     }
-                    let cl = self.console_lane();
-                    let is = self.s.m.cmp(self.cur, pred::EQ, cl, lane);
-                    let k = self.exchange_pair(slot);
-                    let at = self.begin_guarded(Some(is));
-                    let lds = self.s.lds();
-                    let ptr = self.s.m.element(self.cur, lds, k);
-                    self.s.m.store(self.cur, ptr, a);
-                    self.end_guarded(at, &[]);
-                    let c2 = self.cur;
-                    self.group_sync(c2);
-                    let ptr = self.s.m.element(c2, lds, k);
-                    let r = self.s.m.load(c2, ptr);
-                    self.group_sync(c2);
+                    let r = self.exchanged_lane(slot, a, lane);
                     return int(self, r);
                 }
                 let r = self.read_lane(a, lane);
