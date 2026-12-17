@@ -1238,6 +1238,18 @@ impl<'a> Tracer<'a> {
         })
     }
 
+    /// Reaching a predecessor is a lane fact. A wave-wide branch out
+    /// of it says nothing about the individual lane's condition.
+    fn add_edge_facts(lanes: &Structured, q: usize, block: usize, known: &mut Known) {
+        known.push((lanes.reach[q], true));
+        if let LaneExit::Branch { when, taken, not_taken } = lanes.exits[q]
+            && taken != not_taken
+            && !lanes.wide.contains(&q)
+        {
+            known.push((when, taken == block));
+        }
+    }
+
     /// The one edge into the join `block` that lanes satisfying `known`
     /// can have taken, if the lanes' paths ([`Structured`]) rule out every
     /// other: the console compiler loads a descriptor (or clears an
@@ -1256,16 +1268,7 @@ impl<'a> Tracer<'a> {
         let mut only = None;
         for (j, &q) in preds.iter().enumerate() {
             let n = known.len();
-            known.push((lanes.reach[q], true));
-            if let LaneExit::Branch {
-                when,
-                taken,
-                not_taken,
-            } = lanes.exits[q]
-                && taken != not_taken
-            {
-                known.push((when, taken == block));
-            }
+            Self::add_edge_facts(lanes, q, block, known);
             let possible = self.meet(lanes, known);
             known.truncate(n);
             if possible {
@@ -1920,16 +1923,7 @@ impl<'a> Tracer<'a> {
         let mut args = Vec::new();
         for (j, &q) in preds.iter().enumerate() {
             let n = known.len();
-            known.push((lanes.reach[q], true));
-            if let LaneExit::Branch {
-                when,
-                taken,
-                not_taken,
-            } = lanes.exits[q]
-                && taken != not_taken
-            {
-                known.push((when, taken == block));
-            }
+            Self::add_edge_facts(lanes, q, block, known);
             let arg = if self.meet(lanes, known) {
                 let edge: Vec<Term> = words
                     .iter()
@@ -2459,6 +2453,35 @@ mod tests {
             panic!("expected a built descriptor");
         };
         assert_eq!(address.dynamic, Some(scalar));
+    }
+
+    #[test]
+    fn wave_decisions_do_not_filter_a_lanes_descriptor_sources() {
+        let layout = [RootParam {
+            root: RootType::Table, table_offset_dwords: 0, sgprs: 1,
+            base_register: 0, user_data: 0, slot: 0,
+        }];
+        let words = [
+            0xbe81_0380u32, // s1 = 0, high half of the table
+            0xf408_0100, 0xfa00_0000, // s_load_dwordx4 s[4:7], s[0:1], 0
+            0x7d84_0081, 0xbf86_0002, // lane 1, branch on vccz to join
+            0xf408_0100, 0xfa00_0020, // replace descriptor on fallthrough
+            0xe030_0000, 0x8001_0100, // buffer_load_dword v1, off, s[4:7], 0
+            0xbf81_0000,
+        ];
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let p = crate::ir::build(&bytes, true, 8).unwrap();
+        for wide in [false, true] {
+            let blocks = if wide { [0].into() } else { Default::default() };
+            let lanes = crate::structure::structure_wide(&p, &blocks).unwrap();
+            let LaneExit::Branch { when, taken, .. } = lanes.exits[0] else { panic!() };
+            let resources = track(&p, &layout, HwStage::Cs, Some(&lanes)).unwrap();
+            assert_eq!(resources.descriptors[0].source.leaves().len(), 2);
+            let t = Tracer::new(&p, &layout, HwStage::Cs, Some(&lanes)).unwrap();
+            let mut known = vec![(when, false)];
+            assert_eq!(t.only_edge(taken, &mut known).is_none(), wide);
+            assert_eq!(known, [(when, false)]);
+        }
     }
 
     #[test]
