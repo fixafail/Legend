@@ -623,6 +623,8 @@ fn exec_sop(
             write32(m, r);
             m.scc = r != 0;
         }
+        "s_cmp_eq_u64" => m.scc = s64(0) == s64(1),
+        "s_cmp_lg_u64" => m.scc = s64(0) != s64(1),
         "s_cmp_eq_u32" | "s_cmp_eq_i32" => m.scc = s32(0) == s32(1),
         "s_cmp_lg_u32" | "s_cmp_lg_i32" => m.scc = s32(0) != s32(1),
         "s_cmp_gt_u32" => m.scc = s32(0) > s32(1),

@@ -622,6 +622,30 @@ pub fn emit(
     })
 }
 
+/// A VCC or mask-derived SCC branch does not itself narrow EXEC. In
+/// forward compute code that never changes EXEC, the skipped work can
+/// affect *every* lane. Each decision must be made by the entire wave.
+/// Require a single full console wave in the group on either host,
+/// with no unrelated control flow around the inserted barriers.
+fn full_exec_votes(
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+) -> Option<std::collections::HashSet<usize>> {
+    let crate::native::StageIo::Cs(cs) = native.io else { return None };
+    if !st.wide.is_empty() || !st.wave_any.iter().any(Option::is_some)
+        || cs.threads.iter().product::<u32>() != if native.wave64 { 64 } else { 32 }
+        || !lower::forward_wave_votes(st)
+        || p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            i.write(ir::Reg::S(ir::EXEC)).is_some()
+                || i.write(ir::Reg::S(ir::EXEC + 1)).is_some()
+        })
+    {
+        return None;
+    }
+    Some(st.wave_any.iter().enumerate().filter_map(|(b, vote)| vote.map(|_| b)).collect())
+}
+
 /// [`emit`]: the forms tried.
 fn emit_forms(
     c: &Container,
@@ -639,6 +663,15 @@ fn emit_forms(
     let _hash = by_hash::enter_hash(by_hash::hash(c));
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    // Keep the normal retry ladder, including the host wave-size check.
+    let (together, tracked);
+    let (st, res) = if let Some(votes) = full_exec_votes(native, p, st) {
+        together = structure::structure_wide(p, &votes)?;
+        tracked = resource::track(p, &native.layout, native.stage, Some(&together))?;
+        (&together, &tracked)
+    } else {
+        (st, res)
+    };
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.

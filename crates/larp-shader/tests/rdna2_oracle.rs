@@ -258,3 +258,40 @@ fn first_active_lane_without_another_wave_instruction() {
     assert!(report.emitted_wave_size.is_some());
     assert!(report.gpu_executed || report.is_warp);
 }
+
+/// A wave vote does not narrow EXEC. The marker must reach the entire
+/// wave or none of it, including lanes whose own compare was false.
+#[test]
+fn wave_mask_branches_keep_the_full_exec() {
+    for lanes in [32, 64] {
+        let eq = if lanes == 64 { 0xbf12_806a } else { 0xbf06_806a };
+        let ne = if lanes == 64 { 0xbf13_806a } else { 0xbf07_806a };
+        for (branch, compare, write_if_any) in [
+            (0xbf86_0001, None, true),      // branch on VCC zero
+            (0xbf87_0001, None, false),     // branch on VCC nonzero
+            (0xbf84_0001, Some(ne), true),  // branch on !(VCC != 0)
+            (0xbf85_0001, Some(eq), true),  // branch on VCC == 0
+            (0xbf84_0001, Some(eq), false), // branch on !(VCC == 0)
+        ] {
+            for mask in [0u64, 1, 1 << (lanes - 1), 0x5555_5555_5555_5555, u64::MAX] {
+                let mut body = vec![v_cmp_eq_u32(imm_u(1), 1)];
+                body.extend(compare);
+                body.extend([branch, v_mov_b32(8, imm_u(47))]);
+                let case = OracleCase {
+                    name: "wave_mask_branch", wave64: lanes == 64, lanes,
+                    output_dwords: 1, uniforms: [0; 4],
+                    lane_inputs: (0..lanes).map(|i| [((mask >> i) & 1) as u32, 0, 0, 0]).collect(),
+                    body,
+                };
+                let report = run_differential(&case)
+                    .unwrap_or_else(|e| panic!("lanes {lanes} branch {branch:x} mask {mask:x}: {e}"));
+                assert!(report.gpu_executed || report.is_warp);
+                let expected = if (mask != 0) == write_if_any { 47 } else { 0 };
+                assert!(report.outputs.iter().all(|lane| lane[0] == expected));
+                if mask == 1 && compare.is_none() {
+                    eprintln!("wave{lanes} {branch:x} on {} GPU={}", report.adapter_name, report.gpu_executed);
+                }
+            }
+        }
+    }
+}
