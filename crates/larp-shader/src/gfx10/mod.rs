@@ -228,41 +228,38 @@ fn far_jump<'a>(
     setpc: &Instruction,
     len: usize,
 ) -> Result<Option<usize>, ShaderError> {
-    let n = setpc.words[0] & 0xFF;
-    let mut delta = None;
-    let mut at = setpc.offset;
-    for _ in 0..4 {
-        let Some(prev) = before(at) else {
-            break;
-        };
-        if prev.offset + 4 * prev.words.len() != at {
-            break;
-        }
-        let w = prev.words[0];
-        let (sdst, ssrc0, ssrc1) = ((w >> 16) & 0x7F, w & 0xFF, (w >> 8) & 0xFF);
-        match (prev.encoding, prev.name()) {
-            (Encoding::Sop2, Some(op @ ("s_add_u32" | "s_sub_u32")))
-                if sdst == n && ssrc0 == n && ssrc1 == 0xFF && delta.is_none() =>
-            {
-                // The low dword of a signed 64-bit offset: a backward jump
-                // adds a negative one (its high dword is -1).
-                let literal = i64::from(prev.words[1] as i32);
-                delta = Some(if op == "s_add_u32" { literal } else { -literal });
-            }
-            (Encoding::Sop1, Some("s_getpc_b64")) if sdst == n => {
-                let Some(delta) = delta else { break };
-                // s_getpc_b64 yields the address of the instruction after it.
-                return usize::try_from(prev.offset as i64 + 4 + delta)
-                    .ok()
-                    .filter(|&t| t < len)
-                    .map(Some)
-                    .ok_or(isa(setpc.offset, "far jump target outside the code"));
-            }
-            _ => {}
-        }
-        at = prev.offset;
+    // Match only the contiguous compiler sequence. Skipping even one
+    // unknown instruction can lose a write to either SGPR or to SCC.
+    let prev = |at| before(at).filter(|p| p.offset + 4 * p.words.len() == at);
+    let Some(hi) = prev(setpc.offset) else { return Ok(None) };
+    let Some(lo) = prev(hi.offset) else { return Ok(None) };
+    let Some(pc) = prev(lo.offset) else { return Ok(None) };
+    let sub = match (lo.name(), hi.name()) {
+        (Some("s_add_u32"), Some("s_addc_u32")) => false,
+        (Some("s_sub_u32"), Some("s_subb_u32")) => true,
+        _ => return Ok(None),
+    };
+    let dst = |i: &Instruction| (i.words[0] >> 16) & 0x7f;
+    let src0 = |i: &Instruction| i.words[0] & 0xff;
+    let src1 = |i: &Instruction| (i.words[0] >> 8) & 0xff;
+    let n = src0(setpc);
+    if pc.name() != Some("s_getpc_b64") || dst(pc) != n
+        || dst(lo) != n || src0(lo) != n || src1(lo) != 0xff
+        || dst(hi) != n + 1 || src0(hi) != n + 1
+    {
+        return Ok(None);
     }
-    Ok(None)
+    let literal = i64::from(lo.words[1] as i32);
+    // Sign extension into the high word: inline -1 or zero.
+    if src1(hi) != if literal < 0 { 193 } else { 128 } {
+        return Ok(None);
+    }
+    let delta = if sub { -literal } else { literal };
+    usize::try_from(pc.offset as i64 + 4 + delta)
+        .ok()
+        .filter(|&t| t < len)
+        .map(Some)
+        .ok_or(isa(setpc.offset, "far jump target outside the code"))
 }
 
 fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
@@ -524,6 +521,44 @@ mod tests {
         assert_eq!(ops[0].name(), Some("v_fmac_legacy_f32"));
         assert_eq!(ops[1].name(), Some("v_fmac_legacy_f32"));
         assert_eq!(ops[2].name(), Some("v_fma_legacy_f32"));
+    }
+
+    #[test]
+    fn far_jump_requires_an_intact_pc_pair() {
+        let resolve = |words: &[u32]| {
+            let code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let mut at = 0;
+            let mut ops = Vec::new();
+            while at < code.len() {
+                let op = instruction(&code, at).unwrap();
+                at += 4 * op.words.len();
+                ops.push(op);
+            }
+            let end = ops.pop().unwrap();
+            far_jump(|pc| ops.iter().rev().find(|i| i.offset < pc), &end, 1024).unwrap()
+        };
+        let get = 0xbe84_1f00;
+        let add = 0x8004_ff04;
+        let carry = 0x8205_8005;
+        let set = 0xbe80_2004;
+        assert_eq!(resolve(&[get, add, 256, carry, set]), Some(260));
+        assert_eq!(resolve(&[get, 0x8084_ff04, 4, 0x8285_8005, set]), Some(0));
+        assert_eq!(resolve(&[get, add, (-4i32) as u32, 0x8205_c105, set]), Some(0));
+        for change in [
+            0x8004_8404, // s_add_u32 s4, s4, 4
+            0xbe85_0380, // s_mov_b32 s5, 0
+            0xbe84_0480, // s_mov_b64 s[4:5], 0
+            0x7e08_0500, // v_readfirstlane_b32 s4, v0
+            0x8205_8005, // a second carry
+        ] {
+            for at in [1, 3, 4] {
+                let mut words = vec![get, add, 256, carry, set];
+                words.insert(at, change);
+                assert_eq!(resolve(&words), None, "{change:#x} at {at}");
+            }
+        }
+        assert_eq!(resolve(&[get, add, 256, 0x8285_8005, set]), None);
+        assert_eq!(resolve(&[get, add, 256, 0x8205_8105, set]), None);
     }
 
     #[test]
