@@ -642,13 +642,12 @@ fn regs_of(op: &Operand) -> Vec<Reg> {
 /// The VGPRs whose old value `inst` reads in the lanes it writes, as the lowering reads it:
 /// an accumulator (`v_fmac_f32`, `v_mac_*`, `v_dot*c`), `v_writelane_b32` (the other lanes
 /// keep theirs), and a write of part of a register (a 16-bit result, an SDWA destination
-/// that keeps the other bits, a `_d16` load). [`crate::ir::operand_reads`] leaves them out.
+/// that keeps the other bits, a `_d16` load). [`crate::ir::operand_reads`] already includes the accumulators.
 fn old_reads(inst: &Inst) -> Vec<Reg> {
     let name = inst.name();
     let keeps = match &inst.fields {
         Fields::Valu(v) => {
-            name.contains("mac_")
-                || name.starts_with("v_dot") && name.contains("c_")
+            crate::ir::accumulates(name)
                 || name == "v_writelane_b32"
                 || match v.sdwa {
                     Some(s) => s.dst_sel < 6 && s.dst_unused == 2,

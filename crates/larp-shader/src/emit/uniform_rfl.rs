@@ -666,7 +666,7 @@ fn collect_free(
                 let inst = &p.blocks[b].insts[i];
                 let k = valu_kind(inst)?;
                 let mask_reg = select_mask_reg(inst);
-                for reg in super::made::operands(p, inst) {
+                for reg in crate::ir::operand_reads(p, inst) {
                     match reg {
                         Reg::S(c) if c == EXEC || c == EXEC + 1 => {}
                         Reg::S(c) if mask_reg.is_some_and(|m| c == m || c == m + 1) => {}
@@ -703,7 +703,7 @@ fn collect_free(
                         return None;
                     }
                     compares.insert((cb, ci));
-                    for reg in super::made::operands(p, cinst) {
+                    for reg in crate::ir::operand_reads(p, cinst) {
                         match reg {
                             Reg::S(c) if c == EXEC || c == EXEC + 1 => {}
                             Reg::S(_) | Reg::Scc => {
@@ -1177,7 +1177,7 @@ pub(super) fn find(
                 let mut facts = vec![(st.reach[b], true)];
                 facts.extend(st.guards[b][i].map(|g| (g, true)));
                 let mask_reg = select_mask_reg(inst);
-                let mut ok = super::made::operands(p, inst).into_iter().all(|reg| match reg {
+                let mut ok = crate::ir::operand_reads(p, inst).into_iter().all(|reg| match reg {
                     Reg::S(c) if c == EXEC || c == EXEC + 1 => true,
                     Reg::S(c) if mask_reg.is_some_and(|m| c == m || c == m + 1) => true,
                     Reg::S(_) | Reg::Scc => inst

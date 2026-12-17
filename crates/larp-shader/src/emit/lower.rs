@@ -1702,8 +1702,7 @@ fn value_is_group_uniform(
                             if i_ok
                                 && (ctx.st.guards[db][di].is_some()
                                     || super::made::partial(name)
-                                    || name.contains("mac_")
-                                    || (name.starts_with("v_dot") && name.contains("c_"))
+                                    || crate::ir::accumulates(name)
                                     || name == "v_swap_b32")
                             {
                                 check_old_dst(memo, &mut i_ok, &mut i_cyc);
@@ -13962,7 +13961,7 @@ impl<'a> Lower<'a> {
             // (the same answer as from the registers in every lane that runs it).
             let free = (self.scalars.compares.contains(&(b, i))
                 || self.uniform_rfl.free_compares.contains(&(b, i)))
-                && super::made::operands(self.x.p, inst)
+                && crate::ir::operand_reads(self.x.p, inst)
                     .into_iter()
                     .filter(|r| matches!(r, Reg::V(_)))
                     .all(|r| inst.read(r).is_some_and(|x| self.free.contains_key(&x)));
@@ -14003,7 +14002,7 @@ impl<'a> Lower<'a> {
                 if self.scalars.needed.contains(&w)
                     || self.uniform_rfl.free_values.contains(&w) =>
             {
-                super::made::operands(self.x.p, inst)
+                crate::ir::operand_reads(self.x.p, inst)
                     .into_iter()
                     .filter(|r| matches!(r, Reg::V(_)))
                     .all(|r| inst.read(r).is_some_and(|x| self.free.contains_key(&x)))

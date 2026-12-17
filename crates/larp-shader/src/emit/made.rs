@@ -136,19 +136,6 @@ pub(super) fn partial(name: &str) -> bool {
         .is_some_and(|t| t.ends_with("16") || t.ends_with('8'))
 }
 
-/// The registers an instruction reads as operands ([`crate::ir::operand_reads`]) and, for
-/// one that adds into its destination (`v_fmac_f32` and the like), the destination: its old
-/// value is an operand there, which the lowering reads as one.
-pub(super) fn operands(p: &Program, inst: &Inst) -> Vec<Reg> {
-    let mut regs = crate::ir::operand_reads(p, inst);
-    let name = inst.name();
-    let accumulates = name.contains("mac_") || name.starts_with("v_dot") && name.contains("c_");
-    if accumulates && let Fields::Valu(v) = &inst.fields && let Some(Operand::Vector { reg, .. }) = v.dst {
-        regs.push(Reg::V(reg));
-    }
-    regs
-}
-
 /// The registers of the lane mask a select reads (not operands made of scalars: the compare
 /// that wrote the mask is asked instead).
 fn select_mask(inst: &Inst) -> Option<u8> {
@@ -453,7 +440,7 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
                 let mut facts = vec![(st.reach[b], true)];
                 facts.extend(st.guards[b][i].map(|g| (g, true)));
                 let mask = select_mask(inst);
-                let mut ok = operands(p, inst).into_iter().all(|reg| match reg {
+                let mut ok = crate::ir::operand_reads(p, inst).into_iter().all(|reg| match reg {
                     // (every vector instruction reads EXEC; [`kind`] takes none that names it)
                     Reg::S(c) if c == EXEC || c == EXEC + 1 => true,
                     Reg::S(c) if mask.is_some_and(|m| c == m || c == m + 1) => true,
@@ -564,7 +551,7 @@ fn alike(
     };
     let vectors = |b: usize, i: usize| {
         let inst = &p.blocks[b].insts[i];
-        operands(p, inst)
+        crate::ir::operand_reads(p, inst)
             .into_iter()
             .filter(|r| matches!(r, Reg::V(_)))
             .filter_map(|r| inst.read(r))

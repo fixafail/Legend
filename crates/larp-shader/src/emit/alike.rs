@@ -685,6 +685,41 @@ mod tests {
             .unwrap()
     }
 
+    #[test]
+    fn varying_accumulator_is_an_operand_even_with_full_exec() {
+        let vop2 = |op: u32, dst: u32| op << 25 | dst << 17 | 1 << 9 | int(1);
+        let (p, st, a) = analysed(
+            &[
+                vop1(V_MOV_B32, 1, int(1)),
+                vop2(0x2b, 0),
+                vop2(0x2b, 1),
+                vop2(0x08, 2),
+                S_ENDPGM,
+            ],
+            &[
+                "v_mov_b32 v1, 1",
+                "v_fmac_f32 v0, 1, v1",
+                "v_fmac_f32 v1, 1, v1",
+                "v_mul_f32 v2, 1, v1",
+                "s_endpgm",
+            ],
+            |_| Vec::new(),
+        );
+        assert!(st.guards[0][1].is_none());
+        assert!(!a.holds(written(&p, 4, Reg::V(0)), 0));
+        assert!(a.holds(written(&p, 8, Reg::V(1)), 0));
+        assert!(a.holds(written(&p, 12, Reg::V(2)), 0));
+        let count = |index: usize, dst: u8| {
+            crate::ir::operand_reads(&p, &p.blocks[0].insts[index])
+                .iter()
+                .filter(|&&reg| reg == Reg::V(dst))
+                .count()
+        };
+        assert_eq!(count(1, 0), 1);
+        assert_eq!(count(2, 1), 1);
+        assert_eq!(count(3, 2), 0);
+    }
+
     /// A first-lane read behind a branch on a lane mask makes the scalar that a later branch
     /// (around a block where the halves must meet) goes by: the halves cannot vote on that
     /// scalar branch, so the lane-mask branch around the read is the one to take by the whole

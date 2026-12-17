@@ -2400,6 +2400,15 @@ const DROPPED: &[&str] = &[
 /// Registers read, registers written.
 type Effects = (Vec<Reg>, Vec<Reg>);
 
+/// The previous destination is an arithmetic input even with full EXEC.
+pub(crate) fn accumulates(name: &str) -> bool {
+    matches!(
+        name,
+        "v_fmac_f32" | "v_fmac_legacy_f32" | "v_mac_f32" | "v_fmac_f16" | "v_mac_f16"
+            | "v_pk_fmac_f16" | "v_dot2c_f32_f16" | "v_dot4c_i32_i8"
+    )
+}
+
 /// The registers `inst` of `p` reads as operands: its reads without the old
 /// value of a VGPR it only writes.
 pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
@@ -2684,6 +2693,9 @@ fn effects(
     }
     if vector {
         r.extend(mask(EXEC));
+        if accumulates(name) && let Fields::Valu(v) = fields && let Some(d) = &v.dst {
+            regs(d, &mut r)?;
+        }
     }
     let mut seen = Vec::with_capacity(r.len());
     r.retain(|reg| {
