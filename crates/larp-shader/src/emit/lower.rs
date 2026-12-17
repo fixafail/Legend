@@ -6168,7 +6168,7 @@ impl<'a> Lower<'a> {
                 None => {
                     let rb = bits(self, r);
                     let c = self.cur;
-                    let (lo, hi) = self.exchange_halves(c, rb);
+                    let (lo, hi) = self.exchange_halves_or(c, rb, ident);
                     let (lo, hi) = (back(self, lo), back(self, hi));
                     match op {
                         Op::AddU | Op::AddF => self.s.m.bin(c, Bin::Add, lo, hi),
@@ -8484,6 +8484,15 @@ impl<'a> Lower<'a> {
     /// `exchange`: each host wave gives `mine` (the same in all its lanes) for its half; both get
     /// (lower half's, upper half's). A group with no upper half gets 0 for it.
     fn exchange_halves(&mut self, at: usize, mine: V) -> (V, V) {
+        self.exchange_halves_or(at, mine, 0)
+    }
+
+    fn unpaired_tail(&self) -> Option<u32> {
+        let n = self.s.threads?.iter().product::<u32>();
+        (n > 64 && (1..=32).contains(&(n % 64))).then_some(n & !63)
+    }
+
+    fn exchange_halves_or(&mut self, at: usize, mine: V, identity: u32) -> (V, V) {
         let Some((slot, small, _)) = self.exchange.as_ref().map(|(a, b, _)| (*a, *b, ())) else {
             let z = self.s.m.i32(0);
             return (mine, z);
@@ -8513,10 +8522,21 @@ impl<'a> Lower<'a> {
         self.group_sync(at);
         let one = self.s.m.i32(1);
         let k1 = self.s.m.bin(at, Bin::Add, pair, one);
+        // The last console wave may have only the lower half. Never
+        // read an unwritten upper slot, even as the input of a select.
+        let tail = self.unpaired_tail().map(|base| {
+            let (thread, first) = (self.console_thread(), self.s.m.i32(base));
+            self.s.m.cmp(at, pred::IUGE, thread, first)
+        });
+        let k1 = tail.map_or(k1, |t| self.s.m.select(at, t, pair, k1));
         let p0 = self.s.m.element(at, lds, pair);
         let p1 = self.s.m.element(at, lds, k1);
         let lo = self.s.m.load(at, p0);
         let hi = self.s.m.load(at, p1);
+        let hi = tail.map_or(hi, |t| {
+            let absent = self.s.m.i32(identity);
+            self.s.m.select(at, t, absent, hi)
+        });
         // the slots are written again only after every thread read them
         self.group_sync(at);
         (lo, hi)
@@ -8563,7 +8583,7 @@ impl<'a> Lower<'a> {
             let z = self.s.m.i32(0);
             return ((a, z), (b, z));
         };
-        if small || self.local {
+        if small || self.local || self.unpaired_tail().is_some() {
             return (self.exchange_halves(at, a), self.exchange_halves(at, b));
         }
         let Some(extra) = self.exchange_extra else {

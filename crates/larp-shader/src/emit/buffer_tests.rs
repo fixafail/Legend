@@ -1820,6 +1820,25 @@ pub(super) mod gpu {
     }
 
     #[test]
+    fn last_wave_ballot_excludes_an_absent_half() {
+        let body = [
+            0x7d82_0087, // 7 < v0
+            0xbe86_106a, // s_bcnt1_i32_b64 s6, vcc
+            v_cmp_eq_v0(64), s_and_saveexec_vcc64(20),
+            vop1(1, 0, sgpr(6)), // thread 64 writes the count for the last wave
+        ];
+        for group in [80, 96, 97, 128] {
+            let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+            let shader = build_cs_with(&body, false, [group, 1, 1], true, true);
+            lower::TEST_HOST_WAVE32.set(was);
+            validate_dxil(&shader.dxil, "last Wave64 ballot");
+            run_cases(&shader, &[[1; 4]], |device, _, value| {
+                assert_eq!(value, group - 64, "{device} group {group}");
+            });
+        }
+    }
+
+    #[test]
     fn partial_split_assigns_every_thread_once() {
         for threads in [[6, 6, 1], [8, 6, 1], [48, 1, 1], [64, 1, 1], [8, 14, 1]] {
             let group = threads.iter().product::<u32>();
