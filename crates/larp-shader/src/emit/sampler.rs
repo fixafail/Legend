@@ -34,6 +34,17 @@ pub struct StaticSampler {
 impl Eq for StaticSampler {}
 
 impl StaticSampler {
+    /// Selects the sampler category required by the instruction.
+    pub fn from_words_for(w: [u32; 4], compare: bool) -> Self {
+        let mut s = Self::from_words(w);
+        if compare {
+            // Bits 8:7 encode a single D3D12 reduction mode. Setting bit
+            // 7 alone would turn minimum into maximum, not comparison.
+            s.filter = (s.filter & !0x180) | 0x80;
+        }
+        s
+    }
+
     /// Decodes the four sampler words.
     pub fn from_words(w: [u32; 4]) -> Self {
         let bits = |word: u32, at: u32, n: u32| word >> at & ((1 << n) - 1);
@@ -69,6 +80,26 @@ impl StaticSampler {
             border: bits(w[3], 30, 2) % 3,
             min_lod,
             max_lod,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comparison_selects_the_whole_reduction_field() {
+        for (mode, plain) in [(0, 0), (1, 0x100), (2, 0x180)] {
+            for func in 0..8 {
+                let w = [mode << 29 | func << 12, 0x00c0_0000, 0x0850_0000, 0];
+                for compare in [false, true] {
+                    let s = StaticSampler::from_words_for(w, compare);
+                    let reduction = if compare { 0x80 } else { plain };
+                    assert_eq!(s.filter, reduction | 0x15, "mode {mode}, compare {compare}");
+                    assert_eq!(s.comparison, func + 1);
+                }
+            }
         }
     }
 }
