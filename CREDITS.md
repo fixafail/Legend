@@ -279,3 +279,8 @@ analysis and keeps the intermediate underflow bounds.
 and [skuza-oss/vodka](https://github.com/skuza-oss/vodka) (GPL-3.0-or-later)
 informed the shorter half narrowing sequence. Legend bounds the input
 before converting to an unsigned integer and folds literal inputs separately.
+
+[fixafail/Razor a4b66f8](https://github.com/fixafail/Razor/commit/a4b66f8)
+and Assaf112 in [skuza-oss/vodka #1711](https://github.com/skuza-oss/vodka/pull/1711)
+(GPL-3.0-or-later) provided the offline DXIL validator lifetime guards,
+bounded error extraction and mock tests. Legend also rejects an unwritten status.
