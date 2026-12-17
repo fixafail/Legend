@@ -361,6 +361,27 @@ pub(super) mod gpu {
     }
 
     #[test]
+    fn narrow_cbv_reads_must_not_return_the_containing_dword() {
+        for op in [8, 9, 10, 11, 12] {
+            for at in 1..=3 {
+                let mut descriptor = s_load_dwordx4(12, 4);
+                descriptor[1] |= 32;
+                let mut body = descriptor.to_vec();
+                body.extend(mubuf(op, 0, 0, 12, false, if op == 12 { 4 } else { at }));
+                let native = cs_native(&body, false, [1; 3], false, Some((8, ResourceType::Cbv)));
+                let result = try_lower_buffer(&native);
+                if op == 12 {
+                    result.unwrap();
+                } else {
+                    assert!(matches!(result, Err(crate::ShaderError::Unsupported {
+                        what: "a narrow access through a constant buffer", ..
+                    })), "op={op} at={at} {:?}", result.err());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn typed_store_requires_zero_byte_offset() {
         for soffset in [128, 132, 0, 5] {
             // XYZW, idxen. Inline zero, inline four, dynamic s0 or s5 = 4.

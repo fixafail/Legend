@@ -18155,6 +18155,12 @@ impl<'a> Lower<'a> {
             index = None;
         }
         if used.is_some_and(|u| u.kind == ResourceType::Cbv) && !typed {
+            // The CBV paths below return whole dwords. In particular,
+            // a signed short at byte 3 would require a second, bounded
+            // read and sign extension after joining the two bytes.
+            if narrow.is_some() {
+                return Err("a narrow access through a constant buffer");
+            }
             // A constant buffer read per lane (a dynamically indexed array).
             // shortcut: the console's CBV descriptor is taken to have a 16-byte
             // stride, as the vector loads of whole rows suggest.
