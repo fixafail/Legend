@@ -299,6 +299,10 @@ pub(super) mod gpu {
                 threads,
             });
         }
+        finish_cs(native, emitted, check)
+    }
+
+    fn finish_cs(native: NativeProgram, emitted: bool, check: impl FnOnce(&lower::Lowered)) -> HostShader {
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
@@ -817,6 +821,142 @@ pub(super) mod gpu {
         }
         let edges = [1, 2, 3, 255, 256, 257, 261, 265, 269, 511, 512, 1000, 0x7FFF, 0x8000, 0x8001, 0xFFFE, 0xFFFF];
         (0..=0xFFFF).step_by(257).chain(edges).collect()
+    }
+
+    #[test]
+    fn screen_probe_packers_keep_ray_and_probe_disjoint() {
+        let cases = [
+            [0, 0, 0, 0],
+            [65535, 127, 0, 0],
+            [65536, 0, 0, 0],
+            [65536, 1, 0, 0],
+            [76959, 2, 0, 0],
+            [129599, 126, 0, 0],
+            [131071, 127, 0, 0],
+        ];
+        for (hash, pc) in [(0x66d8f8f6a74feddb, 0x274), (0xffdb43445541c981, 0x7cc)] {
+            let _key = super::super::by_hash::enter_hash(hash);
+            // build_cs has seven setup words and gives v1 the probe and v2 the ray.
+            let mut body = vec![0xbf80_0000; pc / 4 - 7];
+            body.extend([0xd76f_0000, 0x0405_2102]);
+            let shader = build_cs(&body, false);
+            validate_dxil(&shader.dxil, "screen probe pack");
+            run_cases(&shader, &cases, |device, [probe, ray, ..], word| {
+                let expected = (probe % 65536) | (ray << 16) | ((probe / 65536) << 30);
+                assert_eq!(word, expected, "{device} {hash:x} probe {probe}, ray {ray}");
+            });
+        }
+    }
+
+    #[test]
+    fn screen_probe_trace_readers_restore_both_indices() {
+        let cases = [
+            [0, 0, 0, 0],
+            [0x007fffff, 0, 0, 0],
+            [0x40000000, 0, 0, 0],
+            [0x40010000, 0, 0, 0],
+            [0x407fffff, 0, 0, 0],
+            [u32::MAX, 0, 0, 0],
+        ];
+        for (hash, pc, ops, probe, ray) in [
+            (0xf22a76fcb967ee59, 0x84, [0x360c00ff, 65535, 0x2c0a0090], 6, 5),
+            (0xb48d48f8304e5bd3, 0xd8, [0x2c060090, 0x360800ff, 65535], 4, 3),
+        ] {
+            for dst in [probe, ray] {
+                let _key = super::super::by_hash::enter_hash(hash);
+                let mut body = vec![vop1(1, 0, vgpr(1))];
+                body.resize(pc / 4 - 7, 0xbf80_0000);
+                body.extend(ops);
+                body.push(vop1(1, 0, vgpr(dst)));
+                let shader = build_cs(&body, false);
+                validate_dxil(&shader.dxil, "screen probe unpack");
+                run_cases(&shader, &cases, |device, [w, ..], got| {
+                    let p = (w & 65535) + if w >> 23 == 128 { 65536 } else { 0 };
+                    let r = if w >> 23 == 128 { w >> 16 & 127 } else { w >> 16 };
+                    assert_eq!(got, if dst == probe { p } else { r }, "{device} {hash:x} {w:x}");
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn screen_probe_resolve_preserves_reflections_and_sentinels() {
+        let cases = [
+            [0x40000000, 0, 0, 0],
+            [0x407fffff, 0, 0, 0],
+            [0x40010001, 4, 0, 0],
+            [0x40010001, 5, 0, 0],
+            [0x40010001, 6, 0, 0],
+            [0x40010001, 1, 0, 0],
+            [0x0001ffff, 0, 0, 0],
+            [u32::MAX, 0, 0, 0],
+            [0xc0010001, 0, 0, 0],
+        ];
+        for (hash, pc) in [
+            (0xa5dcdb5ab74beaeb, 0xe0),
+            (0xa9c43aa1a29e7b32, 0xe4),
+            (0x44a9625f01769f33, 0xe0),
+        ] {
+            for dst in [0, 3] {
+                let _key = super::super::by_hash::enter_hash(hash);
+                let mut words = vec![s_mov_b32(5, 0x80)];
+                words.extend(s_load_dwordx4(8, 4));
+                words.extend([vop1(1, 0, sgpr(6)), vop1(1, 3, sgpr(7))]);
+                words.resize(pc / 4, 0xbf80_0000);
+                words.extend([0x2c060090, 0x360000ff, 65535]);
+                words.extend(buffer_store_dword(dst, 8, 0));
+                words.push(S_ENDPGM);
+                let native = NativeProgram {
+                    stage: HwStage::Cs,
+                    wave64: false,
+                    vgprs: 8,
+                    layout: vec![
+                        RootParam {
+                            root: RootType::Constants,
+                            table_offset_dwords: 0,
+                            sgprs: 2,
+                            base_register: 0,
+                            user_data: 6,
+                            slot: 0,
+                        },
+                        RootParam {
+                            root: RootType::Table,
+                            table_offset_dwords: 0,
+                            sgprs: 1,
+                            base_register: 0,
+                            user_data: 4,
+                            slot: 1,
+                        },
+                    ],
+                    used: vec![UsedResource {
+                        kind: ResourceType::Uav,
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 4,
+                        user_data: 4,
+                        slot: 1,
+                    }],
+                    io: StageIo::Cs(ComputeIo {
+                        rsrc2: 8 << 1,
+                        threads: [1, 1, 1],
+                    }),
+                    code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                };
+                let shader = {
+                    let _limit = VIEW_LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
+                    finish_cs(native, false, |_| {})
+                };
+                validate_dxil(&shader.dxil, "shared screen probe resolver");
+                run_cases(&shader, &cases, |device, [w, mode, ..], got| {
+                    let wide = hash != 0x44a9625f01769f33 && mode == 0 && w >> 23 == 128;
+                    let p = (w & 65535) + if wide { 65536 } else { 0 };
+                    let r = if wide { w >> 16 & 127 } else { w >> 16 };
+                    assert_eq!(got, if dst == 0 { p } else { r }, "{device} {hash:x} {w:x} mode {mode}");
+                });
+            }
+        }
     }
 
     /// A normalized format's ends load as exactly 1.0 and -1.0, the signed

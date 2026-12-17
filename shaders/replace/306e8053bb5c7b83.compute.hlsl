@@ -84,6 +84,7 @@
 // - Which scenes the three views are: the views file places them; what the title builds there is not read here.
 
 #include "view_heap_layout.hlsli"
+#include "screen_probe.hlsli"
 
 static uint _595;
 static bool _20371;
@@ -156,8 +157,9 @@ void comp_main()
     if (((_106 >> 27u) + 4294967295u) >= _75)
     {
         uint _140 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min(((_81 >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(((_106 & 134217727u) + _75), 134217727u)).x);
-        _145 = _140 >> 16u;
-        _146 = 65535u & _140;
+        uint2 probe_ray = screen_probe_indices(_140);
+        _145 = probe_ray.y;
+        _146 = probe_ray.x;
     }
     else
     {

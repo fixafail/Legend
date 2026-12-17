@@ -369,6 +369,31 @@ pub(super) fn current_hash() -> u64 {
     HASH.get()
 }
 
+/// The two screen-probe ray lists share a wire format. Reflection lists do not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProbeList {
+    Pack(usize),
+    Trace,
+    Miss,
+    Resolve(usize),
+}
+
+const PROBE_RESOLVERS: &[(u64, usize)] = include!("by_hash/probe_resolvers.rs");
+
+pub(super) fn probe_list(h: u64) -> Option<ProbeList> {
+    Some(match h {
+        0x66d8f8f6a74feddb => ProbeList::Pack(0x274),
+        0xffdb43445541c981 => ProbeList::Pack(0x7cc),
+        0xf22a76fcb967ee59 | 0x3adb6fc86da11a5b | 0x306e8053bb5c7b83 | 0x9ac4b1d124bf5473 => ProbeList::Trace,
+        0xb48d48f8304e5bd3 => ProbeList::Miss,
+        0xa9c43aa1a29e7b32 => ProbeList::Resolve(0xe4), // DummyResolve
+        _ => {
+            let i = PROBE_RESOLVERS.binary_search_by_key(&h, |&(hash, _)| hash).ok()?;
+            ProbeList::Resolve(PROBE_RESOLVERS[i].1)
+        }
+    })
+}
+
 /// What is done differently for a program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rule {
@@ -1010,6 +1035,18 @@ fn rules_digest_with_scoped(
         f.bytes(scoped_uniform_rfl);
         any = true;
     }
+    if let Some(list) = probe_list(h) {
+        push_tag!(19);
+        let (kind, pc) = match list {
+            ProbeList::Pack(pc) => (0, pc),
+            ProbeList::Trace => (1, 0x84),
+            ProbeList::Miss => (2, 0xd8),
+            ProbeList::Resolve(pc) => (3, pc),
+        };
+        f.u64(kind);
+        f.usize(pc);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -1111,14 +1148,27 @@ mod tests {
         assert_eq!(resolve_volumetrics_from(Some(OsStr::new("yes"))), RESOLVE_VOLUMETRICS_DEFAULT);
     }
 
+    #[test]
+    fn screen_probe_resolvers_have_sorted_keys_and_scoped_rules() {
+        assert_eq!(PROBE_RESOLVERS.len(), 340);
+        assert!(PROBE_RESOLVERS.windows(2).all(|p| p[0].0 < p[1].0));
+        for &(hash, pc) in PROBE_RESOLVERS {
+            assert_eq!(probe_list(hash), Some(ProbeList::Resolve(pc)));
+            let mut tags = vec![];
+            let _ = rules_digest(hash, None, Rules::default(), true, Some(&mut tags));
+            assert!(tags.contains(&19));
+        }
+        assert_eq!(probe_list(0x44a9625f01769f33), None);
+    }
+
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
     /// twice only the first entry would be read, and a list that names one twice holds a copy
     /// meant for another program. ([`CODE`] may hold several stretches of one program's code.)
-    /// The tables are grouped by program family, not sorted; lookups and [`rules_for`] do not
-    /// depend on the order.
+    /// Only PROBE_RESOLVERS relies on sorted keys (checked separately).
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 14] = [
+        let tables: [(&str, Vec<u64>); 15] = [
+            ("PROBE_RESOLVERS", PROBE_RESOLVERS.iter().map(|e| e.0).collect()),
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),

@@ -33,6 +33,7 @@ mod halves;
 /// `v_perm_b32` and `v_movrels_b32` lowering, a child module likewise.
 #[path = "lower/perm.rs"]
 mod perm;
+mod probe;
 
 type Why = &'static str;
 
@@ -836,6 +837,7 @@ struct Lower<'a> {
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
     rules: super::by_hash::Rules,
+    probe_list: Option<super::by_hash::ProbeList>,
     /// IR blocks in which the lowering put a group barrier.
     meets: Vec<usize>,
     /// The branches a stripped form left out ([`crate::ir::left`]): where the console's
@@ -5618,6 +5620,7 @@ impl<'a> Lower<'a> {
             counters: HashMap::new(),
             abort: None,
             rules: super::by_hash::current(),
+            probe_list: super::by_hash::probe_list(super::by_hash::current_hash()),
             meets: Vec::new(),
             every: &fixed.every,
             quad_live: HashMap::new(),
@@ -15435,6 +15438,11 @@ impl<'a> Lower<'a> {
     }
 
     fn integer(&mut self, inst: &Inst, name: &'static str) -> Result<V, Why> {
+        if let Some(list) = self.probe_list
+            && let Some(v) = self.probe_word(inst, list)?
+        {
+            return Ok(v);
+        }
         let c = self.cur;
         let s = |l: &mut Self, k| l.src(inst, k);
         let k = |l: &mut Self, x: u32| l.s.m.i32(x);

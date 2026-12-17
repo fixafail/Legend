@@ -65,9 +65,10 @@
 //   - a constant byte offset plus the view's shift, a dword of t253 read inside it (0, 4, 8 or 12), as the console's
 //     `s_buffer_load` at constant offsets (0x174-0x1bc (T5 +0xa0) and 0x41c on (T4 +0x380)): no wrap and below the
 //     clamp (35);
-//   - the probe word's halves are masked (_137 / _136: `v_and_b32 v6, 0xffff, v0` at 0x84, `v_lshrrev_b32 v5, 16, v0`
-//     at 0x8c): the probe record's byte offset (w & 0xffff) * 12 (`buffer_load_dwordx3` at 0x108) and the probe index
-//     _175 = ((w & 0xffff) << 7) + (w >> 16) (0xbc), at most 8,454,015, and 3 * that + 2 (0x4eb0), are below 2^27:
+//   - screen_probe_indices extends the 0x84/0x8c split for tagged records. The largest
+//     probe byte offset is 131071 * 12 = 1,572,852. For the extended indices,
+//     (probe << 7) + ray <= 16,777,215, so 3 * that + 2 <= 50,331,647 < 2^27.
+//     Other words keep the original bounds (65535 * 128 + 65535 = 8,454,015):
 //     the loads at T4 +0xe0 (0x110) and T5 +0x80 (0x31c), the stores at T5 +0x160 (0x4f04-0x4f14), T5 +0x180 (0x4f1c)
 //     and T5 +0x140 (0x4f5c) have no bound;
 //   - the record bin _2132 = v39 & 0x3fff (0x38f4): its record's byte offset at T4 +0x260 (0x3908) has none.
@@ -177,6 +178,7 @@
 //   kind v52, the bit v54 (0), triangle pointer v31.
 
 #include "view_heap_layout.hlsli"
+#include "screen_probe.hlsli"
 
 static uint _587;
 
@@ -239,8 +241,9 @@ void comp_main()
         uint slot_T5_0 = table_lists.Load<uint>((_79 >> 5u) << 2u);
         uint view_T5_0 = min(slot_T5_0, NULL_SLOT);
         uint _131 = asuint(heap_Buffer_float4(view_T5_0).Load(min(((_103 & 134217727u) + _73), 134217727u)).x);
-        _136 = _131 >> 16u;
-        _137 = 65535u & _131;
+        uint2 probe_ray = screen_probe_indices(_131);
+        _136 = probe_ray.y;
+        _137 = probe_ray.x;
     }
     else
     {

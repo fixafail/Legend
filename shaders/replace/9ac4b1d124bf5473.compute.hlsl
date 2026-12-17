@@ -58,9 +58,10 @@
 //   - a constant byte offset plus the view's shift, a dword of t253 read inside it (0, 4, 8 or 12), as the console's
 //     `s_buffer_load` at constant offsets (0x170-0x1b8 (T5 +0xa0) and 0x420 on (T4 +0x380)): no wrap and below the
 //     clamp (34);
-//   - the probe word's halves are masked (_135 / _134: `v_and_b32 v6, 0xffff, v0` at 0x84, `v_lshrrev_b32 v5, 16, v0`
-//     at 0x8c): the probe record's byte offset (w & 0xffff) * 12 (`buffer_load_dwordx3` at 0x10c) and the probe index
-//     _173 = ((w & 0xffff) << 7) + (w >> 16) (0xbc), at most 8,454,015, and 3 * that + 2 (0x35f0), are below 2^27:
+//   - screen_probe_indices extends the 0x84/0x8c split for tagged records. The largest
+//     probe byte offset is 131071 * 12 = 1,572,852. For the extended indices,
+//     (probe << 7) + ray <= 16,777,215, so 3 * that + 2 <= 50,331,647 < 2^27.
+//     Other words keep the original bounds (65535 * 128 + 65535 = 8,454,015):
 //     the loads at T4 +0xe0 (0x104) and T5 +0x80 (0x318), the stores at T5 +0x160 (0x3644-0x3654), T5 +0x180 (0x365c)
 //     and T5 +0x140 (0x369c) have no bound;
 //   - the record bin _1566 = v35 & 0x3fff (0x2108): its record's byte offset at T4 +0x260 (0x2114) has none.
@@ -204,6 +205,7 @@
 //   whether the order-dependent accumulator values (ties, v19's bit 31) differ visibly under a host traversal.
 
 #include "view_heap_layout.hlsli"
+#include "screen_probe.hlsli"
 
 static uint _583;
 
@@ -261,8 +263,9 @@ void comp_main()
         uint slot_T5_0 = table_lists.Load<uint>((_78 >> 5u) << 2u);
         uint view_T5_0 = min(slot_T5_0, NULL_SLOT);
         uint _129 = asuint(heap_Buffer_float4(view_T5_0).Load(min(((_103 & 134217727u) + _72), 134217727u)).x);
-        _134 = _129 >> 16u;
-        _135 = 65535u & _129;
+        uint2 probe_ray = screen_probe_indices(_129);
+        _134 = probe_ray.y;
+        _135 = probe_ray.x;
     }
     else
     {
