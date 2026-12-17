@@ -556,14 +556,51 @@ pub(super) fn computed_with_readers(p: &Program, readers: &Readers, v: Value, de
 
 /// How a mesh shader's dynamic vertex or primitive count is obtained at
 /// `MeshAllocPlan::alloc_at`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MeshCountSrc {
     /// SSA value holding the count directly.
     Value(Value),
     /// Compile-time constant count.
     Const(u32),
-    /// Packed `m0` SSA value: extract `(m0 >> shift) & 0x7ff`.
+    /// Packed M0 with the vertex (shift 0) or primitive (shift 12) field.
     Packed { m0: Value, shift: u32 },
+}
+
+// RDNA 2 ISA, S_SENDMSG message 9: vertices in M0[9:0],
+// primitives in M0[22:12]. Bits 10 and 11 belong to neither.
+const VERTEX_MASK: u32 = 0x3ff;
+const PRIMITIVE_MASK: u32 = 0x7ff;
+
+fn mesh_constant_counts(raw: u32) -> (MeshCountSrc, MeshCountSrc) {
+    (MeshCountSrc::Const(raw & VERTEX_MASK), MeshCountSrc::Const((raw >> 12) & PRIMITIVE_MASK))
+}
+
+fn mesh_join_constants(v: u32, p: u32, op: Bin) -> (MeshCountSrc, MeshCountSrc) {
+    let raw = match op {
+        Bin::Or => v | (p << 12),
+        Bin::Add => v.wrapping_add(p << 12),
+        _ => unreachable!(),
+    };
+    mesh_constant_counts(raw)
+}
+
+#[test]
+fn mesh_payload_preserves_disjoint_fields() {
+    let values = |pair| match pair {
+        (MeshCountSrc::Const(v), MeshCountSrc::Const(p)) => (v, p),
+        _ => unreachable!(),
+    };
+    let count = |word| values(mesh_constant_counts(word));
+    assert_eq!(count(0x1003), (3, 1));
+    for op in [Bin::Or, Bin::Add] {
+        assert_eq!(values(mesh_join_constants(0x1003, 0, op)), (3, 1));
+        assert_eq!(values(mesh_join_constants(3, 0x801, op)), (3, 1));
+    }
+    assert_eq!(values(mesh_join_constants(0x1003, 1, Bin::Or)), (3, 1));
+    assert_eq!(values(mesh_join_constants(0x1003, 1, Bin::Add)), (3, 2));
+    assert_eq!(values(mesh_join_constants(u32::MAX, 1, Bin::Add)), (1023, 0));
+    assert_eq!(count(0x1c03), (3, 1)); // bits 10 and 11 are not counts
+    assert_eq!(count(u32::MAX), (1023, 2047));
 }
 
 /// A pure expression node in a hoisted M1 mesh-count cone (depth `<= 8`, `<= 16` ops).
@@ -572,7 +609,7 @@ enum MeshExprNode {
     Const(u32),
     /// Leaf SSA `Value` already lowered in `self.vals` at `alloc_at`.
     Leaf(Value),
-    /// `(inner >> shift) & 0x7FF` (packed `m0` fallback).
+    /// A count extracted from packed M0.
     Packed { inner: usize, shift: u32 },
     Bin(Bin, usize, usize),
     /// Shift with `& 31` masking on `rhs`.
@@ -626,6 +663,9 @@ struct MeshAllocPlan {
     /// thread 0 (`flat == 0`): thread 0 stores `(out_v, out_p)` into
     /// `lds[slot..slot + 2]` and a group barrier broadcasts them to all threads.
     lds_slot: Option<u32>,
+    /// Reconstruct the packed fields after the pure cone if the shifted
+    /// and unshifted operands weren't proved to fit their own fields.
+    repack: Option<Bin>,
     /// Phase B: true when every lane `flat < out_p` is statically proven to
     /// execute an unguarded `exp prim` after `alloc_site` (with
     /// `max_primitives <= threads` and `lds_slot.is_none()`), so Phase-A
@@ -2596,7 +2636,7 @@ fn find_mesh_alloc(
     let extract_shl12 = |src: MeshCountSrc| -> Option<MeshCountSrc> {
         match src {
             MeshCountSrc::Const(k) if k & 0xFFF == 0 => {
-                Some(MeshCountSrc::Const((k >> 12) & 0x7FF))
+                Some(MeshCountSrc::Const((k >> 12) & PRIMITIVE_MASK))
             }
             MeshCountSrc::Value(v) => {
                 let (_, _, inst) = def_inst(v)?;
@@ -2612,11 +2652,9 @@ fn find_mesh_alloc(
             MeshCountSrc::Const(_) | MeshCountSrc::Packed { .. } => None,
         }
     };
+    let mut join = None;
     let (mut verts, mut prims) = match peel_mov(m0_val) {
-        MeshCountSrc::Const(k) => (
-            MeshCountSrc::Const(k & 0x7FF),
-            MeshCountSrc::Const((k >> 12) & 0x7FF),
-        ),
+        MeshCountSrc::Const(k) => mesh_constant_counts(k),
         MeshCountSrc::Value(packed) => {
             let mut decomposed = None;
             if let Some((_, _, inst)) = def_inst(packed) {
@@ -2636,7 +2674,15 @@ fn find_mesh_alloc(
                 }
             }
             match decomposed {
-                Some(pair) => pair,
+                Some((v, p)) => {
+                    let op = if def_inst(packed)?.2.name() == "s_or_b32" { Bin::Or } else { Bin::Add };
+                    if let (MeshCountSrc::Const(v), MeshCountSrc::Const(p)) = (v, p) {
+                        mesh_join_constants(v, p, op)
+                    } else {
+                        join = Some(op);
+                        (v, p)
+                    }
+                }
                 None => (
                     MeshCountSrc::Packed { m0: packed, shift: 0 },
                     MeshCountSrc::Packed { m0: packed, shift: 12 },
@@ -3027,6 +3073,65 @@ fn find_mesh_alloc(
     } else {
         return None;
     };
+    // Bound the common meshlet header extracts, optionally incremented
+    // by one. Do not assume that one field fits just because the other
+    // operand is shifted by 12 (or is the constant zero).
+    // A group of variable-size instances also has a fixed upper bound:
+    // min(n, limit >> shift) << shift <= limit for any one shift value.
+    let scalar_pair = |value: Value, name: &str| {
+        let (_, _, i) = def_inst(value)?;
+        let Fields::Sop { src, .. } = &i.fields else { return None };
+        if i.name() != name || src.len() != 2 {
+            return None;
+        }
+        Some((src_of_op(i, &src[0])?, src_of_op(i, &src[1])?))
+    };
+    let field_bound = |src: MeshCountSrc| -> Option<u32> {
+        let v = match src {
+            MeshCountSrc::Const(n) => return Some(n),
+            MeshCountSrc::Value(v) => v,
+            MeshCountSrc::Packed { .. } => return None,
+        };
+        let (_, _, inst) = def_inst(v)?;
+        let Fields::Sop { src, .. } = &inst.fields else { return None };
+        match inst.name() {
+            "s_and_b32" => src.iter().filter_map(const_op).min(),
+            "s_lshl_b32" => {
+                let (MeshCountSrc::Value(n), shift) = scalar_pair(v, "s_lshl_b32")? else {
+                    return None;
+                };
+                let (a, b) = scalar_pair(n, "s_min_u32")?;
+                [a, b].into_iter().find_map(|bound| {
+                    let MeshCountSrc::Value(r) = bound else { return None };
+                    let (MeshCountSrc::Const(limit), right) = scalar_pair(r, "s_lshr_b32")? else {
+                        return None;
+                    };
+                    (shift == right).then_some(limit)
+                })
+            }
+            "s_bfe_u32" => {
+                let width = (const_op(src.get(1)?)? >> 16) & 0x7f;
+                1u32.checked_shl(width)?.checked_sub(1)
+            }
+            _ => None,
+        }
+    };
+    let fits = |src: MeshCountSrc, mask: u32| -> bool {
+        let bound = || {
+            if let Some(n) = field_bound(src) {
+                return Some(n);
+            }
+            let MeshCountSrc::Value(v) = src else { return None };
+            let (_, _, inst) = def_inst(v)?;
+            let Fields::Sop { src, .. } = &inst.fields else { return None };
+            if !matches!(inst.name(), "s_add_i32" | "s_add_u32") || src.len() != 2 {
+                return None;
+            }
+            field_bound(src_of_op(inst, &src[0])?)?.checked_add(field_bound(src_of_op(inst, &src[1])?)?)
+        };
+        bound().is_some_and(|n| n <= mask)
+    };
+    let repack = join.filter(|_| !fits(verts, VERTEX_MASK) || !fits(prims, PRIMITIVE_MASK));
     // Phase B: omit Phase-A `if (flat < out_p) emitIndices(flat, 0, 0, 0)` only
     // when statically proven that every thread `flat < out_p` executes an
     // unguarded `exp prim` after `alloc_site`.
@@ -3037,7 +3142,8 @@ fn find_mesh_alloc(
             _ => false,
         }
     };
-    let skip_prim_init = lds_slot.is_none()
+    let skip_prim_init = repack.is_none()
+        && lds_slot.is_none()
         && max_primitives <= threads
         && matches!(prims, MeshCountSrc::Value(_) | MeshCountSrc::Const(_))
         && io
@@ -3235,6 +3341,7 @@ fn find_mesh_alloc(
         alloc_at: hoisted_at,
         cone,
         lds_slot,
+        repack,
         skip_prim_init,
         early_return_empty,
     })
@@ -9663,7 +9770,7 @@ impl<'a> Lower<'a> {
                     let s = self.s.m.i32(shift);
                     self.s.m.bin(c, Bin::LShr, raw, s)
                 };
-                let mask = self.s.m.i32(0x7FF);
+                let mask = self.s.m.i32(if shift == 0 { VERTEX_MASK } else { PRIMITIVE_MASK });
                 self.s.m.bin(c, Bin::And, shifted, mask)
             }
             MeshExprNode::Bin(op, a, b) => {
@@ -9789,6 +9896,20 @@ impl<'a> Lower<'a> {
         let actual_v = self.eval_mesh_expr(&plan.cone, plan.cone.verts, &mut e_vals, &mut b_vals)?;
         let actual_p = self.eval_mesh_expr(&plan.cone, plan.cone.prims, &mut e_vals, &mut b_vals)?;
         let c = self.cur;
+        let (actual_v, actual_p) = if let Some(op) = plan.repack {
+            // Recover the packed result without lifting an instruction from
+            // the allocating lane. Adding a multiple of 4096 cannot carry
+            // out of the low 12 bits. Both OR and ADD commute with this
+            // extraction modulo 2^11, even for overlapping input fields.
+            let k12 = self.s.m.i32(12);
+            let extra = self.s.m.bin(c, Bin::LShr, actual_v, k12);
+            let prims = self.s.m.bin(c, op, extra, actual_p);
+            let v_mask = self.s.m.i32(VERTEX_MASK);
+            let p_mask = self.s.m.i32(PRIMITIVE_MASK);
+            (self.s.m.bin(c, Bin::And, actual_v, v_mask), self.s.m.bin(c, Bin::And, prims, p_mask))
+        } else {
+            (actual_v, actual_p)
+        };
         let i32t = self.s.t.i32;
         let void = self.s.t.void;
         let zero = self.s.m.i32(0);
