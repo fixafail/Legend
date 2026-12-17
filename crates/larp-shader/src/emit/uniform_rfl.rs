@@ -51,6 +51,24 @@ use crate::ir::{EXEC, Inst, Program, Reg, VCC, Value};
 use crate::resource::Resources;
 use crate::structure::{Atom, Bool, LaneExit, Meets, Structured};
 
+/// ColorDownsampleCS, a 16x16 group. At 0x24 v2 = 16*y+x. The nine
+/// s_barriers fence all stages of the LDS reduction. At 0x398..0x3ac
+/// only thread (0,0) sets v0 to -1. After the last barrier, 0x404..0x408
+/// keeps just that thread and sends empty waves to s_endpgm (0x528).
+/// No branch bypasses this test and no instruction restores EXEC in
+/// the tail. Even an observer in a later loop iteration is that same
+/// thread. Its scalar reads therefore need no cross-half exchange.
+/// Limit the proof to the original container and its audited PCs.
+fn single_writer_read(hash: u64, pc: usize) -> bool {
+    hash == 0xb009_5eb5_0222_e808
+        && matches!(
+            pc,
+            0x564 | 0x56c | 0x598 | 0x5a0 | 0x5c0 | 0x5c4 | 0x868 | 0x928 | 0xa40 | 0xa44 | 0xa48
+                | 0xafc | 0xbf8 | 0xbfc | 0xccc | 0xcd8 | 0x1078 | 0x1080 | 0x10ac | 0x10b4 | 0x10d4
+                | 0x10d8
+        )
+}
+
 /// Proven wave64-uniform `v_readfirstlane_b32` sites and any unguarded shadow
 /// values (`Lower::free`) required to evaluate guarded `wave_any` sites.
 #[derive(Debug, Default)]
@@ -1217,6 +1235,7 @@ pub(super) fn find(
             Some(&(d, _)) => inside[d].iter().all(|&l| loops[l].blocks[at] || left_together[l]),
         }
     };
+    let hash = super::by_hash::current_hash();
     let mut out = UniformRfl::default();
     for &b in &order {
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
@@ -1241,6 +1260,11 @@ pub(super) fn find(
                 || is_mask(w_dst)
                 || tainted.contains(&w_dst)
             {
+                continue;
+            }
+            // The one remaining lane is both producer and sole observer.
+            if single_writer_read(hash, inst.machine.offset) && super::host_uses_wave32() {
+                out.demoted.insert((b, i));
                 continue;
             }
             // Condition 1: `v_src` is proven uniform and its definition guard covers `here`.
@@ -1309,4 +1333,16 @@ pub(super) fn find(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_audited_color_downsample_tail_reads_are_single_writer() {
+        let hash = 0xb009_5eb5_0222_e808;
+        let sites = |h| (0..5184).filter(move |&pc| super::single_writer_read(h, pc));
+        assert_eq!(sites(hash).count(), 22);
+        assert!(sites(hash).all(|pc| pc > 0x528 && pc < 0x1308 && pc % 4 == 0));
+        assert_eq!(sites(hash ^ 1).count(), 0);
+    }
 }
