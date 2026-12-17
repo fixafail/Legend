@@ -575,3 +575,20 @@ fn webs_that_do_not_all_get_a_pair_keep_none() {
     // (53 even codes named, and each web's six sites alone)
     assert_eq!(instructions(&short, "s_mov_b32").len(), 53 + 2 * 6);
 }
+
+#[test]
+fn scalar_load_skip_requires_exec_predicated_vector_writes() {
+    let candidate = |op: [u32; 2]| built(&[
+        0xbe94_047e, // s_mov_b64 s[20:21], exec
+        0x7da4_0080, // v_cmpx_eq_u32 exec, 0, v0
+        0xbf88_0004, // s_cbranch_execz restore
+        0x3d << 26 | 8 << 18 | 12 << 6 | 4, 125 << 25, // s_buffer_load_dword s12
+        op[0], op[1],
+        0xbefe_0414, // s_mov_b64 exec, s[20:21]
+        0x7e02_0300, // v_mov_b32 v1, v0
+    ]);
+    let normal = candidate([0x7e00_020c, 0x7e00_0300]);
+    let transfer = candidate([0xd761_0000, 0x0001_020c]); // v_writelane_b32 v0, s12, 1
+    assert!(without_scalar_load_skips(&normal).is_some());
+    assert!(without_scalar_load_skips(&transfer).is_none());
+}

@@ -1479,6 +1479,9 @@ fn scalar_load_skip_sites(p: &Program) -> impl Iterator<Item = (usize, usize, us
                 scalar_load = true;
             } else if inst.name() != "s_waitcnt"
                 && !(matches!(inst.fields, Fields::Valu(_))
+                    // WRITELANE ignores EXEC. Stripping the wave branch
+                    // would let an otherwise skipped transfer change a VGPR.
+                    && inst.name() != "v_writelane_b32"
                     && !inst.writes.is_empty()
                     && inst.writes.iter().all(|(reg, _)| matches!(reg, Reg::V(_))))
             {

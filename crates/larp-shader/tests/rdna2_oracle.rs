@@ -425,3 +425,45 @@ fn masked_fetch_obeys_exec_fi_and_bound_control() {
         }
     }
 }
+
+#[test]
+fn compute_lane_select_wraps_and_ignores_exec() {
+    for (lanes, save, restore) in [
+        (32, 0xbe82_3c6a, 0xbefe_0302),
+        (64, 0xbe82_246a, 0xbefe_0402),
+    ] {
+        for selector in [lanes, lanes + 1, u32::MAX, lanes - 1] {
+            let selected = selector % lanes;
+            let immediate = (selector <= 64).then(|| (u32::from(imm_u(selector as u8)), false));
+            for (operand, masked) in [(0, false), (0, true)].into_iter().chain(immediate) {
+                let mut body = vec![v_mov_b32(9, imm_u(47))];
+                if masked {
+                    // Disable the selected lane. Both transfers ignore EXEC.
+                    body.extend([v_cmp_eq_u32(imm_u(1), 2), save]);
+                }
+                body.extend([
+                    0xd760_0006, 0x101 | (operand << 9), // v_readlane_b32 s6, v1, selector
+                    0xd761_0009, 0x087 | (operand << 9), // v_writelane_b32 v9, 7, selector
+                ]);
+                if masked {
+                    body.push(restore);
+                }
+                body.push(v_mov_b32(8, sgpr(6)));
+                let case = OracleCase {
+                    name: "compute_lane_select", wave64: lanes == 64, lanes,
+                    output_dwords: 2, uniforms: [selector, 0, 0, 0],
+                    lane_inputs: (0..lanes)
+                        .map(|i| [100 + i, u32::from(i != selected), 0, 0]).collect(),
+                    body,
+                };
+                let report = run_differential(&case)
+                    .unwrap_or_else(|e| panic!("width {lanes} selector {selector} op {operand} mask {masked}: {e}"));
+                assert!(report.gpu_executed || report.is_warp);
+                for (i, out) in report.outputs.iter().enumerate() {
+                    assert_eq!(out[0], 100 + selected);
+                    assert_eq!(out[1], if i as u32 == selected { 7 } else { 47 });
+                }
+            }
+        }
+    }
+}

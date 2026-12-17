@@ -9834,6 +9834,20 @@ impl<'a> Lower<'a> {
         if self.x.native.wave64 { 64 } else { 32 }
     }
 
+    /// READLANE and WRITELANE use S1 modulo the guest wave width.
+    /// Computed host lanes in graphics shaders have a different contract.
+    fn lane_selector(&mut self, selector: V) -> V {
+        if self.x.native.stage != HwStage::Cs {
+            return selector;
+        }
+        let mask = self.wave() - 1;
+        if let Some(n) = self.s.m.int_value(selector) {
+            return self.s.m.i32(n as u32 & mask);
+        }
+        let k = self.s.m.i32(mask);
+        self.s.m.bin(self.cur, Bin::And, selector, k)
+    }
+
     fn host_halves(&self) -> bool {
         self.mask_data == MaskData::Host && !self.x.native.wave64 && !host_uses_wave32()
     }
@@ -10163,7 +10177,7 @@ impl<'a> Lower<'a> {
     /// block, of the same lane and of values that already stand (SSA: the same then as where
     /// the read is), are fetched with it, each through a dword of its own, between the same
     /// two barriers; they take their value from here when their turn comes.
-    fn lane_reads(&mut self, inst: &Inst, x: V, lane: V) -> V {
+    fn lane_reads(&mut self, inst: &Inst, x: V, selector: V, lane: V) -> V {
         let b = self.cur_ir;
         if let Some(&r) = self.lane_batch.get(&(b, inst.machine.offset)) {
             return r;
@@ -10183,7 +10197,7 @@ impl<'a> Lower<'a> {
             }
             // (a value written between here and the read does not stand yet)
             if let (Ok(xq), Ok(lq)) = (self.src(q, 0), self.src(q, 1))
-                && lq == lane
+                && lq == selector
             {
                 batch.push((q.machine.offset, xq));
             }
@@ -14769,7 +14783,8 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
             "v_readlane_b32" => {
-                let (a, lane) = (s(self, 0)?, s(self, 1)?);
+                let (a, selector) = (s(self, 0)?, s(self, 1)?);
+                let lane = self.lane_selector(selector);
                 let lane = if self.mask_data == MaskData::Host && !matches!(lane, V::Const(_)) {
                     self.s.flags |= flags::WAVE_OPS;
                     if self.host_halves() {
@@ -14809,7 +14824,7 @@ impl<'a> Lower<'a> {
                         return Err("a lane read where not every lane runs");
                     }
                     if self.batch_slots.is_some() {
-                        let r = self.lane_reads(inst, a, lane);
+                        let r = self.lane_reads(inst, a, selector, lane);
                         return int(self, r);
                     }
                     let r = self.exchanged_lane(slot, a, lane);
@@ -14820,7 +14835,8 @@ impl<'a> Lower<'a> {
             }
             "v_writelane_b32" => {
                 // The lane given takes the scalar; the others keep their value.
-                let (a, lane) = (s(self, 0)?, s(self, 1)?);
+                let (a, selector) = (s(self, 0)?, s(self, 1)?);
+                let lane = self.lane_selector(selector);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a lane write");
                 };
@@ -14835,7 +14851,14 @@ impl<'a> Lower<'a> {
                 let me = self.console_lane();
                 let is = self.s.m.cmp(c, pred::EQ, me, lane);
                 let r = self.s.m.select(c, is, a, old);
-                int(self, r)
+                // WRITELANE ignores EXEC. A stripped branch can still skip the
+                // instruction for the entire wave, so preserve its protection.
+                let write = if guard.is_some() && self.x.native.stage == HwStage::Cs {
+                    self.gone(self.cur_ir)?.map(|region| region.live)
+                } else {
+                    guard
+                };
+                self.write_i(inst, r, write)
             }
             "v_readfirstlane_b32"
                 if inst
