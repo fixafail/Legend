@@ -384,6 +384,7 @@ enum Term {
 
 /// A 32-bit sum: optional root parameter (as its first dword), constant,
 /// optional computed term.
+#[derive(Clone, Copy)]
 struct Sum {
     base: Option<Value>,
     offset: u32,
@@ -403,6 +404,10 @@ struct Tracer<'a> {
     origin: Vec<Term>,
     /// See [`Resources::lane_copied`].
     lane_copied: std::cell::RefCell<Vec<Site>>,
+    /// Cached per SSA value and first-lane mode. The origin graph and
+    /// root layout are immutable during tracing. Access guards are
+    /// resolved outside the sum and must not be cached here.
+    sums: std::cell::RefCell<std::collections::HashMap<(Value, bool), Sum>>,
     lanes: Option<&'a Structured>,
     /// While set, [`Self::sum`] keeps the first-lane read of an index as
     /// the computed term instead of what the lanes hold.
@@ -479,6 +484,7 @@ impl<'a> Tracer<'a> {
             inputs,
             origin: Vec::new(),
             lane_copied: Default::default(),
+            sums: Default::default(),
             lanes,
             read_first_lane: Default::default(),
             meets: Default::default(),
@@ -652,6 +658,16 @@ impl<'a> Tracer<'a> {
             }
             Term::Value(v) => v,
         };
+        let key = (v, self.read_first_lane.get());
+        if let Some(&sum) = self.sums.borrow().get(&key) {
+            return sum;
+        }
+        let sum = self.sum_value(v);
+        self.sums.borrow_mut().insert(key, sum);
+        sum
+    }
+
+    fn sum_value(&self, v: Value) -> Sum {
         let dynamic = Sum {
             base: None,
             offset: 0,
@@ -2404,5 +2420,33 @@ pub(crate) fn inline(code: u8) -> Option<u32> {
         247 => float(-4.0),
         248 => Some(0x3E22_F983),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn address_sums_share_subgraphs_but_not_first_lane_modes() {
+        // Each s_add_u32 s0, s0, s0 has two edges to the same previous sum.
+        let mut words = vec![0x8000_0000u32; 14];
+        words.extend([0x7e02_0500, 0xbf81_0000]); // v_readfirstlane_b32 s1, v0; end
+        let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let p = crate::ir::build(&code, true, 8).unwrap();
+        let t = Tracer::new(&p, &[], HwStage::Cs, None).unwrap();
+        let insts = &p.blocks[0].insts;
+        let last = insts[13].write(Reg::S(0)).unwrap();
+        assert_eq!(t.sum(Term::Value(last)).dynamic, Some(last));
+        assert_eq!(t.sums.borrow().len(), 15);
+        let lane = &insts[14];
+        let first = lane.write(Reg::S(1)).unwrap();
+        let input = lane.read(Reg::V(0)).unwrap();
+        for keep in [false, true, false] {
+            t.read_first_lane.set(keep);
+            let sum = t.sum(Term::Value(first));
+            assert_eq!(sum.dynamic, Some(if keep { first } else { input }));
+            assert_eq!((sum.base, sum.offset), (None, 0));
+        }
     }
 }
