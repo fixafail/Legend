@@ -400,18 +400,16 @@ impl Shader {
     /// [`Shader::host_threads`]).
     pub fn flat_group(&self) -> bool {
         match (self.threads, self.wave_size, self.mesh) {
-            (Some(t), Some(wave), None) => {
-                wave != 0 && t[1] * t[2] > 1 && t.iter().product::<u32>() % wave == 0
-            }
+            (Some(t), Some(wave), None) => wave != 0 && t[1] * t[2] > 1,
             _ => false,
         }
     }
 
     /// The thread group the DXIL declares: the console's, except that a
     /// compute shader requiring a wave size whose group has more than one
-    /// row of whole waves (8x4 or 32x2 threads in waves of 32) declares the
-    /// same threads in one row, and takes each thread's place in the
-    /// console's group from its flat index.
+    /// row (8x4, 32x2 or 6x6 threads in waves of 32) declares the same
+    /// threads in one row, and takes each thread's place in the console's
+    /// group from its flat index.
     ///
     /// Such a shader takes a host wave to hold a wave-aligned run of the
     /// group's flat thread indices (`Lower::thread_id`). D3D12 drivers form
@@ -420,9 +418,12 @@ impl Shader {
     /// 32x4 or 64x2 group is a 16x2 tile, so both waves of a 32x2 group took
     /// the flat indices of its first row and no thread took a place in the
     /// second (CS_SkyView, whose sky LUT then lacked the second row of every
-    /// group: horizontal stripes in the sky). One-row groups, and the groups
-    /// narrower than a wave that were probed (8x8, 16x4, 16x16), held
-    /// aligned runs. Vulkan promises full subgroups only to a compute shader
+    /// group: horizontal stripes in the sky). Nor is a group that is not
+    /// whole waves safe: of a 6x6 group 4 places were left out and as many
+    /// taken twice, of a 28x36 group 160 (CS_ComputeTerrainVisibility, the
+    /// water's CS_CalcPatchErrorHints5x5). One-row groups held aligned runs,
+    /// the last wave partial, at every size probed, up to 1008 threads
+    /// (`tests/wave_layout_probe.rs`). Vulkan promises full subgroups only to a compute shader
     /// whose group width is a multiple of the subgroup size, and
     /// vkd3d-proton asks for them only then (`state.c`: `cs_workgroup_size[0]
     /// % subgroup_size_alignment`); otherwise the lanes of a wave are the
@@ -1667,19 +1668,21 @@ mod tests {
             ([16, 16, 1], true),
             ([1, 1, 64], true),
             ([32, 1, 2], true),
+            // groups that are not whole waves
+            ([8, 2, 1], true),
+            ([6, 6, 1], true),
+            ([28, 36, 1], true),
             ([32, 1, 1], false),
+            ([48, 1, 1], false),
             ([64, 1, 1], false),
             ([128, 1, 1], false),
-            // a partial wave: the console's own group
-            ([8, 2, 1], false),
         ] {
             s.threads = Some(threads);
             for wave in [32, 64] {
                 s.wave_size = Some(wave);
                 let product = threads.iter().product::<u32>();
-                let expect = flat && product % wave == 0;
-                assert_eq!(s.flat_group(), expect, "{threads:?} in waves of {wave}");
-                let declared = if expect { [product, 1, 1] } else { threads };
+                assert_eq!(s.flat_group(), flat, "{threads:?} in waves of {wave}");
+                let declared = if flat { [product, 1, 1] } else { threads };
                 assert_eq!(
                     s.host_threads(),
                     Some(declared),

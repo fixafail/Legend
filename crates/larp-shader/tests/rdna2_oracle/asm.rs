@@ -30,8 +30,9 @@ use larp_shader::native::{
 
 /// Byte offset inside the raw buffer where per-lane outputs start (`64 * 16`).
 pub const OUTPUT_BASE_BYTES: u16 = 1024;
-/// Total size of the shared raw input/output buffer in bytes (4 KiB).
-pub const RAW_BUFFER_BYTES: usize = 4096;
+/// Total size of the shared raw input/output buffer in bytes (32 KiB: a place
+/// for each thread of the largest group, 1,024).
+pub const RAW_BUFFER_BYTES: usize = 32_768;
 /// Number of VGPRs declared by the synthetic harness compute program.
 pub const HARNESS_VGPRS: u16 = 24;
 

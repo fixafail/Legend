@@ -42,20 +42,31 @@ fn packed(place: u32, [nx, ny, _]: [u32; 3]) -> u32 {
     (place % nx) | ((place / nx % ny) << 8) | ((place / (nx * ny)) << 16)
 }
 
+/// `v[dst] = v[src] * by`, by shifts and additions (`dst` is not `src`).
+fn times(dst: u8, src: u8, by: u32) -> Vec<u32> {
+    let top = by.ilog2();
+    let mut words = vec![v_mov_b32(dst, vgpr(src))];
+    for bit in (0..top).rev() {
+        words.push(v_lshlrev_b32(dst, imm_u(1), dst));
+        if by >> bit & 1 != 0 {
+            words.push(v_add_nc_u32(dst, vgpr(dst), src));
+        }
+    }
+    words
+}
+
 /// A program that stores at the thread's place in the group, as the console
 /// numbers it: x first, then y, then z.
 fn layout_program(threads: [u32; 3], wave64: bool) -> NativeProgram {
-    assert!(threads.iter().all(|n| n.is_power_of_two()));
-    let log2 = |n: u32| imm_u(n.trailing_zeros() as u8);
     // v0..v2 = thread id, s4 = table of the raw buffer's descriptor
     let mut words = vec![s_mov_b32(5, 0x80)];
     words.extend(s_load_dwordx4(8, 4));
+    words.push(S_WAITCNT_0);
+    // v3 = (z * NY + y) * NX + x
+    words.extend(times(4, 2, threads[1]));
+    words.push(v_add_nc_u32(4, vgpr(4), 1));
+    words.extend(times(3, 4, threads[0]));
     words.extend([
-        S_WAITCNT_0,
-        // v3 = (z * NY + y) * NX + x
-        v_lshlrev_b32(3, log2(threads[1]), 2),
-        v_add_nc_u32(3, vgpr(3), 1),
-        v_lshlrev_b32(3, log2(threads[0]), 3),
         v_add_nc_u32(3, vgpr(3), 0),
         // v8 = z << 16 | y << 8 | x
         v_lshlrev_b32(8, imm_u(8), 2),
@@ -102,6 +113,22 @@ fn every_thread_keeps_its_place_and_lane_in_the_group() {
         [64, 2, 1],
         [4, 4, 4],
         [1, 1, 64],
+        // Groups that are not whole waves, in one row and (the title's own) in several.
+        [8, 1, 1],
+        [16, 1, 1],
+        [25, 1, 1],
+        [36, 1, 1],
+        [48, 1, 1],
+        [80, 1, 1],
+        [81, 1, 1],
+        [252, 1, 1],
+        [1008, 1, 1],
+        [4, 4, 1],   // CS_SSSTileClassification
+        [6, 6, 1],   // CS_ComputeTerrainVisibility
+        [8, 6, 1],   // CS_ShadowTileClassify
+        [9, 9, 1],   // CS_SurfacePrimitivesOptimized
+        [28, 9, 1],  // CS_CalcPatchErrorHints2x2
+        [28, 36, 1], // CS_CalcPatchErrorHints5x5
     ] {
         for wave64 in [false, true] {
             let wave = if wave64 { 64 } else { 32 };
