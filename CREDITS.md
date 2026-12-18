@@ -307,3 +307,23 @@ larp-more-better (GPL-3.0). Legend writes it for its own translator: constant
 views only, compute programs only, and a verify mode that compares both reads
 on the card. Off by default (`crates/larp-shader/src/emit/direct.rs`,
 `crates/larp-gpu/src/direct.rs`).
+
+## Further sources named in the code
+
+Each is credited beside the code it contributed to.
+
+- **Darner** (TrustNo1 and contributors): output profile, NVIDIA profile heap,
+  HDR10, Streamline backend, descriptor stripes (710852a), write guard
+  hold (de5c6f678), sampler order, worker stack under Wine (0a7cc751e), prompt
+  fonts (tyr0nsur), map mouse (v2026.12.04.01), controller hold (with Zettrox / Z-ROX).
+- **iceboerg00/larp-amd** (5d7f95f, 9fc9808): Windows AMD generations and
+  descriptor heap handling.
+- **ReVIctory** (staticman256, c8e29fa; 74ff043): null views, descriptor stripes.
+- **Trexies/VIwork** (c62ce6f6, 5b18c7ed): measured image descriptors.
+- **longroad** (630bdb4) and **VIctory-RTX** (7ef45ba4): native minimum, maximum and clamp.
+- **DexNom/VIctory** (PR 62): AMD driver crash workaround, legacy frontend canvas.
+- **readmet3xt-lab/Beer-by-Foxhound** (8605958, 7cfbd14): memory report, file replacement.
+- **lobomfz/VIctory-xmem** (#273; 0a4aadf, 25b1a09) and **CuteBooty/victory-8gb**:
+  controller haptics and triggers, movie skip (written by C-GDev, fork PR 613).
+- **VGLALALA/vodka-rdna** (#80, ddxsuperman) and **VictoryX-dev/Revive** (#107):
+  DirectStorage staging floor.
