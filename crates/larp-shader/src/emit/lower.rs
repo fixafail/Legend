@@ -808,6 +808,9 @@ struct Lower<'a> {
     /// With `split_lds`: the meetings left out where no LDS write can lie since the halves last
     /// met ([`lds_left_out`]).
     lds_left: LdsLeft,
+    /// A thread group in one host wave: the LDS accesses with a fence before them
+    /// ([`lds_fences`]).
+    lds_fence: HashSet<(usize, usize)>,
     /// With `split_lds`: the LDS meetings made and those left out, for the log.
     lds_counts: [u32; 2],
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
@@ -4333,6 +4336,10 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
 /// a wait for the group with a shared-memory fence.
 const MEETING_MODE: u32 = 1 | 8;
 
+/// The mode of a fence the translation adds within one host wave ([`lds_fences`]): shared
+/// memory alone, with no wait, so that any lanes may run it.
+const LDS_FENCE_MODE: u32 = 8;
+
 // D3D12_CS_TGSM_REGISTER_COUNT. Include the translator's scratch space.
 const MAX_CS_LDS_DWORDS: u32 = 8192;
 pub(super) const LDS_BUDGET: Why = "compute LDS exceeds 8192 dwords";
@@ -4630,6 +4637,118 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
         walk(b, dirty_in[b], Some(&mut left));
     }
     left
+}
+
+/// The LDS accesses of a thread group that runs as one host wave before which a fence goes, by
+/// (IR block, instruction).
+///
+/// The console's compiler leaves a program's group barriers out where the group is one wave: the
+/// wave runs each instruction for all its lanes before the next, so what one lane stores the
+/// others read after it. The host runs its wave's lanes in step too, but a driver orders a
+/// thread's accesses only as far as that one thread can tell: where it can prove the two
+/// addresses apart – another lane's slot – it may move the load before the store, or give a load
+/// the value the thread itself stored there. A fence in between keeps it from that. It does not
+/// wait for anyone, so unlike the meetings of a split wave ([`lds_meetings`]) it may stand in a
+/// lane branch, where only some lanes run it.
+///
+/// One goes before each access where, on some way from the program's entry, an access lies since
+/// the last fence that must not change places with it: any two of which one writes, but two
+/// atomics of the same kind that commute and return nothing.
+fn lds_fences(p: &Program, st: &Structured) -> HashSet<(usize, usize)> {
+    /// What lies since the last fence.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Writes<'a> {
+        None,
+        /// Atomics of this one kind, which commute and return nothing.
+        Commuting(&'a str),
+        Any,
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    struct Since<'a> {
+        reads: bool,
+        writes: Writes<'a>,
+    }
+    const FENCED: Since = Since { reads: false, writes: Writes::None };
+    let n = p.blocks.len().min(st.exits.len());
+    // (the instructions of a whole-wave section past its first are not lowered one by one: what
+    // needs a fence there has it at the next access)
+    let inside: Vec<HashSet<usize>> = (0..n)
+        .map(|b| {
+            super::wave::sections(p, b).iter().flat_map(|(&start, sec)| start + 1..sec.end).collect()
+        })
+        .collect();
+    // Through block `b` entered with `since`: what lies since the last fence at its exit; with
+    // `fences`, the fences on the way are noted.
+    let walk = |b: usize, mut since: Since<'static>, mut fences: Option<&mut HashSet<(usize, usize)>>| {
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            let lowered = !inside[b].contains(&i);
+            let name = inst.name();
+            let writes = match lds_use(inst) {
+                LdsUse::None => continue,
+                LdsUse::Barrier => {
+                    if lowered {
+                        since = FENCED;
+                    }
+                    continue;
+                }
+                LdsUse::Read => Writes::None,
+                LdsUse::Write if matches!(name, "ds_add_u32" | "ds_sub_u32" | "ds_and_b32" | "ds_or_b32"
+                    | "ds_xor_b32" | "ds_min_i32" | "ds_max_i32" | "ds_min_u32" | "ds_max_u32") =>
+                {
+                    Writes::Commuting(name)
+                }
+                LdsUse::Write => Writes::Any,
+            };
+            let ordered = match writes {
+                Writes::None => since.writes != Writes::None,
+                Writes::Commuting(_) => since.reads || since.writes != Writes::None && since.writes != writes,
+                Writes::Any => since != FENCED,
+            };
+            if ordered && lowered {
+                if let Some(f) = fences.as_deref_mut() {
+                    f.insert((b, i));
+                }
+                since = FENCED;
+            }
+            match writes {
+                Writes::None => since.reads = true,
+                _ if since.writes == Writes::None || since.writes == writes => since.writes = writes,
+                _ => since.writes = Writes::Any,
+            }
+        }
+        since
+    };
+    // to the fixpoint over every way into a block
+    let mut entry = vec![FENCED; n];
+    loop {
+        let mut changed = false;
+        for b in 0..n {
+            let out = walk(b, entry[b], None);
+            let succ: &[usize] = match &st.exits[b] {
+                LaneExit::Jump(t) => &[*t],
+                LaneExit::Branch { taken, not_taken, .. } => &[*taken, *not_taken],
+                LaneExit::End | LaneExit::Indirect => &[],
+            };
+            for &t in succ.iter().filter(|&&t| t < n) {
+                let was = entry[t];
+                let writes = match (was.writes, out.writes) {
+                    (w, Writes::None) | (Writes::None, w) => w,
+                    (a, b) if a == b => a,
+                    _ => Writes::Any,
+                };
+                entry[t] = Since { reads: was.reads || out.reads, writes };
+                changed |= entry[t] != was;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut fences = HashSet::new();
+    for (b, since) in entry.into_iter().enumerate() {
+        walk(b, since, Some(&mut fences));
+    }
+    fences
 }
 
 /// The value of the lanes' numbers (0..63) in a console wave64 compute program whose thread
@@ -5462,6 +5581,8 @@ impl<'a> Lower<'a> {
         let mut lds_meet: Option<(Vec<bool>, Vec<Meetings>)> = None;
         // with `split_lds`, the meetings left out (`lds_left_out`)
         let mut lds_left = LdsLeft::default();
+        // with the thread group in one host wave, the fences between its lanes' LDS accesses
+        let mut lds_fence = HashSet::new();
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         let mut exchange_extra: Option<u32> = None;
@@ -5684,6 +5805,10 @@ impl<'a> Lower<'a> {
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
             }
+            // (a pair of lanes in one host thread fences for itself, `bitcode::pairs`)
+            if group > 1 && group <= wave && !split_lds && !own_barriers && !LANE_PAIRS.get() {
+                lds_fence = lds_fences(p, x.st);
+            }
         }
         let mut no_barrier = HashSet::new();
         let mut mesh_alloc = None;
@@ -5837,6 +5962,7 @@ impl<'a> Lower<'a> {
             split_lds,
             lds_meet,
             lds_left,
+            lds_fence,
             lds_counts: [0; 2],
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
@@ -11051,7 +11177,8 @@ impl<'a> Lower<'a> {
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
         }
-        if live.is_none() || lds_barrier {
+        let lds_fence = self.lds_fence.contains(&(b, i));
+        if live.is_none() || lds_barrier || lds_fence {
             self.close_span();
         }
         if lds_barrier {
@@ -11059,6 +11186,12 @@ impl<'a> Lower<'a> {
             // half wrote is visible, and what it still reads is not overwritten
             self.meets.push(b);
             let mode = self.s.m.i32(MEETING_MODE);
+            let void = self.s.t.void;
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        }
+        if lds_fence {
+            // another lane of this host wave stored there, or still reads it
+            let mode = self.s.m.i32(LDS_FENCE_MODE);
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }
@@ -21087,6 +21220,48 @@ mod meeting_tests {
         assert!(ordered_writes(&[("ds_write_b32", None)], true));
         assert!(!ordered_writes(&[("ds_or_b32", None)], true));
         assert!(ordered_writes(&[("ds_or_b32", None), ("ds_min_u32", Some(0))], false));
+    }
+
+    /// A group in one host wave: a fence before each LDS access that must not change places with
+    /// one since the last fence, in lane branches and around loops too; none between reads, between
+    /// atomics of one kind, or after the program's own barrier. A group split over two host waves
+    /// has its meetings instead.
+    #[test]
+    fn lanes_of_one_host_wave_get_fences_between_their_lds_accesses() {
+        // (at the address in v1: v6 stored, added or ored in, v4 loaded)
+        let (store, load, add, or) = ([0xd834_0000, 0x0000_0601], [0xd8d8_0000, 0x0400_0001],
+            [0xd800_0000, 0x0000_0601], [0xd828_0000, 0x0000_0601]);
+        let (end, barrier) = ([0xbf81_0000], [0xbf8a_0000]);
+        let (first, skip) = ([0x7da4_0080], |dwords: u32| [0xbf88_0000 | dwords]); // if lane == 0
+        let (save, restore) = ([0xbe88_047e], [0xbefe_0408]);
+        let fences = |group: u32, parts: &[&[u32]]| {
+            let words = parts.concat();
+            let mut at = Vec::new();
+            plan(&words, group, true, |l| {
+                at = l.lds_fence.iter().map(|&(b, i)| l.x.p.blocks[b].insts[i].machine.offset / 4).collect();
+                assert!(at.is_empty() || !l.split_lds);
+            });
+            at.sort_unstable();
+            at
+        };
+        assert_eq!(fences(32, &[&store, &load, &load, &end]), [2], "a read after a write, once");
+        assert_eq!(fences(32, &[&load, &load, &end]), [0usize; 0]);
+        assert_eq!(fences(32, &[&load, &store, &end]), [2], "a write after a read");
+        assert_eq!(fences(32, &[&store, &store, &end]), [2], "two writes");
+        assert_eq!(fences(32, &[&add, &add, &load, &end]), [4], "atomics of one kind change places");
+        assert_eq!(fences(32, &[&add, &or, &end]), [2], "of two kinds they do not");
+        assert_eq!(fences(32, &[&store, &barrier, &load, &end]), [0usize; 0], "the program's own barrier");
+        assert_eq!(fences(1, &[&store, &load, &end]), [0usize; 0], "one lane alone");
+        assert_eq!(fences(64, &[&store, &load, &end]), [0usize; 0], "two host waves meet instead");
+        // all lanes write, the first one writes again in a branch, all read
+        let body = [&store[..], &save, &first, &skip(2), &store, &restore, &load, &end];
+        assert_eq!(fences(32, &body), [5, 8], "in the branch and after it");
+        // the first lane alone writes and reads
+        let body = [&save[..], &first, &skip(4), &store, &load, &restore, &end];
+        assert_eq!(fences(32, &body), [5], "inside a branch");
+        // a loop that reads and writes: the read follows the last pass's write
+        let body = [&save[..], &load, &store, &[0x8106_8106], &[0xbf09_8406], &[0xbf84_fff9], &end];
+        assert_eq!(fences(32, &body), [1, 3], "around a loop");
     }
 
     #[test]
