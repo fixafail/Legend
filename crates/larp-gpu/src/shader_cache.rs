@@ -95,7 +95,7 @@ fn build() -> &'static [u8; 32] {
         for name in larp_shader::SWITCHES {
             hash.update(name.as_bytes());
             hash.update(b"=");
-            if let Some(value) = std::env::var_os(name) {
+            if let Some(value) = larp_shader::switch_value(name) {
                 hash.update(value.as_encoded_bytes());
             }
             hash.update(&[0]);

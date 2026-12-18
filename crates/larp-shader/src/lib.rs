@@ -148,3 +148,26 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
 ];
+
+/// The value of `name`, one of [`SWITCHES`], as this build's translations take it: what the
+/// caches key on. The loop switches act with the `diagnostics` feature alone
+/// ([`emit::loop_report`], [`emit::loop_limit`]); without it they count as unset, or a normal
+/// build with one set would share its keys with a diagnostics build, whose code differs.
+pub fn switch_value(name: &str) -> Option<std::ffi::OsString> {
+    switch_acts(name, cfg!(feature = "diagnostics")).then(|| std::env::var_os(name)).flatten()
+}
+
+fn switch_acts(name: &str, diagnostics: bool) -> bool {
+    diagnostics || !matches!(name, "LARP_LOOP_REPORT" | "LARP_SHADER_LOOP_LIMIT")
+}
+
+#[cfg(test)]
+mod switch_tests {
+    /// Each name left out in a normal build is a switch, and no other switch is.
+    #[test]
+    fn only_the_loop_switches_wait_for_a_diagnostics_build() {
+        let idle: Vec<_> = super::SWITCHES.iter().filter(|n| !super::switch_acts(n, false)).collect();
+        assert_eq!(idle, [&"LARP_LOOP_REPORT", &"LARP_SHADER_LOOP_LIMIT"]);
+        assert!(super::SWITCHES.iter().all(|n| super::switch_acts(n, true)));
+    }
+}

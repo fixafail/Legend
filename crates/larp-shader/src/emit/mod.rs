@@ -442,8 +442,9 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
 /// Whether [`translate`] of `container` can differ between builds with and without the
 /// `diagnostics` feature: in a diagnostics build, for a program with a site with a candidate body
 /// in [`sites`]' table, which such a build counts ([`sites::counted`], for no other program).
-/// The translation reads the feature nowhere else but in [`loop_limit`], whose value is a setting
-/// of its own. The shader cache keys on it.
+/// The translation reads the feature nowhere else but in [`loop_limit`] and [`loop_report`],
+/// whose switches the caches take as this build does ([`crate::switch_value`]). The shader
+/// cache keys on it.
 pub fn differs_by_diagnostics(container: &[u8]) -> bool {
     sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
 }
