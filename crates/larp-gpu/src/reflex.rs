@@ -165,15 +165,21 @@ pub fn status() -> String {
     }
 }
 
-/// The calls while the mode is on. A change of what is asked for is given
-/// to the driver first.
+/// Whether Streamline generates frames now. Loaded alone does not count:
+/// the menu can turn frame generation off while the game runs.
+fn streamline_generates() -> bool {
+    crate::slfg::live() && crate::dlssfg::asked_count() != 0
+}
+
 /// The mode asked for; at least on while Streamline generates frames,
 /// which needs Reflex.
 fn wanted_now() -> u8 {
     let wanted = WANTED.load(Relaxed);
-    if wanted == Mode::Off as u8 && crate::slfg::live() && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
+    if wanted == Mode::Off as u8 && streamline_generates() { Mode::On as u8 } else { wanted }
 }
 
+/// The calls while the mode is on. A change of what is asked for is given
+/// to the driver first.
 fn api() -> Option<&'static Api> {
     let wanted = wanted_now();
     if GIVEN.load(Relaxed) != wanted {
@@ -224,7 +230,7 @@ fn give(wanted: u8) {
                 tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode refused the low latency mode (status -3: the driver has none)");
                 false
             } else if on {
-                let sleep = sleep_enabled_for(wanted, sleep_override(), api.streamline);
+                let sleep = sleep_enabled_for(wanted, sleep_override(), streamline_generates());
                 if sleep {
                     tracing::info!(
                         boost,
@@ -378,8 +384,8 @@ fn parse_sleep_override(value: Option<&str>) -> Option<bool> {
     }
 }
 
-fn sleep_enabled_for(wanted: u8, env_override: Option<bool>, streamline_live: bool) -> bool {
-    env_override.unwrap_or(wanted == Mode::Boost as u8 || streamline_live)
+fn sleep_enabled_for(wanted: u8, env_override: Option<bool>, streamline_generates: bool) -> bool {
+    env_override.unwrap_or(wanted == Mode::Boost as u8 || streamline_generates)
 }
 
 fn sleep_override() -> Option<bool> {
@@ -401,12 +407,12 @@ fn sleep_override() -> Option<bool> {
 
 /// Whether [`tick_begin`] invokes the driver's pre-tick sleep (`LARP_REFLEX_SLEEP`).
 /// By default (`LARP_REFLEX_SLEEP` unset), pre-tick sleep is enabled in
-/// [`Mode::Boost`] and whenever NVIDIA Streamline DLSS-G is live (Streamline's
-/// pacer relies on `slReflexSleep`), and disabled in non-Streamline [`Mode::On`]
+/// [`Mode::Boost`] and while NVIDIA Streamline DLSS-G generates frames (its
+/// pacer relies on `slReflexSleep`), and disabled in [`Mode::On`] otherwise,
 /// so the multi-stage console pipeline (Update -> Render/Subrender -> Submit/Copy)
 /// keeps the GPU fed while all PCL/Reflex markers stay active.
-fn sleep_enabled(api: &Api) -> bool {
-    sleep_enabled_for(wanted_now(), sleep_override(), api.streamline)
+fn sleep_enabled() -> bool {
+    sleep_enabled_for(wanted_now(), sleep_override(), streamline_generates())
 }
 
 /// The title's update thread is about to run a game tick: the driver's
@@ -414,7 +420,7 @@ fn sleep_enabled(api: &Api) -> bool {
 pub fn tick_begin() {
     let Some(api) = api() else { return };
     let frame = number();
-    if sleep_enabled(api) {
+    if sleep_enabled() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let refused = if api.streamline {
@@ -607,8 +613,8 @@ mod tests {
         assert_eq!(parse_sleep_override(Some("FALSE")), Some(false));
         assert_eq!(parse_sleep_override(Some(" no ")), Some(false));
 
-        // Default (unset): non-Streamline sleep off in Mode::On, on in Mode::Boost;
-        // Streamline DLSS-G keeps slReflexSleep enabled in Mode::On for frame pacing.
+        // Default (unset): sleep off in Mode::On without generated frames, on in Mode::Boost;
+        // Streamline DLSS-G keeps slReflexSleep in Mode::On while it generates frames.
         assert!(!sleep_enabled_for(Mode::On as u8, None, false));
         assert!(sleep_enabled_for(Mode::Boost as u8, None, false));
         assert!(!sleep_enabled_for(Mode::Off as u8, None, false));
