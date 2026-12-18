@@ -512,6 +512,38 @@ fn inline_comment(line: &str) -> Option<&str> {
     Some(val[at..].trim_end())
 }
 
+/// The title's own quality levels that `Legend Max FPS` sets to `low`, besides
+/// [`GraphicsSettings::rt_local_shadows`]. Only levels of effects. Nothing here leaves out
+/// objects or draws, limits streaming, or is a switch known to draw wrong.
+/// Measured on an RTX 4080 (city, 1440p, Series S at performance scale): 17.8 ms on the card
+/// against 18.5 at the title's defaults, and no new message of the D3D12 debug layer.
+pub const ENGINE_LOWEST_KEYS: &[&str] = &[
+    "directional_shadow_quality",
+    "global_illumination_quality",
+    "lighting_quality",
+    "local_shadow_quality",
+    "mirror_quality",
+    "particle_quality",
+    "reflection_quality",
+    "subsurface_scatter_quality",
+    "volumetrics_quality",
+    "volumetrics_lighting_quality",
+    "water_quality",
+    "water_lighting_quality",
+];
+
+/// What the next write of `settings.ini` does with [`ENGINE_LOWEST_KEYS`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EngineLowest {
+    /// Leaves them as they stand: they are the player's.
+    #[default]
+    Keep,
+    /// Sets all of them to `low`.
+    Set,
+    /// Gives those at `low` back to the title's default.
+    Clear,
+}
+
 /// Editable view of Legend's graphics & layer settings backed by `settings.ini`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphicsSettings {
@@ -536,6 +568,7 @@ pub struct GraphicsSettings {
     pub audio_buffer: String,
     pub audio_reverb: String,
     pub rt_local_shadows: String,
+    pub engine_lowest: EngineLowest,
 }
 
 impl Default for GraphicsSettings {
@@ -562,6 +595,7 @@ impl Default for GraphicsSettings {
             audio_buffer: "default".to_owned(),
             audio_reverb: "default".to_owned(),
             rt_local_shadows: "default".to_owned(),
+            engine_lowest: EngineLowest::Keep,
         }
     }
 }
@@ -679,11 +713,22 @@ impl GraphicsSettings {
         ini.set("audio_reverb", &self.audio_reverb, IniSection::Layer);
         // Only emit `[untested] rt_local_shadows` when non-default or already present
         // in the INI, so fresh default INIs stay untouched while switching away from
-        // `Legend Reference` cleanly resets an earlier `high` override back to `default`.
+        // `Legend Series X Pro` cleanly resets an earlier `high` override back to `default`.
         if !self.rt_local_shadows.eq_ignore_ascii_case("default")
             || ini.get("rt_local_shadows").is_some()
         {
             ini.set("rt_local_shadows", &self.rt_local_shadows, IniSection::Untested);
+        }
+        for key in ENGINE_LOWEST_KEYS {
+            match self.engine_lowest {
+                EngineLowest::Keep => {}
+                EngineLowest::Set => ini.set(key, "low", IniSection::Untested),
+                EngineLowest::Clear => {
+                    if ini.get(key).is_some_and(|v| v.trim().eq_ignore_ascii_case("low")) {
+                        ini.set(key, "default", IniSection::Untested);
+                    }
+                }
+            }
         }
     }
 }
@@ -696,22 +741,25 @@ pub enum HardwarePreset {
     HighQualitySeriesX1440p,
     Vram8GbSafeSeriesS,
     LowLatency,
+    MaxFps,
 }
 
 impl HardwarePreset {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::AutoRecommended,
         Self::HighQualitySeriesX1440p,
         Self::Vram8GbSafeSeriesS,
         Self::LowLatency,
+        Self::MaxFps,
     ];
 
     pub const fn title(self) -> &'static str {
         match self {
-            Self::AutoRecommended => "Series X Pro (Auto)",
-            Self::HighQualitySeriesX1440p => "Legend Reference",
-            Self::Vram8GbSafeSeriesS => "Legend Shield",
+            Self::AutoRecommended => "Legend Series X",
+            Self::HighQualitySeriesX1440p => "Legend Series X Pro",
+            Self::Vram8GbSafeSeriesS => "Legend Series S",
             Self::LowLatency => "Legend Boost",
+            Self::MaxFps => "Legend Max FPS",
         }
     }
 }
@@ -1098,8 +1146,8 @@ pub fn sanitize_for_stability(
 }
 
 /// Picks the initial first-run preset for a fresh installation on `hw`:
-/// `>= 20 GB` GPUs (`is_ultra_vram_gpu`) start on `Legend Reference`
-/// (`HighQualitySeriesX1440p`); all other GPUs start on `Series X Pro (Auto)`
+/// `>= 20 GB` GPUs (`is_ultra_vram_gpu`) start on `Legend Series X Pro`
+/// (`HighQualitySeriesX1440p`); all other GPUs start on `Legend Series X`
 /// (`AutoRecommended`).
 pub fn default_preset_for_hardware(hw: &HardwareProbe) -> HardwarePreset {
     if hw.is_ultra_vram_gpu() {
@@ -1192,6 +1240,13 @@ pub fn apply_preset(
     cfg.card_times_diag = false;
     gfx.keep_graphics_pipelines = "off".to_owned();
     gfx.rt_local_shadows = "default".to_owned();
+    // Only levels this preset set itself are given back; the player's own stay.
+    gfx.engine_lowest = match (preset, cfg.engine_lowest) {
+        (HardwarePreset::MaxFps, _) => EngineLowest::Set,
+        (_, true) => EngineLowest::Clear,
+        (_, false) => EngineLowest::Keep,
+    };
+    cfg.engine_lowest = preset == HardwarePreset::MaxFps;
 
     match preset {
         HardwarePreset::AutoRecommended => {
@@ -1301,12 +1356,21 @@ pub fn apply_preset(
                 "default".to_owned()
             };
         }
-        HardwarePreset::LowLatency => {
-            cfg.console = if hw.is_low_vram_gpu() {
+        HardwarePreset::LowLatency | HardwarePreset::MaxFps => {
+            let max_fps = preset == HardwarePreset::MaxFps;
+            cfg.console = if max_fps || hw.is_low_vram_gpu() {
                 ConsoleProfile::SeriesS
             } else {
                 ConsoleProfile::SeriesX
             };
+            gfx.texture_detail = if hw.is_low_vram_gpu() {
+                "1 level down".to_owned()
+            } else {
+                "full".to_owned()
+            };
+            if max_fps {
+                gfx.rt_local_shadows = "low".to_owned();
+            }
             cfg.max_texture_dim = MaxTextureDim::Auto;
             cfg.frame_rate_cap = if hw.monitor_hz >= 120 {
                 recommended_fps_cap_for_monitor(hw.monitor_hz).to_owned()
@@ -1471,7 +1535,10 @@ pub fn audit_settings_ini(ini: &SettingsIniFile, hw: &HardwareProbe) -> Settings
             Some(setting) if setting.page == Page::Picture => {}
             Some(setting) => {
                 let v = value.trim();
-                if !v.is_empty() && !v.eq_ignore_ascii_case("default") {
+                // The lowest levels of `Legend Max FPS` need less memory, not more.
+                let max_fps_level = v.eq_ignore_ascii_case("low")
+                    && (setting.key == "rt_local_shadows" || ENGINE_LOWEST_KEYS.contains(&setting.key));
+                if !v.is_empty() && !v.eq_ignore_ascii_case("default") && !max_fps_level {
                     audit.untested_overrides.push(setting.key.to_owned());
                     if low_vram && is_low_vram_risky_untested_key(setting.key) {
                         audit.low_vram_risky_overrides.push(setting.key.to_owned());
@@ -1692,6 +1759,50 @@ mod tests {
         assert_eq!(gfx.frame_generation, "off");
         assert_eq!(gfx.upscaler_mode, "performance");
         assert_eq!(cfg.frame_rate_cap, "144");
+        // Its textures are its own, not those of the preset chosen before.
+        assert_eq!(gfx.texture_detail, "full");
+        apply_preset(HardwarePreset::LowLatency, &hw_8gb_amd, &mut cfg, &mut gfx);
+        assert_eq!(gfx.texture_detail, "1 level down");
+    }
+
+    /// `Legend Max FPS` sets the engine's levels to `low` and the next preset gives back only
+    /// what it set. Levels the player chose without it are never touched.
+    #[test]
+    fn max_fps_lowers_the_engine_levels_and_the_next_preset_gives_them_back() {
+        for hw in [nvidia("NVIDIA GeForce RTX 4080", 16, true), nvidia("NVIDIA GeForce RTX 3060 Ti", 8, true)] {
+            let mut cfg = LauncherConfig::default();
+            let mut gfx = GraphicsSettings::default();
+            let mut ini = SettingsIniFile::parse("[untested]\nreflection_quality = low\ntree_quality = high\n");
+            apply_preset(HardwarePreset::AutoRecommended, &hw, &mut cfg, &mut gfx);
+            gfx.apply_to_ini(&mut ini);
+            assert_eq!(ini.get("reflection_quality").as_deref(), Some("low"));
+            assert!(ini.get("water_quality").is_none());
+
+            apply_preset(HardwarePreset::MaxFps, &hw, &mut cfg, &mut gfx);
+            assert_eq!(sanitize_for_stability(&hw, &mut cfg, &mut gfx), Vec::<String>::new());
+            gfx.apply_to_ini(&mut ini);
+            assert_eq!(cfg.console, ConsoleProfile::SeriesS);
+            assert_eq!((gfx.upscaler_mode.as_str(), gfx.reflex.as_str()), ("performance", "boost"));
+            for key in ENGINE_LOWEST_KEYS.iter().chain(&["rt_local_shadows"]) {
+                assert_eq!(ini.get(key).as_deref(), Some("low"), "{key}");
+                let setting = larp_game::settings::SETTINGS.iter().find(|s| s.key == *key).expect(key);
+                assert!(setting.choices.iter().any(|c| c.text == "low" && c.value == 0.0), "{key}");
+            }
+            assert!(!audit_settings_ini(&ini, &hw).needs_attention());
+            assert_eq!(audit_settings_ini(&ini, &hw).untested_overrides, ["tree_quality"]);
+
+            // A level raised in the game's menu since then is the player's.
+            ini.set("water_quality", "high", IniSection::Untested);
+            apply_preset(HardwarePreset::LowLatency, &hw, &mut cfg, &mut gfx);
+            gfx.apply_to_ini(&mut ini);
+            for key in ENGINE_LOWEST_KEYS.iter().filter(|k| **k != "water_quality") {
+                assert_eq!(ini.get(key).as_deref(), Some("default"), "{key}");
+            }
+            assert_eq!(ini.get("rt_local_shadows").as_deref(), Some("default"));
+            assert_eq!(ini.get("water_quality").as_deref(), Some("high"));
+            assert_eq!(ini.get("tree_quality").as_deref(), Some("high"));
+            assert!(!cfg.engine_lowest);
+        }
     }
 
     #[test]
@@ -2174,7 +2285,7 @@ mod tests {
             ..nvidia("NVIDIA GeForce RTX 4090", 24, true)
         };
 
-        // First-run auto-selection: >= 20 GB -> Legend Reference; <= 16 GB -> AutoRecommended.
+        // First-run auto-selection: >= 20 GB -> Legend Series X Pro; <= 16 GB -> AutoRecommended.
         assert_eq!(default_preset_for_hardware(&gpu_8gb), HardwarePreset::AutoRecommended);
         assert_eq!(default_preset_for_hardware(&gpu_16gb), HardwarePreset::AutoRecommended);
         assert_eq!(
@@ -2182,7 +2293,7 @@ mod tests {
             HardwarePreset::HighQualitySeriesX1440p
         );
 
-        // Legend Reference enables rt_local_shadows = high on >= 16 GB, never on 8 GB,
+        // Legend Series X Pro enables rt_local_shadows = high on >= 16 GB, never on 8 GB,
         // and does not trigger a false settings.ini audit warning.
         let mut cfg = LauncherConfig::default();
         let mut gfx = GraphicsSettings::default();
@@ -2216,7 +2327,7 @@ mod tests {
     fn u07_preset_migration_updates_active_preset_and_leaves_custom_untouched() {
         let gpu_16gb = nvidia("NVIDIA GeForce RTX 4080", 16, true);
 
-        // 1. Existing user on Legend Reference with old revision 0 gets upgraded,
+        // 1. Existing user on Legend Series X Pro with old revision 0 gets upgraded,
         //    while personal settings stay untouched.
         let mut cfg = LauncherConfig {
             active_preset: Some(HardwarePreset::HighQualitySeriesX1440p),
@@ -2291,7 +2402,7 @@ mod tests {
         gfx.resolution = "2560x1440".to_owned();
         assert!(!native_4k_ultra_pool_warning(&gfx, &ini_ultra));
 
-        // Native 4K without Ultra overrides (e.g. Legend Reference default / rt_local_shadows=high) -> no warn!
+        // Native 4K without Ultra overrides (e.g. Legend Series X Pro default / rt_local_shadows=high) -> no warn!
         let ini_high = SettingsIniFile::parse(
             "[picture]\nresolution = 3840x2160\nupscaler = off\n[untested]\nrt_local_shadows = high\n",
         );

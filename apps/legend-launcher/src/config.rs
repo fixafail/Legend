@@ -291,6 +291,9 @@ pub struct LauncherConfig {
     /// automatically receive newly verified preset improvements on update
     /// while custom (`active_preset == None`) configs stay untouched.
     pub active_preset_revision: u32,
+    /// `Legend Max FPS` set the engine's quality levels to `low`
+    /// (`settings_ini::ENGINE_LOWEST_KEYS`); the next preset gives them back.
+    pub engine_lowest: bool,
     /// Legend's upscaler and frame generation from before OptiScaler was
     /// switched on, restored when OptiScaler is switched off again.
     pub optiscaler_saved: Option<SavedUpscale>,
@@ -298,7 +301,7 @@ pub struct LauncherConfig {
 
 /// Current revision of the built-in launcher preset definitions.
 /// Bump whenever a release changes verified settings inside a built-in preset.
-pub const CURRENT_PRESET_REVISION: u32 = 1;
+pub const CURRENT_PRESET_REVISION: u32 = 2;
 
 /// Legend upscaler / frame generation choices kept while OptiScaler is active.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,6 +341,7 @@ impl Default for LauncherConfig {
             ui_language: None,
             active_preset: None,
             active_preset_revision: 0,
+            engine_lowest: false,
             optiscaler_saved: None,
         }
     }

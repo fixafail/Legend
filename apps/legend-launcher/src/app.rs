@@ -43,7 +43,7 @@ use crate::optiscaler::{
     set_enabled as set_optiscaler_enabled, set_nr_enabled,
 };
 use crate::settings_ini::{
-    AUDIO_BUFFER_CHOICES, AUDIO_REVERB_CHOICES, EXPOSURE_CHOICES, FRAME_RATE_CHOICES,
+    AUDIO_BUFFER_CHOICES, AUDIO_REVERB_CHOICES, EXPOSURE_CHOICES, EngineLowest, FRAME_RATE_CHOICES,
     GraphicsSettings, HUD_PLACEMENT_CHOICES, HUD_SCALE_CHOICES, HardwarePreset, LANGUAGE_CHOICES,
     REFLEX_CHOICES, SHARPENING_CHOICES, SWITCH_CHOICES, SettingsIniAudit, SettingsIniFile,
     TEXTURE_DETAIL_CHOICES, apply_preset, audit_settings_ini, default_preset_for_hardware,
@@ -206,6 +206,7 @@ impl LegendApp {
             }
         }
 
+        gfx.engine_lowest = EngineLowest::Keep;
         let settings_audit = if ini_existed {
             audit_settings_ini(&ini, &hw)
         } else {
@@ -354,6 +355,7 @@ impl LegendApp {
             self.set_status(format!("Could not save settings.ini: {e}"), true);
             return false;
         }
+        self.gfx.engine_lowest = EngineLowest::Keep;
         self.dirty_settings = false;
         self.refresh_probe();
         true
@@ -1447,101 +1449,56 @@ impl LegendApp {
             );
             ui.add_space(6.0);
 
-            for pair in HardwarePreset::ALL.chunks(2) {
-                ui.columns(2, |tile_cols| {
-                    for (idx, &preset) in pair.iter().enumerate() {
-                        let is_active = self.cfg.active_preset == Some(preset);
-                        let help_open = self.preset_help == Some(preset);
-                        tile_cols[idx].vertical(|ui| {
-                            let (fill, stroke_col) = if is_active {
-                                (LEGEND_ORANGE_SOFT, AMIGA_AMBER)
-                            } else {
-                                (PANEL_RAISED, BEVEL_HIGHLIGHT)
-                            };
-                            egui::Frame::new()
-                                .fill(fill)
-                                .corner_radius(CornerRadius::same(7))
-                                .inner_margin(Margin::symmetric(10, 8))
-                                .stroke(Stroke::new(if is_active { 1.3_f32 } else { 1.0_f32 }, stroke_col))
-                                .show(ui, |ui| {
-                                    ui.set_min_width(ui.available_width());
-                                    ui.spacing_mut().item_spacing.y = 4.0;
-                                    ui.horizontal(|ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(preset.title())
-                                                    .size(12.5)
-                                                    .strong()
-                                                    .color(if is_active {
-                                                        AMIGA_AMBER_HOVER
-                                                    } else {
-                                                        TEXT_PRIMARY
-                                                    }),
-                                            )
-                                            .truncate(),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.spacing_mut().item_spacing.x = 5.0;
-                                                if help_icon_button(ui, help_open, s.help_tooltip)
-                                                    .clicked()
-                                                {
-                                                    toggled_help = Some(preset);
-                                                }
-                                            },
-                                        );
-                                    });
-                                    ui.add_space(3.0);
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(preset_subtitle(preset, self.lang))
-                                                .size(11.0)
-                                                .color(TEXT_SECONDARY),
-                                        )
-                                        .wrap(),
-                                    );
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        let btn_lbl = if is_active { s.badge_active } else { s.btn_apply };
-                                        let btn = ui
-                                            .add(
-                                                egui::Button::new(
-                                                    egui::RichText::new(btn_lbl)
-                                                        .size(11.5)
-                                                        .strong()
-                                                        .color(if is_active {
-                                                            TEXT_DARK
-                                                        } else {
-                                                            TEXT_PRIMARY
-                                                        }),
-                                                )
-                                                .fill(if is_active {
-                                                    AMIGA_AMBER
-                                                } else {
-                                                    PANEL_RECESSED
-                                                })
-                                                .stroke(Stroke::new(
-                                                    1.0_f32,
-                                                    if is_active {
-                                                        AMIGA_AMBER_HOVER
-                                                    } else {
-                                                        INPUT_BORDER
-                                                    },
-                                                ))
-                                                .corner_radius(CornerRadius::same(5))
-                                                .min_size(Vec2::new(66.0, 24.0)),
-                                            )
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                        if btn.clicked() {
-                                            chosen = Some(preset);
-                                        }
-                                    });
-                                });
+            ui.spacing_mut().item_spacing.y = 4.0;
+            for preset in HardwarePreset::ALL {
+                let is_active = self.cfg.active_preset == Some(preset);
+                let help_open = self.preset_help == Some(preset);
+                let (fill, stroke_col) = if is_active {
+                    (LEGEND_ORANGE_SOFT, AMIGA_AMBER)
+                } else {
+                    (PANEL_RAISED, BEVEL_HIGHLIGHT)
+                };
+                egui::Frame::new()
+                    .fill(fill)
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::symmetric(10, 4))
+                    .stroke(Stroke::new(if is_active { 1.3_f32 } else { 1.0_f32 }, stroke_col))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.horizontal(|ui| {
+                            let color = if is_active { AMIGA_AMBER_HOVER } else { TEXT_PRIMARY };
+                            ui.label(egui::RichText::new(preset.title()).size(12.5).strong().color(color));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                if help_icon_button(ui, help_open, s.help_tooltip).clicked() {
+                                    toggled_help = Some(preset);
+                                }
+                                let (label, color, fill, border) = if is_active {
+                                    (s.badge_active, TEXT_DARK, AMIGA_AMBER, AMIGA_AMBER_HOVER)
+                                } else {
+                                    (s.btn_apply, TEXT_PRIMARY, PANEL_RECESSED, INPUT_BORDER)
+                                };
+                                let btn = ui
+                                    .add(
+                                        egui::Button::new(egui::RichText::new(label).size(11.5).strong().color(color))
+                                            .fill(fill)
+                                            .stroke(Stroke::new(1.0_f32, border))
+                                            .corner_radius(CornerRadius::same(5))
+                                            .min_size(Vec2::new(76.0, 20.0)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if btn.clicked() {
+                                    chosen = Some(preset);
+                                }
+                            });
                         });
-                    }
-                });
-                ui.add_space(6.0);
+                        let subtitle = preset_subtitle(preset, self.lang);
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(subtitle).size(11.0).color(TEXT_SECONDARY)).truncate(),
+                        )
+                        .on_hover_text(subtitle);
+                    });
             }
         });
 
@@ -4076,6 +4033,50 @@ mod layout_tests {
             "content clipped past the canvas:\n{}",
             failures.join("\n")
         );
+    }
+
+    /// Every preset's tile shows its whole name left of its own button, on the Play page with and
+    /// without a game chosen, in every language and with both fonts.
+    #[test]
+    fn preset_names_never_run_into_their_buttons() {
+        let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        for system_fonts in [false, true] {
+            for lang in UiLang::ALL {
+                for game_exe in [String::new(), exe.clone()] {
+                    let cfg = LauncherConfig {
+                        game_exe,
+                        active_preset: Some(HardwarePreset::HighQualitySeriesX1440p),
+                        ..LauncherConfig::default()
+                    };
+                    let mut app = LegendApp::for_layout_test(cfg, GraphicsSettings::default(), nvidia_missing_dlls(16), lang);
+                    let size = Vec2::new(DESIGN_WIDTH, DESIGN_HEIGHT);
+                    let (_, out) = render_for_test(&mut app, Tab::Play, system_fonts, size, 1.0);
+                    let texts = collect_text_rects(&out.shapes);
+                    let s = strings(lang);
+                    let buttons: Vec<Rect> = texts
+                        .iter()
+                        .filter(|(t, _, _)| t == s.btn_apply || t == s.badge_active)
+                        .map(|(_, r, _)| *r)
+                        .collect();
+                    for preset in HardwarePreset::ALL {
+                        // (The active preset's name also stands in the overview beside the tiles.)
+                        let placed = texts.iter().filter(|(t, _, _)| t == preset.title()).any(|(_, name, _)| {
+                            let own = buttons
+                                .iter()
+                                .filter(|b| (b.center().y - name.center().y).abs() < 6.0 && b.center().x > name.left())
+                                .min_by(|a, b| a.left().total_cmp(&b.left()));
+                            own.is_some_and(|b| name.right() + 8.0 < b.left())
+                        });
+                        assert!(
+                            placed,
+                            "{lang:?} system fonts {system_fonts}: {} at {:?}, buttons {buttons:?}",
+                            preset.title(),
+                            texts.iter().filter(|(t, _, _)| t == preset.title()).map(|(_, r, _)| *r).collect::<Vec<_>>()
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

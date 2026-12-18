@@ -266,13 +266,20 @@ pub const fn preset_subtitle(preset: HardwarePreset, lang: UiLang) -> &'static s
         (HardwarePreset::LowLatency, UiLang::Fr) => "Échelle Perf · Reflex Boost · FG Désactivé · 144+ FPS max",
         (HardwarePreset::LowLatency, UiLang::Pt) => "Escala Desempenho · Reflex Boost · FG Off · limite 144+ FPS",
         (HardwarePreset::LowLatency, UiLang::Pl) => "Skala Wydajność · Reflex Boost · FG Wył · limit 144+ FPS",
+
+        (HardwarePreset::MaxFps, UiLang::En) => "Series S · Performance · lowest effects",
+        (HardwarePreset::MaxFps, UiLang::De) => "Series S · Performance · Effekte minimal",
+        (HardwarePreset::MaxFps, UiLang::Es) => "Series S · Rendimiento · efectos mínimos",
+        (HardwarePreset::MaxFps, UiLang::Fr) => "Series S · Performance · effets minimaux",
+        (HardwarePreset::MaxFps, UiLang::Pt) => "Series S · Desempenho · efeitos mínimos",
+        (HardwarePreset::MaxFps, UiLang::Pl) => "Series S · Wydajność · efekty minimalne",
     }
 }
 
 /// Pure, jargon-free player benefits displayed when clicking `?` on a preset.
 pub const fn preset_benefits(preset: HardwarePreset, lang: UiLang) -> PresetBenefits {
     match (preset, lang) {
-        // 1. Series X Pro (Auto)
+        // 1. Legend Series X
         (HardwarePreset::AutoRecommended, UiLang::En) => PresetBenefits {
             tagline: "The effortless sweet spot — just hit Play.",
             points: [
@@ -322,7 +329,7 @@ pub const fn preset_benefits(preset: HardwarePreset, lang: UiLang) -> PresetBene
             ],
         },
 
-        // 2. Legend Reference
+        // 2. Legend Series X Pro
         (HardwarePreset::HighQualitySeriesX1440p, UiLang::En) => PresetBenefits {
             tagline: "Vice City at its sharpest, cleanest, and most scenic.",
             points: [
@@ -372,7 +379,7 @@ pub const fn preset_benefits(preset: HardwarePreset, lang: UiLang) -> PresetBene
             ],
         },
 
-        // 3. Legend Shield
+        // 3. Legend Series S
         (HardwarePreset::Vram8GbSafeSeriesS, UiLang::En) => PresetBenefits {
             tagline: "Calm, rock-solid comfort for long, worry-free sessions.",
             points: [
@@ -471,6 +478,56 @@ pub const fn preset_benefits(preset: HardwarePreset, lang: UiLang) -> PresetBene
                 "Bezpośrednia, natychmiastowa kontrola bez sztucznego opóźnienia.",
             ],
         },
+
+        // 5. Legend Max FPS
+        (HardwarePreset::MaxFps, UiLang::En) => PresetBenefits {
+            tagline: "The most frames per second, picture second.",
+            points: [
+                "Everything the game itself offers for speed is turned to the fast side.",
+                "Streets, traffic and people stay complete. Shadows, light and water look simpler.",
+                "Choose another preset and the effects return to the game's defaults.",
+            ],
+        },
+        (HardwarePreset::MaxFps, UiLang::De) => PresetBenefits {
+            tagline: "So viele Bilder pro Sekunde wie möglich, die Optik kommt danach.",
+            points: [
+                "Alles, was das Spiel selbst für mehr Tempo anbietet, steht auf der schnellen Seite.",
+                "Straßen, Verkehr und Passanten bleiben vollständig. Schatten, Licht und Wasser werden schlichter.",
+                "Mit einem anderen Preset stehen die Effekte wieder auf den Standardwerten des Spiels.",
+            ],
+        },
+        (HardwarePreset::MaxFps, UiLang::Es) => PresetBenefits {
+            tagline: "El máximo de imágenes por segundo, la imagen va después.",
+            points: [
+                "Todo lo que el propio juego ofrece para ganar velocidad queda en el lado rápido.",
+                "Calles, tráfico y peatones siguen completos. Sombras, luz y agua se ven más sencillas.",
+                "Al elegir otro preajuste, los efectos vuelven a los valores del juego.",
+            ],
+        },
+        (HardwarePreset::MaxFps, UiLang::Fr) => PresetBenefits {
+            tagline: "Le plus d'images par seconde, le rendu passe ensuite.",
+            points: [
+                "Tout ce que le jeu propose pour gagner en vitesse est réglé du côté rapide.",
+                "Rues, circulation et passants restent complets. Ombres, lumière et eau sont plus simples.",
+                "Avec un autre préréglage, les effets reviennent aux valeurs du jeu.",
+            ],
+        },
+        (HardwarePreset::MaxFps, UiLang::Pt) => PresetBenefits {
+            tagline: "O máximo de quadros por segundo, a imagem vem depois.",
+            points: [
+                "Tudo o que o próprio jogo oferece para ganhar velocidade fica no lado rápido.",
+                "Ruas, trânsito e pedestres continuam completos. Sombras, luz e água ficam mais simples.",
+                "Ao escolher outra predefinição, os efeitos voltam aos valores do jogo.",
+            ],
+        },
+        (HardwarePreset::MaxFps, UiLang::Pl) => PresetBenefits {
+            tagline: "Jak najwięcej klatek na sekundę, obraz na drugim miejscu.",
+            points: [
+                "Wszystko, co gra sama oferuje dla szybkości, jest ustawione na szybką stronę.",
+                "Ulice, ruch i przechodnie pozostają w komplecie. Cienie, światło i woda są prostsze.",
+                "Po wybraniu innego ustawienia efekty wracają do wartości domyślnych gry.",
+            ],
+        },
     }
 }
 
@@ -506,7 +563,7 @@ const EN: Strings = Strings {
     setup_step3_desc: "Optional — safely copy saves from another Legend or larp installation.",
     setup_step3_btn: "Import...",
     setup_step4_title: "Pick a preset & prepare shaders",
-    setup_step4_desc: "Recommended Series X Pro (Auto) is already tuned for your PC.",
+    setup_step4_desc: "Recommended Legend Series X is already tuned for your PC.",
     setup_nv_note: "NVIDIA Shader Heap profile — check under \"System\" to prevent long-session crashes.",
     setup_check_btn: "Check",
 
@@ -530,7 +587,7 @@ const EN: Strings = Strings {
     gfx_sec_pacing: "Frame Pacing, Reflex & Frame Generation",
     gfx_sec_quality: "Quality, Camera, HUD & Audio",
     gfx_sec_libs: "Detected Upscaler & Frame-Gen Libraries",
-    gfx_reset_auto: "Reset to Series X Pro (Auto)",
+    gfx_reset_auto: "Reset to Legend Series X",
     gfx_reload: "Reload Disk",
     gfx_save_ini: "Save settings.ini",
 
@@ -611,7 +668,7 @@ const DE: Strings = Strings {
     setup_step3_desc: "Optional — kopiere Spielstände sicher aus einer anderen Legend- oder larp-Installation.",
     setup_step3_btn: "Importieren...",
     setup_step4_title: "Preset wählen & Shader vorbereiten",
-    setup_step4_desc: "Series X Pro (Auto) ist bereits optimal auf deinen PC abgestimmt.",
+    setup_step4_desc: "Legend Series X ist bereits optimal auf deinen PC abgestimmt.",
     setup_nv_note: "NVIDIA-Profil für den Shader-Cache — unter „System“ prüfen, um Abstürze zu vermeiden.",
     setup_check_btn: "Prüfen",
 
@@ -635,7 +692,7 @@ const DE: Strings = Strings {
     gfx_sec_pacing: "Bildrate, Reflex & Frame Generation",
     gfx_sec_quality: "Qualität, Kamera, HUD & Audio",
     gfx_sec_libs: "Erkannte Upscaler- & Frame-Gen-Bibliotheken",
-    gfx_reset_auto: "Auf Series X Pro (Auto) zurücksetzen",
+    gfx_reset_auto: "Auf Legend Series X zurücksetzen",
     gfx_reload: "Neu laden",
     gfx_save_ini: "settings.ini speichern",
 
@@ -716,7 +773,7 @@ const ES: Strings = Strings {
     setup_step3_desc: "Opcional — copia tus partidas de otra instalación de Legend o larp de forma segura.",
     setup_step3_btn: "Importar...",
     setup_step4_title: "Elige preset y prepara shaders",
-    setup_step4_desc: "Series X Pro (Auto) ya está ajustado para tu PC.",
+    setup_step4_desc: "Legend Series X ya está ajustado para tu PC.",
     setup_nv_note: "Perfil de memoria de shaders NVIDIA — revísalo en \"Sistema\" para evitar cierres.",
     setup_check_btn: "Revisar",
 
@@ -740,7 +797,7 @@ const ES: Strings = Strings {
     gfx_sec_pacing: "Fotogramas, Reflex y Generación de Cuadros",
     gfx_sec_quality: "Calidad, Cámara, HUD y Audio",
     gfx_sec_libs: "Bibliotecas de Reescalado detectadas",
-    gfx_reset_auto: "Restablecer a Series X Pro (Auto)",
+    gfx_reset_auto: "Restablecer a Legend Series X",
     gfx_reload: "Recargar",
     gfx_save_ini: "Guardar settings.ini",
 
@@ -821,7 +878,7 @@ const FR: Strings = Strings {
     setup_step3_desc: "Optionnel — copiez vos sauvegardes depuis une autre installation Legend ou larp.",
     setup_step3_btn: "Importer...",
     setup_step4_title: "Choisir un profil & préparer shaders",
-    setup_step4_desc: "Series X Pro (Auto) est déjà réglé pour votre PC.",
+    setup_step4_desc: "Legend Series X est déjà réglé pour votre PC.",
     setup_nv_note: "Profil shader NVIDIA — à vérifier dans « Système » pour éviter tout crash.",
     setup_check_btn: "Vérifier",
 
@@ -845,7 +902,7 @@ const FR: Strings = Strings {
     gfx_sec_pacing: "Fluidité, Reflex & Frame Generation",
     gfx_sec_quality: "Qualité, Caméra, ATH & Audio",
     gfx_sec_libs: "Bibliothèques Upscaler détectées",
-    gfx_reset_auto: "Réinitialiser sur Series X Pro (Auto)",
+    gfx_reset_auto: "Réinitialiser sur Legend Series X",
     gfx_reload: "Recharger",
     gfx_save_ini: "Enregistrer settings.ini",
 
@@ -926,7 +983,7 @@ const PT: Strings = Strings {
     setup_step3_desc: "Opcional — copie seus saves com segurança de outra instalação Legend ou larp.",
     setup_step3_btn: "Importar...",
     setup_step4_title: "Escolha um preset e prepare shaders",
-    setup_step4_desc: "Series X Pro (Auto) já está calibrado para o seu PC.",
+    setup_step4_desc: "Legend Series X já está calibrado para o seu PC.",
     setup_nv_note: "Perfil de shader NVIDIA — verifique em \"Sistema\" para evitar travamentos.",
     setup_check_btn: "Verificar",
 
@@ -950,7 +1007,7 @@ const PT: Strings = Strings {
     gfx_sec_pacing: "Ritmo de Quadros, Reflex e Frame Generation",
     gfx_sec_quality: "Qualidade, Câmera, HUD e Áudio",
     gfx_sec_libs: "Bibliotecas de Upscaler detectadas",
-    gfx_reset_auto: "Restaurar Series X Pro (Auto)",
+    gfx_reset_auto: "Restaurar Legend Series X",
     gfx_reload: "Recarregar",
     gfx_save_ini: "Salvar settings.ini",
 
@@ -1031,7 +1088,7 @@ const PL: Strings = Strings {
     setup_step3_desc: "Opcjonalnie — bezpiecznie skopiuj zapisy z innej instalacji Legend lub larp.",
     setup_step3_btn: "Importuj...",
     setup_step4_title: "Wybierz profil i przygotuj shadery",
-    setup_step4_desc: "Series X Pro (Auto) jest już dopasowany do Twojego komputera.",
+    setup_step4_desc: "Legend Series X jest już dopasowany do Twojego komputera.",
     setup_nv_note: "Profil shaderów NVIDIA — sprawdź w „System”, aby zapobiec awariom.",
     setup_check_btn: "Sprawdź",
 
@@ -1055,7 +1112,7 @@ const PL: Strings = Strings {
     gfx_sec_pacing: "Płynność, Reflex i Frame Generation",
     gfx_sec_quality: "Jakość, Kamera, HUD i Dźwięk",
     gfx_sec_libs: "Wykryte biblioteki Upscaler / FG",
-    gfx_reset_auto: "Przywróć Series X Pro (Auto)",
+    gfx_reset_auto: "Przywróć Legend Series X",
     gfx_reload: "Wczytaj z dysku",
     gfx_save_ini: "Zapisz settings.ini",
 
