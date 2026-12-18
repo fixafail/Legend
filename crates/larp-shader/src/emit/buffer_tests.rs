@@ -3282,6 +3282,118 @@ pub(super) mod gpu {
         assert!(mismatches.is_empty(), "f16 mismatches:\n{}", mismatches.join("\n"));
     }
 
+    /// Inputs for the host's narrowing: every exponent of both signs, with
+    /// the mantissas around a half's last place (ties to even and to odd,
+    /// their neighbours), the largest, and quiet and signalling NaN payloads.
+    fn narrow_cases() -> Vec<[u32; 4]> {
+        let mut cases = Vec::new();
+        for sign in [0, 0x8000_0000u32] {
+            for e in (0..=255u32).step_by(3).chain([101, 102, 112, 113, 142, 143, 254, 255]) {
+                for m in [0, 1, 0x0FFF, 0x1000, 0x1001, 0x3000, 0x7F_FFFF, 0x40_0000, 0x00_2000] {
+                    cases.push([sign | e << 23 | m, 0, 0, 0]);
+                }
+            }
+        }
+        cases.sort_unstable();
+        cases.dedup();
+        cases
+    }
+
+    /// The probe counts every input: with round toward zero in the host
+    /// conversion's place it must find differences outside NaNs, the least
+    /// at 2^-25 + one f32 step (to nearest that rounds up to the least half
+    /// subnormal, toward zero to 0), and none for NaNs.
+    #[test]
+    fn narrow_probe_counts_every_input_and_finds_a_wrong_rounding() {
+        use super::super::narrow16::{self as n, NativeNarrow};
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dxil = n::probe_dxil_rtz();
+        validate_dxil(&dxil, "narrow probe (rtz)");
+        let host = match device(false) {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("no SM 6.6 hardware device ({e}); skipped");
+                return;
+            }
+        };
+        let words = super::super::host::probe_words(&host.device, &dxil, std::time::Duration::from_secs(20))
+            .unwrap_or_else(|e| panic!("probe: {e}"));
+        eprintln!("rtz probe: {words:08x?}");
+        assert_eq!(words[n::PROBE_GROUPS_RAN], n::PROBE_GROUPS, "every group ran");
+        assert_ne!(words[n::PROBE_MISMATCH], 0, "differences outside NaNs");
+        assert_eq!(words[n::PROBE_NAN_MISMATCH], 0, "no NaN differences");
+        assert_eq!(words[n::PROBE_FIRST_NAN], 0);
+        let first = !words[n::PROBE_FIRST];
+        assert_eq!(first, 0x3300_0001, "least differing input {first:#010x}");
+        assert_ne!(ref_f16_bits(first, false), ref_f16_bits(first, true));
+        assert_eq!(ref_f16_bits(first - 1, false), ref_f16_bits(first - 1, true));
+        assert_eq!(n::NativeNarrow::from_probe(&words), NativeNarrow::Off);
+        assert!(words[5..].iter().all(|&w| w == 0), "unused words stay zero");
+    }
+
+    /// The host's conversion where this device's probe allows it gives the
+    /// console's bits ([`ref_f16_bits`]), declares native 16-bit operations
+    /// and validates; toward zero, and with the mode off, the bits are made
+    /// as before and nothing 16-bit is declared.
+    #[test]
+    fn native_narrow_keeps_the_console_bits_where_the_probe_allows_it() {
+        use super::super::narrow16::{self as n, NativeNarrow, TEST_NATIVE_NARROW};
+        let declared = |dxil: &[u8]| {
+            let container = crate::Container::parse(dxil).unwrap();
+            let sfi = container.part(crate::FourCC::SFI0).unwrap();
+            u64::from_le_bytes(sfi.data.try_into().unwrap()) & 0x4_0000 != 0
+        };
+        let build = |mode: NativeNarrow| {
+            let was = TEST_NATIVE_NARROW.replace(Some(mode));
+            let rtne = build_valu_cs(&[vop1(0x00A, 0, 256 + 1)]);
+            let rtz = build_valu_cs(&[host_float_tests::vop2(0x2F, 0, 1, 256 + 1)]);
+            TEST_NATIVE_NARROW.set(was);
+            (rtne, rtz)
+        };
+        let (off, off_rtz) = build(NativeNarrow::Off);
+        assert!(!declared(&off.dxil) && !declared(&off_rtz.dxil));
+        for mode in [NativeNarrow::Guarded, NativeNarrow::Plain] {
+            let (rtne, rtz) = build(mode);
+            validate_dxil(&rtne.dxil, "native v_cvt_f16_f32");
+            assert!(declared(&rtne.dxil), "{mode:?} declares native 16-bit operations");
+            assert!(!declared(&rtz.dxil), "toward zero stays on the bits");
+            assert_eq!(rtz.dxil, off_rtz.dxil, "toward zero is unchanged");
+            assert_ne!(rtne.dxil, off.dxil);
+        }
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = match device(false) {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("no SM 6.6 hardware device ({e}); skipped");
+                return;
+            }
+        };
+        let start = std::time::Instant::now();
+        let words = super::super::host::native_narrow_probe(&host.device, std::time::Duration::from_secs(20))
+            .unwrap_or_else(|e| panic!("probe: {e}"));
+        let allowed = n::NativeNarrow::from_probe(&words);
+        eprintln!("probe: {words:08x?} in {:?}: {allowed:?}", start.elapsed());
+        assert_eq!(words[n::PROBE_GROUPS_RAN], n::PROBE_GROUPS, "every group ran");
+        let cases = narrow_cases();
+        let mut mismatches = Vec::new();
+        let modes: &[NativeNarrow] = match allowed {
+            NativeNarrow::Plain => &[NativeNarrow::Plain, NativeNarrow::Guarded],
+            NativeNarrow::Guarded => &[NativeNarrow::Guarded],
+            NativeNarrow::Off => &[],
+        };
+        for &mode in modes {
+            let (rtne, _) = build(mode);
+            let got = run(&host, &rtne, &cases, None).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+            for ([x, ..], got) in cases.iter().zip(got) {
+                let want = ref_f16_bits(*x, false);
+                if got != want {
+                    mismatches.push(format!("{mode:?} f16({x:#010x}): got {got:#06x}, want {want:#06x}"));
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "{} mismatches:\n{}", mismatches.len(), mismatches.join("\n"));
+    }
+
     #[test]
     fn a6_norm_quotient_nvidia_fma_and_w10_shift_exact() {
         // 1. Exhaustive CPU proof: double-word FMA is bit-exact for ALL w=1..=16, 0 <= a < 2^w - 1.

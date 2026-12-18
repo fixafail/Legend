@@ -2755,6 +2755,45 @@ fn note_native_16bit(device: &ID3D12Device) {
     }
 }
 
+/// `LARP_NATIVE_NARROW=1`: lets translations narrow their 16-bit float
+/// results to nearest even with the device's own conversion, as far as a
+/// probe of every f32 on this device finds it gives the bits Legend makes
+/// (`larp_shader::emit::NativeNarrow`): all of them, or all but NaNs, whose
+/// bits are then made as before. Without the switch, without native 16-bit
+/// operations or when the probe fails, translations narrow on the bits.
+fn probe_native_narrow(device: &ID3D12Device) {
+    use larp_shader::emit::{self as emit, NativeNarrow};
+    if !larp_core::switch::on("LARP_NATIVE_NARROW") {
+        return;
+    }
+    if native_16bit_ops() != Some(true) {
+        tracing::warn!("LARP_NATIVE_NARROW: no native 16-bit shader operations; 16-bit results are narrowed on the bits");
+        return;
+    }
+    let start = std::time::Instant::now();
+    let mode = match emit::host::native_narrow_probe(device, std::time::Duration::from_secs(10)) {
+        Ok(words) => {
+            let mode = NativeNarrow::from_probe(&words);
+            tracing::info!(
+                ?mode,
+                groups = words[emit::PROBE_GROUPS_RAN],
+                differ = words[emit::PROBE_MISMATCH],
+                first = format_args!("{:#010x}", !words[emit::PROBE_FIRST]),
+                nan_differ = words[emit::PROBE_NAN_MISMATCH],
+                first_nan = format_args!("{:#010x}", !words[emit::PROBE_FIRST_NAN]),
+                ms = start.elapsed().as_millis(),
+                "LARP_NATIVE_NARROW: the device's f16 conversion probed for every f32"
+            );
+            mode
+        }
+        Err(e) => {
+            tracing::warn!("LARP_NATIVE_NARROW: the probe failed ({e}); 16-bit results are narrowed on the bits");
+            NativeNarrow::Off
+        }
+    };
+    emit::set_native_narrow(mode);
+}
+
 /// The warning a run on a device without native 16-bit shader operations
 /// goes on with.
 fn native_16bit_missing(wine: bool) -> String {
@@ -3027,6 +3066,8 @@ fn create() -> windows::core::Result<Host> {
         DEVICE_DRED.get_or_init(|| larp_core::switch::on("LARP_D3D12_DRED"));
         // Before publishing any pipeline identity or letting shader work start.
         note_native_16bit(&device);
+        // As early: translations read it, and their identity holds it.
+        probe_native_narrow(&device);
         // Before anything else has a static sampler.
         crate::pipeline::samplers::prime(&device);
         crate::tdr::log();

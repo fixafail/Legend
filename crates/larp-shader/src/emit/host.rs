@@ -598,6 +598,138 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
     }
 }
 
+/// Runs [`super::probe_dxil`] on `device`, on a compute queue of its own,
+/// and reads its words back ([`super::NativeNarrow::from_probe`] says what
+/// they allow). Past `patience` the probe failed; its objects are then left
+/// alive, as the GPU may still use them.
+pub fn native_narrow_probe(
+    device: &ID3D12Device,
+    patience: std::time::Duration,
+) -> Result<[u32; super::PROBE_WORDS], String> {
+    probe_words(device, &super::probe_dxil(), patience)
+}
+
+/// [`native_narrow_probe`] of the probe program `dxil`.
+pub(super) fn probe_words(
+    device: &ID3D12Device,
+    dxil: &[u8],
+    patience: std::time::Duration,
+) -> Result<[u32; super::PROBE_WORDS], String> {
+    const BYTES: u64 = (super::PROBE_WORDS * 4) as u64;
+    let param = D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                ShaderRegister: 0,
+                RegisterSpace: super::ROOT_CBV_SPACE,
+                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: 1,
+                pParameters: &param,
+                NumStaticSamplers: 0,
+                pStaticSamplers: std::ptr::null(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+            },
+        },
+    };
+    let buffer = |heap: D3D12_HEAP_TYPE, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| {
+        let props = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: BYTES,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: flags,
+            ..Default::default()
+        };
+        let mut r: Option<ID3D12Resource> = None;
+        // SAFETY: valid descriptions and out pointer. A committed resource
+        // of a default heap starts zeroed (no `CREATE_NOT_ZEROED`).
+        unsafe { device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r) }
+            .map_err(err)?;
+        r.ok_or_else(|| "no buffer".to_owned())
+    };
+    // SAFETY: plain D3D12 calls on live objects; the barrier borrows the
+    // buffer without releasing it; the mapped range is read within the
+    // readback buffer's size.
+    unsafe {
+        let mut blob = None;
+        let mut error = None;
+        D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)).map_err(err)?;
+        let blob: ID3DBlob = blob.ok_or("no root signature blob")?;
+        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes).map_err(err)?;
+        let host = Host { device: device.clone() };
+        let pso = host.compute_pipeline_with(&root, dxil)?;
+        let words = buffer(
+            D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+        )?;
+        let back = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let queue: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                ..Default::default()
+            })
+            .map_err(err)?;
+        let allocator: ID3D12CommandAllocator =
+            device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).map_err(err)?;
+        let list: ID3D12GraphicsCommandList = device
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, &pso)
+            .map_err(err)?;
+        list.SetComputeRootSignature(&root);
+        list.SetComputeRootUnorderedAccessView(0, words.GetGPUVirtualAddress());
+        let [x, y, z] = super::PROBE_DISPATCH;
+        list.Dispatch(x, y, z);
+        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::transmute_copy(&words),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                }),
+            },
+        }]);
+        list.CopyBufferRegion(&back, 0, &words, 0, BYTES);
+        list.Close().map_err(err)?;
+        queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
+        queue.Signal(&fence, 1).map_err(err)?;
+        let start = std::time::Instant::now();
+        while fence.GetCompletedValue() < 1 {
+            if let Err(e) = device.GetDeviceRemovedReason() {
+                return Err(format!("device removed: {}", err(e)));
+            }
+            if start.elapsed() > patience {
+                std::mem::forget((root, pso, words, back, queue, allocator, list, fence));
+                return Err(format!("no result within {} ms", patience.as_millis()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut p = std::ptr::null_mut();
+        let range = D3D12_RANGE { Begin: 0, End: BYTES as usize };
+        back.Map(0, Some(&range), Some(&mut p)).map_err(err)?;
+        let mut out = [0u32; super::PROBE_WORDS];
+        std::ptr::copy_nonoverlapping(p.cast::<u32>(), out.as_mut_ptr(), super::PROBE_WORDS);
+        back.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+        Ok(out)
+    }
+}
+
 /// Microsoft Agility SDK exports for the `larp-shader` unit-test binary on
 /// Windows MSVC.
 ///

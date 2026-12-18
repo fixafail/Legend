@@ -204,6 +204,13 @@ pub fn run(
     });
     larp_shader::emit::set_host_amd(amd);
     larp_shader::emit::set_host_rdna2(rdna2);
+    // `LARP_HOST_NATIVE_NARROW=plain|guarded`: narrow 16-bit results as on a
+    // host whose probe allowed its own conversion (`emit::NativeNarrow`).
+    let narrow = native_narrow_from_env(std::env::var("LARP_HOST_NATIVE_NARROW").ok().as_deref());
+    larp_shader::emit::set_native_narrow(narrow);
+    if narrow != larp_shader::emit::NativeNarrow::Off {
+        println!("narrowing    {narrow:?}: the host's f16 conversion, as a probe allowing it would");
+    }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -899,9 +906,29 @@ fn host_max_wave_from_env(value: Option<&str>) -> Option<u32> {
     value.and_then(|value| value.trim().parse().ok())
 }
 
+/// `LARP_HOST_NATIVE_NARROW`: `plain` or `guarded` (any case), else off.
+fn native_narrow_from_env(value: Option<&str>) -> larp_shader::emit::NativeNarrow {
+    use larp_shader::emit::NativeNarrow;
+    match value.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("plain") => NativeNarrow::Plain,
+        Some(v) if v.eq_ignore_ascii_case("guarded") => NativeNarrow::Guarded,
+        _ => NativeNarrow::Off,
+    }
+}
+
 #[cfg(test)]
 mod host_max_wave_tests {
     use super::host_max_wave_from_env;
+
+    #[test]
+    fn native_narrow_takes_only_the_two_modes() {
+        use larp_shader::emit::NativeNarrow;
+        assert_eq!(super::native_narrow_from_env(Some("Guarded\n")), NativeNarrow::Guarded);
+        assert_eq!(super::native_narrow_from_env(Some(" plain")), NativeNarrow::Plain);
+        for off in [None, Some(""), Some("1"), Some("on"), Some("probe")] {
+            assert_eq!(super::native_narrow_from_env(off), NativeNarrow::Off, "{off:?}");
+        }
+    }
 
     #[test]
     fn host_max_wave_accepts_shell_whitespace() {

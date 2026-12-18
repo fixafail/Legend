@@ -104,6 +104,9 @@ pub(crate) struct Usage {
     pub heap_samplers: bool,
     /// A 64-bit atomic.
     pub atomic64: bool,
+    /// A 16-bit type (f16 or i16), as a result or an operand: the native
+    /// low-precision flags (`super::super::narrow16`).
+    pub native_16bit: bool,
 }
 
 const EMPTY_SLOT: u32 = u32::MAX;
@@ -3341,6 +3344,17 @@ impl Module {
                     }
                     Cast::ZExt | Cast::SExt | Cast::Trunc => {
                         let to = self.int_bits(ty)?;
+                        // A native narrowing of a float the folding made
+                        // known: the console's rounding of it, never the
+                        // driver's (`super::super::narrow16`).
+                        if op == Cast::ZExt
+                            && let Some((Cast::Bitcast, V::Inst(h))) = through
+                            && let Op::Cast(Cast::FpTrunc, f) = self.insts[h as usize].op
+                            && let Some(k) = self.float_k(f)
+                        {
+                            let half = super::super::lower::half_literal(k.to_bits(), false);
+                            return Some(self.k(ty, to, u64::from(half)));
+                        }
                         if let Some((bits, k)) = self.int_k(x) {
                             let k = if op == Cast::SExt {
                                 signed(bits, k) as u64
@@ -5809,6 +5823,7 @@ impl Module {
         let mut u = Usage::default();
         let reached = self.reached();
         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
+        let narrow = |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
         let mut call_kind = Vec::with_capacity(self.funcs.len());
         let mut annotate_id = None;
         for (idx, f) in self.funcs.iter().enumerate() {
@@ -5859,7 +5874,12 @@ impl Module {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                u.native_16bit |= narrow(inst.ty);
+                for_each_operand(&inst.op, |v| {
+                    let ty = self.type_of(v);
+                    u.int64 |= wide(ty);
+                    u.native_16bit |= narrow(ty);
+                });
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };
@@ -6426,6 +6446,42 @@ mod tests {
             b,
             reads,
             writes,
+        }
+    }
+
+    /// A native narrowing (`super::super::narrow16::native`) of a float the
+    /// folding makes known folds to the console's rounding of it (to nearest
+    /// even, a NaN quieted with the top of its payload), and the 16-bit usage
+    /// goes with the code.
+    #[test]
+    fn native_narrowing_of_a_known_float_folds_to_the_console_bits() {
+        for (bits, want) in [
+            (0x3EAA_AAABu32, 0x3555u64),
+            (0x477F_F000, 0x7C00),
+            (0x3300_0001, 0x0001),
+            (0x3300_0000, 0x0000),
+            (0x8000_0001, 0x8000),
+            (0xFFC0_0001, 0xFE00),
+            (0x7F80_0001, 0x7E00),
+        ] {
+            let mut k = kit();
+            let (i16t, i32t, f32t, half) = (k.m.int(16), k.m.int(32), k.m.float(), k.m.half());
+            let x = k.m.i32(bits);
+            let slot = k.m.i32(0);
+            let f = k.m.cast(k.b, Cast::Bitcast, x, f32t);
+            let h = k.m.cast(k.b, Cast::FpTrunc, f, half);
+            let n = k.m.cast(k.b, Cast::Bitcast, h, i16t);
+            let z = k.m.cast(k.b, Cast::ZExt, n, i32t);
+            k.m.call(k.b, k.writes, vec![z, slot]);
+            k.m.terminate(k.b, Term::Ret);
+            assert!(k.m.usage().native_16bit);
+            k.m.optimise(ALL);
+            // (By name: the clean-up drops the unused load's declaration.)
+            let stored: Vec<V> = stores(&k.m, k.b).into_iter().map(|args| args[0]).collect();
+            assert_eq!(stored.len(), 1);
+            assert_eq!(k.m.int_k(stored[0]), Some((32, want)), "{bits:#010x}");
+            assert!(!k.m.usage().native_16bit, "{bits:#010x}: nothing 16-bit is left");
+            k.m.write();
         }
     }
 

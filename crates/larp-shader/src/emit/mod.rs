@@ -113,6 +113,12 @@ mod counted;
 pub mod host;
 mod lower;
 mod made;
+mod narrow16;
+pub use narrow16::{
+    NativeNarrow, PROBE_DISPATCH, PROBE_FIRST, PROBE_FIRST_NAN, PROBE_GROUPS, PROBE_GROUPS_RAN,
+    PROBE_MISMATCH, PROBE_NAN_MISMATCH, PROBE_THREADS, PROBE_WORDS, native_narrow, probe_dxil,
+    set_native_narrow,
+};
 pub use bitcode::mesh_compute;
 pub mod mesh_link;
 mod own_bits;
