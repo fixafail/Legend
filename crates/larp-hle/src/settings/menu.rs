@@ -266,10 +266,10 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     let mut list: Vec<usize> = (0..s.opts.len())
         .filter(|&i| s.opts[i].def.page == target)
         .collect();
-    // The first page ends with the menu's style (the way to the new look) and
-    // the export and import of the settings.
+    // The first page ends with the menu's style (the way to the new look), the
+    // export and import of the settings, and the way out of the game.
     if page == TAB_PICTURE {
-        list.extend([STYLE_ROW, EXPORT_ROW, IMPORT_ROW]);
+        list.extend([STYLE_ROW, EXPORT_ROW, IMPORT_ROW, QUIT_ROW]);
     }
     list
 }
@@ -279,10 +279,12 @@ const STYLE_ROW: usize = usize::MAX;
 /// The settings export and import, rows of the classic panel after the style.
 const EXPORT_ROW: usize = usize::MAX - 1;
 const IMPORT_ROW: usize = usize::MAX - 2;
+/// Ends the game (two presses).
+const QUIT_ROW: usize = usize::MAX - 3;
 
 /// Whether a row of a page is one of these and no option.
 fn special(o: usize) -> bool {
-    o >= IMPORT_ROW
+    o >= QUIT_ROW
 }
 
 /// Where `pick` stands in an option's picks: the default first.
@@ -582,7 +584,11 @@ fn act_on(s: &mut State, act: u32) {
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
-    s.menu.note = None;
+    let asked = s.menu.note.take();
+    if o == QUIT_ROW && act & CONFIRM != 0 {
+        super::extra::quit_pressed(s, asked.as_deref());
+        return;
+    }
     if o == STYLE_ROW && act & CONFIRM != 0 {
         switch_style(s);
         return;
@@ -1275,6 +1281,7 @@ fn show_classic(s: &State) {
             let (label, value, when) = match o {
                 STYLE_ROW => ("look.menu_style.label", "look.menu_style.classic", "menu.when.now"),
                 EXPORT_ROW => ("look.share.export.label", "look.share.export.value", "menu.when.now"),
+                QUIT_ROW => ("look.quit.label", "look.quit.value", "menu.when.now"),
                 _ => ("look.share.import.label", "look.share.import.value", "menu.when.now"),
             };
             rows.push(row(
@@ -1334,6 +1341,7 @@ fn show_classic(s: &State) {
         (Some(o), _) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
         (None, Some(STYLE_ROW)) => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
         (None, Some(EXPORT_ROW)) => wrap(&larp_core::i18n::format("look.share.export.about", &[&share::FILE_NAME]), (COLUMNS - 2) as usize),
+        (None, Some(QUIT_ROW)) => wrap(larp_core::i18n::text("look.quit.about"), (COLUMNS - 2) as usize),
         (None, Some(_)) => wrap(larp_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),
         (None, None) => Vec::new(),
     };
@@ -1557,6 +1565,30 @@ mod dialog_cap_tests {
             assert_eq!(s.menu.held, action, "a held key was forgotten");
             assert!(!s.menu.open, "a held key opened the menu: {action:#x}");
             assert!(s.menu.dialog_release.is_none());
+        }
+    }
+
+    /// "Exit game" is the last row of the first page in both looks, and ends
+    /// the game only when pressed twice in a row.
+    #[test]
+    fn exit_game_asks_first_and_forgets_the_question_when_the_cursor_moves() {
+        let _held = super::super::test_globals();
+        for style in ["classic", "new"] {
+            install(Menu { values: Some([("style".to_owned(), style.to_owned())].into()), ..Default::default() });
+            let mut s = take_state();
+            super::super::extra::QUITS.set(0);
+            let again = Some(larp_core::i18n::text("look.quit.again").to_owned());
+            act_on(&mut s, UP); // from the first row to the last
+            act_on(&mut s, CONFIRM);
+            assert_eq!(s.menu.note, again, "{style}");
+            act_on(&mut s, UP);
+            assert_eq!(s.menu.note, None, "{style}");
+            act_on(&mut s, DOWN);
+            act_on(&mut s, CONFIRM);
+            assert_eq!(s.menu.note, again, "{style}");
+            assert_eq!(super::super::extra::QUITS.get(), 0, "{style}: ended without being asked twice");
+            act_on(&mut s, CONFIRM);
+            assert_eq!(super::super::extra::QUITS.get(), 1, "{style}");
         }
     }
 }

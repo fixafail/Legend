@@ -629,15 +629,58 @@ pub(super) fn restart() -> bool {
     match cmd.spawn() {
         Ok(_) => {
             println!("settings       menu: restarting");
-            crate::modules::gameinput::shutdown();
-            larp_gpu::pipeline::save_pipeline_cache();
-            larp_gpu::shutdown_nvidia();
-            std::process::exit(0);
+            leave()
         }
         Err(e) => {
             println!("settings       menu: restart not started ({e})");
             false
         }
+    }
+}
+
+/// Ends this run from the menu: the pads are released, the pipeline records
+/// written and NVIDIA's parts shut down before the process goes.
+#[cfg(not(test))]
+fn leave() -> ! {
+    use std::io::Write as _;
+    crate::modules::gameinput::shutdown();
+    larp_gpu::pipeline::save_pipeline_cache();
+    larp_gpu::shutdown_nvidia();
+    let _ = std::io::stdout().flush();
+    std::process::exit(0)
+}
+
+/// Ends the game at the player's word.
+#[cfg(not(test))]
+fn quit() {
+    println!("settings       menu: exit game");
+    leave()
+}
+
+#[cfg(test)]
+fn leave() -> ! {
+    panic!("a test asked to end the process")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often a test's menu ended the game.
+    pub(super) static QUITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn quit() {
+    QUITS.set(QUITS.get() + 1);
+}
+
+/// "Exit game" pressed: the first press asks, the next one ends the game.
+/// `asked` is the line the menu showed when the press came.
+pub(super) fn quit_pressed(s: &mut State, asked: Option<&str>) {
+    let again = larp_core::i18n::text("look.quit.again");
+    if asked == Some(again) {
+        quit();
+    } else {
+        s.menu.note = Some(again.to_owned());
     }
 }
 
