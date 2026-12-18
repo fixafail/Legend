@@ -218,11 +218,12 @@ pub fn scan_source(picked: &Path, title_id: &str, targets: &ImportTargets) -> Re
         }
     }
 
-    let mut controls_candidates = Vec::new();
+    // In the runtime's own order (`larp-hle`'s mouse module): where there is
+    // more than one, the first is the one the player's keys came from.
+    let mut controls_candidates = vec![picked.join("controls.ini")];
     if let Some(dir) = &title_dir {
         controls_candidates.push(dir.join("controls.ini"));
     }
-    controls_candidates.push(picked.join("controls.ini"));
     controls_candidates.push(picked.join("bin").join("controls.ini"));
     if let Some(src) = controls_candidates
         .into_iter()
@@ -1127,6 +1128,42 @@ mod tests {
         }
         assert!(!plan.any_selected());
         assert!(apply_import(&plan, &fx.targets, &hw_16gb_nvidia(), &LauncherConfig::default()).is_err());
+    }
+
+    #[test]
+    fn key_bindings_alone_are_imported_with_a_backup_and_nothing_else_moves() {
+        let fx = fixture("controls-only");
+        let source_before = snapshot(&fx.other_root);
+        let mine_before = snapshot(&fx.targets.title_dir);
+        let mut plan = scan_source(&fx.other_root, TITLE, &fx.targets).unwrap();
+        for item in &mut plan.items {
+            item.selected = item.kind == ImportKind::ControlsIni;
+        }
+        let report = apply_import(&plan, &fx.targets, &hw_16gb_nvidia(), &LauncherConfig::default()).unwrap();
+
+        assert_eq!(report.imported, ["controls.ini"]);
+        assert_eq!(fs::read(&fx.targets.controls_ini).unwrap(), b"[keys]\nwalk = Alt\n");
+        let backup = report.backup_dir.expect("the old bindings are kept");
+        assert_eq!(fs::read(backup.join("controls.ini")).unwrap(), b"[keys]\nwalk = none\n");
+        assert_eq!(snapshot(&fx.targets.title_dir), mine_before, "saves and settings.ini are untouched");
+        assert_eq!(snapshot(&fx.other_root), source_before, "the source is only read");
+    }
+
+    #[test]
+    fn of_several_key_binding_files_the_one_the_runtime_used_is_taken() {
+        let fx = fixture("controls-order");
+        write(&fx.other_title.join("controls.ini"), b"[keys]\nwalk = C\n");
+        write(&fx.other_root.join("bin").join("controls.ini"), b"[keys]\nwalk = X\n");
+        let taken = |fx: &Fixture| {
+            let plan = scan_source(&fx.other_root, TITLE, &fx.targets).unwrap();
+            let item = plan.items.iter().find(|i| i.kind == ImportKind::ControlsIni).unwrap();
+            fs::read(&item.source).unwrap()
+        };
+        assert_eq!(taken(&fx), b"[keys]\nwalk = Alt\n", "beside the installation first");
+        fs::remove_file(fx.other_root.join("controls.ini")).unwrap();
+        assert_eq!(taken(&fx), b"[keys]\nwalk = C\n", "then its data folder");
+        fs::remove_file(fx.other_title.join("controls.ini")).unwrap();
+        assert_eq!(taken(&fx), b"[keys]\nwalk = X\n", "then beside larp.exe");
     }
 
     #[test]
