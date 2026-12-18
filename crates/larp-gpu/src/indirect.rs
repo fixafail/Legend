@@ -559,14 +559,21 @@ const OVER: &[&str] = &[
 /// reflections). Split until a known lower tier is observed, even without the optional
 /// title hooks. By hash, in order. The two spatial filters are also bounded below
 /// Ultra: the screen bound holds for the half-resolution list the title writes there.
+/// The four with numbers were measured by readback (city flight, native render, RTX 4080):
+/// the most groups in x one record asked at Ultra, and below it (the title's default tier) at
+/// 3840x2160, the largest render the layer gives.
 const OVER_Q3: &[&str] = &[
     "03e3e26783a5799b", // CS_RayBudgeting_Cull_RayBinning
+    "0873f80dd84a3c5c", // CS_RaytraceShadows_Mixed: 116,177 at 2160p (below Ultra 23,393)
+    "09a73f5bcb3ee2e8", // CS_RayBudgeting_Fill: 80,172 at 2160p (below Ultra 17,142)
+    "4031c6c05fa7ec48", // CS_TemporalResolveOpaque_FrameStatistics: 80,172 at 2160p (not run below Ultra)
     "63381c3250b287fa", // CS_SpatialFilter_Std
     "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
     "7168dd781ca7efb9", // CS_RayPrePass_Opaque_SSR
     "d2b169b82f67ec5b", // CS_RayPrePass_Alpha
     "dd411d22d78b3625", // CS_GenerateRayBins
     "f22a76fcb967ee59", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar
+    "f41afb810c1e29c6", // CS_GenerateShaderBins_Tiled: 160,344 at 2160p, 66,360 at 1440p (below Ultra 34,284 at 2160p)
     "ff6fdf23ce0b9048", // CS_SpatialFilter
 ];
 
@@ -1313,22 +1320,30 @@ mod tests {
         assert_eq!(bounded("0f303afc7d91c03b"), Some(Bound::Unread));
     }
 
-    /// [`OVER_Q3`] is sorted, apart from [`OVER`], and changes `bounded` for its eight programs
+    /// [`OVER_Q3`] is sorted, apart from [`OVER`], and changes `bounded` for its twelve programs
     /// only, only while armed: every other program answers the same either way.
     #[test]
     fn over_q3_is_sorted_disjoint_from_over_and_gated() {
         assert!(OVER_Q3.windows(2).all(|w| w[0] < w[1]), "OVER_Q3 must stay sorted");
         assert!(BOUNDED.windows(2).all(|w| w[0].0 < w[1].0), "BOUNDED must stay sorted");
-        assert_eq!(OVER_Q3.len(), 8);
+        assert_eq!(OVER_Q3.len(), 12);
         for &h in OVER_Q3 {
             assert!(OVER.binary_search(&h).is_err(), "{h} is already in OVER");
             assert_ne!(bounded_at(h, false), None, "{h} is not split below Ultra");
             assert_eq!(bounded_at(h, true), None, "{h} is split at Ultra");
         }
-        // The spatial filters keep their bound below Ultra; the other six are unread there.
+        // The spatial filters keep their bound below Ultra; the other ten are unread there.
         assert_eq!(bounded_at("63381c3250b287fa", false), Some(Bound::Screen));
         assert_eq!(bounded_at("ff6fdf23ce0b9048", false), Some(Bound::Screen));
-        assert_eq!(bounded_at("03e3e26783a5799b", false), Some(Bound::Unread));
+        for h in [
+            "03e3e26783a5799b",
+            "0873f80dd84a3c5c",
+            "09a73f5bcb3ee2e8",
+            "4031c6c05fa7ec48",
+            "f41afb810c1e29c6",
+        ] {
+            assert_eq!(bounded_at(h, false), Some(Bound::Unread), "{h}");
+        }
         // Every other program answers the same armed or not.
         for &(h, b) in BOUNDED.iter().filter(|(h, _)| OVER_Q3.binary_search(h).is_err()) {
             assert_eq!(bounded_at(h, true), bounded_at(h, false), "{h}");

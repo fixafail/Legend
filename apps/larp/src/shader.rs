@@ -247,6 +247,8 @@ fn split_programs_keep_group_base() {
     let corpus = std::fs::read(path).expect("read local shader corpus");
     let mut pending = std::collections::BTreeSet::from([
         "03e3e26783a5799b",
+        "0873f80dd84a3c5c",
+        "09a73f5bcb3ee2e8",
         "0b66319d2ec8ee68",
         "0ea6fac38d096770",
         "0f303afc7d91c03a",
@@ -255,6 +257,7 @@ fn split_programs_keep_group_base() {
         "2fe078146e7045ff",
         "34992f2b65a789a5",
         "3592426e3e9142d8",
+        "4031c6c05fa7ec48",
         "4a1a6cda9de2974b",
         "63381c3250b287fa",
         "7168dd781ca7efb9",
@@ -265,9 +268,10 @@ fn split_programs_keep_group_base() {
         "cfd83392ec9ae408",
         "d2b169b82f67ec5b",
         "dd411d22d78b3625",
+        "f41afb810c1e29c6",
         "ff6fdf23ce0b9048",
     ]);
-    assert_eq!(pending.len(), 20);
+    assert_eq!(pending.len(), 24);
     for source in sources(&corpus) {
         let bytes = source.bytes().expect("unpack shader record");
         let digest = blake3::hash(&bytes).to_hex();
