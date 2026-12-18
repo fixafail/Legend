@@ -3476,6 +3476,9 @@ pub(crate) struct HostList {
     _alive: Counted,
     /// The title's occlusion queries recorded into it (`crate::query`).
     queries: crate::query::OnList,
+    /// Its verify counter for direct constants (`crate::direct::ListCheck`), once a verify
+    /// dispatch asked for one.
+    pub(crate) direct_check: Mutex<Option<crate::direct::ListCheck>>,
     /// Its timestamps of the card's clock, for the profiler's zones
     /// (`crate::cardzones`).
     pub(crate) zones: crate::cardzones::OnList,
@@ -8681,6 +8684,7 @@ impl Host {
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
+                direct_check: Mutex::default(),
                 zones: crate::cardzones::OnList::default(),
                 notes: Mutex::default(),
                 pix_depth: std::sync::atomic::AtomicU32::new(0),
@@ -13843,6 +13847,7 @@ impl HostList {
 
     pub(crate) fn close(&self) {
         crate::query::close(self);
+        crate::direct::closing(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
         // that closes the list.
@@ -13893,6 +13898,7 @@ impl HostList {
     /// it held before.
     pub(crate) fn open(&self) {
         self.finish_close();
+        crate::direct::opened(self);
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
             fail(format_args!("a host command list did not reset ({e})"));
         }
@@ -22427,6 +22433,7 @@ pub(crate) mod pix_test_support {
             refresh_epoch: std::sync::atomic::AtomicU64::new(0),
             _alive: Counted::new(),
             queries: crate::query::OnList::default(),
+            direct_check: Mutex::default(),
             zones: crate::cardzones::OnList::default(),
             notes: Mutex::default(),
             pix_depth: AtomicU32::new(0),

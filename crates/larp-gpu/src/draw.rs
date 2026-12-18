@@ -5006,7 +5006,16 @@ impl State {
         use crate::direct::Kind;
         let Some(d) = p.stages.first().and_then(|s| s.direct.as_ref()) else { return };
         let mut at = [(0u64, Kind::Zeros); larp_shader::emit::direct::MOST_VIEWS];
-        let chosen = if allowed { self.direct_places(p, d, &mut at) } else { Err(None) };
+        // The verify counter of this list (`crate::direct::check_for`): the variant adds to it,
+        // and runs only with it.
+        let check = d.check.and_then(|_| crate::direct::check_for(list));
+        let chosen = if !allowed {
+            Err(None)
+        } else if d.check.is_some() && check.is_none() {
+            Err(Some(crate::direct::Why::NoMemory))
+        } else {
+            self.direct_places(p, d, &mut at)
+        };
         let zeros = crate::shadow::zeros();
         let (run, given) = match chosen {
             Ok(v) => (v, true),
@@ -5029,10 +5038,11 @@ impl State {
                 unsafe { self.sent.set(list, true, d.first + k as u32, Arg::Cbv, gpu) };
             }
         }
+        // (The pipeline's own program does not write the counter: zeros where there is none.)
         if let Some(param) = d.check
-            && let Some(gpu) = crate::direct::check_gpu().or(zeros)
+            && let Some(gpu) = check.or(zeros)
         {
-            // SAFETY: as above; the counter lives as long as the process.
+            // SAFETY: as above; the counter lives as long as the list.
             unsafe { self.sent.set(list, true, param, Arg::Uav, gpu) };
         }
         let pso_raw = run.pso.as_raw() as usize;

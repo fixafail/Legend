@@ -6,7 +6,7 @@
 //!
 //! `LARP_SHADER_DIRECT=1` (or `read`): the direct variant. `=verify`: the variant that reads
 //! both ways, keeps the old value and counts on the card the dwords it compared and those that
-//! differ ([`check`]); `LARP_DIRECT_VERIFY_WRONG=1` binds each view 256 bytes late there, the
+//! differ ([`ListCheck`]); `LARP_DIRECT_VERIFY_WRONG=1` binds each view 256 bytes late there, the
 //! negative control that must count differences. Off by default.
 //!
 //! What a dispatch must show for each view (`crate::draw`'s `direct_dispatch`), from the very
@@ -53,6 +53,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use larp_shader::emit::CONSTANTS_IN_HEAP;
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 /// What the switch asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,40 +275,116 @@ pub(crate) fn card_buffer_at() -> Option<(u64, u64)> {
     Some(*AT.get_or_init(|| (gpu, from)))
 }
 
-/// The verify counter (`larp_shader::emit::direct::CHECK_DWORDS` dwords, in the PC's memory, as
-/// the ray-tracing counts of the diagnostics builds): its host address and its mapping.
-fn check() -> Option<(u64, usize)> {
-    static CHECK: OnceLock<Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64, usize)>> =
-        OnceLock::new();
-    CHECK
+/// The bytes of a verify counter (`larp_shader::emit::direct::CHECK_DWORDS` dwords).
+const CHECK_BYTES: u64 = larp_shader::emit::direct::CHECK_DWORDS as u64 * 4;
+
+/// A host list's verify counter (`Mode::Verify`), kept with the list: in the card's memory, so
+/// the dispatches' atomics stay on the card, and added to by that list's dispatches alone (one
+/// writer: a list runs on one queue, and again only after its submission has run). It is zeroed
+/// before the first verify dispatch of each recording, copied at the list's close into the
+/// list's own read-back buffer, and that is read and emptied when the list opens again, its
+/// submission run ([`opened`]).
+pub(crate) struct ListCheck {
+    counter: ID3D12Resource,
+    gpu: u64,
+    back: ID3D12Resource,
+    back_data: *mut u32,
+    /// The recording binds it: zeroed, and copied at the close.
+    used: bool,
+    /// The close copied it: read at the next open.
+    copied: bool,
+    /// A recording before used it (the counter's and the read-back buffer's last accesses).
+    ever: bool,
+}
+
+// SAFETY: D3D12 objects are free-threaded; the mapping lives as long as the buffer, and the list
+// holds its check under a lock.
+unsafe impl Send for ListCheck {}
+
+impl ListCheck {
+    fn new() -> Option<ListCheck> {
+        let host = crate::host::host()?;
+        let counter = host.uav_buffer(crate::hostmem::Pool::Bind, CHECK_BYTES)?;
+        crate::host::name(&counter, || "direct constants: a list's verify counter".into());
+        let (back, data) = host.shared_buffer(crate::hostmem::Pool::Bind, CHECK_BYTES)?;
+        crate::host::name(&back, || "direct constants: a list's verify counter, read back".into());
+        // SAFETY: the fresh mapping of that many bytes.
+        unsafe { std::ptr::write_bytes(data, 0, CHECK_BYTES as usize) };
+        // SAFETY: a live buffer.
+        let gpu = unsafe { counter.GetGPUVirtualAddress() };
+        Some(ListCheck { counter, gpu, back, back_data: data.cast(), used: false, copied: false, ever: false })
+    }
+}
+
+/// A buffer of zeros nothing writes, what a list's verify counter is zeroed from.
+fn zero_source() -> Option<&'static ID3D12Resource> {
+    static ZEROS: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
+    ZEROS
         .get_or_init(|| {
-            let bytes = u64::from(larp_shader::emit::direct::CHECK_DWORDS) * 4;
-            let (buffer, data) = crate::host::host()?.shared_buffer(crate::hostmem::Pool::Bind, bytes)?;
+            let (buffer, data) = crate::host::host()?.shared_buffer(crate::hostmem::Pool::Bind, CHECK_BYTES)?;
             // SAFETY: the fresh mapping of that many bytes.
-            unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
-            crate::host::name(&buffer, || "direct constants: verify counter".into());
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            Some((buffer, gpu, data as usize))
+            unsafe { std::ptr::write_bytes(data, 0, CHECK_BYTES as usize) };
+            crate::host::name(&buffer, || "direct constants: zeros for the verify counters".into());
+            Some(buffer)
         })
         .as_ref()
-        .map(|c| (c.1, c.2))
 }
 
-/// The verify counter's host address (`None`: it could not be made).
-pub(crate) fn check_gpu() -> Option<u64> {
-    check().map(|c| c.0)
+/// The host address of the verify counter `list`'s dispatches add to in this recording, made at
+/// the list's first and zeroed at the recording's first (`None`: it could not be made).
+pub(crate) fn check_for(list: &crate::host::HostList) -> Option<u64> {
+    let mut held = list.direct_check.lock().unwrap_or_else(|e| e.into_inner());
+    if held.is_none() {
+        *held = Some(ListCheck::new()?);
+    }
+    let check = held.as_mut()?;
+    if !check.used {
+        crate::barriers::direct_check_zero(list, &check.counter, zero_source()?, CHECK_BYTES, check.ever);
+        check.used = true;
+    }
+    Some(check.gpu)
 }
 
-/// The verify counter now: dwords that differ, dwords compared (the card may be adding).
-fn check_now() -> Option<[u32; 2]> {
-    let (_, data) = check()?;
-    let at = |dword: u32| {
-        // SAFETY: inside the counter's mapping, which lives for the process; the card may be
-        // writing it, a count read now is read again at the next line.
-        unsafe { (data as *const u32).add(dword as usize).read_volatile() }
-    };
-    Some([at(larp_shader::emit::direct::CHECK_DIFFERENT), at(larp_shader::emit::direct::CHECK_COMPARED)])
+/// `list` closes: the verify counter its recording used is copied into its read-back buffer.
+pub(crate) fn closing(list: &crate::host::HostList) {
+    if mode() != Mode::Verify {
+        return;
+    }
+    let mut held = list.direct_check.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(check) = held.as_mut().filter(|c| c.used && !c.copied) else { return };
+    crate::barriers::direct_check_copy(list, &check.counter, &check.back, CHECK_BYTES, check.ever);
+    check.copied = true;
+    check.ever = true;
+}
+
+/// Since the start: dwords that differed and dwords compared in the recordings read back, the
+/// recordings, and the most dwords one recording compared (its counter holds 32 bits).
+static TOTAL: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// `list` opens for a recording, its last submission run: the counts its last recording's copy
+/// holds are added to the totals ([`TOTAL`]) and the copy emptied (a recording closed but never
+/// submitted adds nothing).
+pub(crate) fn opened(list: &crate::host::HostList) {
+    if mode() != Mode::Verify {
+        return;
+    }
+    let mut held = list.direct_check.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(check) = held.as_mut() else { return };
+    if std::mem::take(&mut check.copied) {
+        let at = |dword: u32| check.back_data.wrapping_add(dword as usize);
+        let (different, compared) = (at(larp_shader::emit::direct::CHECK_DIFFERENT), at(larp_shader::emit::direct::CHECK_COMPARED));
+        // SAFETY: inside the read-back buffer's mapping; the copy into it has run.
+        let [d, n] = unsafe { [different.read_volatile(), compared.read_volatile()] };
+        for p in [different, compared] {
+            // SAFETY: as above; nothing on the card writes it until the list's next close.
+            unsafe { p.write_volatile(0) };
+        }
+        TOTAL[0].fetch_add(u64::from(d), Relaxed);
+        TOTAL[1].fetch_add(u64::from(n), Relaxed);
+        TOTAL[2].fetch_add(1, Relaxed);
+        TOTAL[3].fetch_max(u64::from(n), Relaxed);
+    }
+    check.used = false;
 }
 
 /// The line of the counts since the start, with the frame report while the switch is on.
@@ -323,9 +400,12 @@ pub(crate) fn report() {
         })
         .collect();
     let check = if mode() == Mode::Verify {
-        check_now().map_or_else(|| "no counter".to_owned(), |[different, compared]| {
-            format!("{different} of {compared} compared dwords differ{}", if wrong() { " (bound wrong on purpose)" } else { "" })
-        })
+        let [different, compared, recordings, most] = std::array::from_fn(|k| TOTAL[k].load(Relaxed));
+        format!(
+            "{different} of {compared} compared dwords differ{} ({recordings} recordings read back, at most {most} \
+             compared in one)",
+            if wrong() { " (bound wrong on purpose)" } else { "" }
+        )
     } else {
         "not verified".to_owned()
     };

@@ -1600,6 +1600,66 @@ fn record_buffers(list: &ID3D12GraphicsCommandList7, barriers: &[Buffer]) {
     unsafe { list.Barrier(&[group]) };
 }
 
+/// The verify counter of a host list (`crate::direct`): the buffer barriers
+/// around zeroing it from a buffer of zeros nothing writes (before the first
+/// verify dispatch of a recording) and around copying it into the list's
+/// read-back buffer (at the list's close). `ever`: an earlier recording
+/// accessed the counter (its dispatches' atomics and the copy out) and the
+/// read-back buffer (the copy in). Only dispatches write the counter, by
+/// unordered access; the CPU reads the read-back buffer after the list's
+/// submission has run, which no barrier orders.
+fn direct_check_zero_barriers(counter: *mut core::ffi::c_void, ever: bool) -> [Buffer; 2] {
+    let before = if ever {
+        ([SYNC_COMPUTE_SHADING | SYNC_COPY, SYNC_COPY], [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_SOURCE, ACCESS_COPY_DEST])
+    } else {
+        ([SYNC_NONE, SYNC_COPY], [ACCESS_NO_ACCESS, ACCESS_COPY_DEST])
+    };
+    let barrier = |(sync, access): ([u32; 2], [u32; 2])| Buffer { sync, access, resource: counter, offset: 0, size: u64::MAX };
+    [
+        barrier(before),
+        barrier(([SYNC_COPY, SYNC_COMPUTE_SHADING], [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS])),
+    ]
+}
+
+/// [`direct_check_zero_barriers`]' companion: before the copy of the counter
+/// into the read-back buffer.
+fn direct_check_copy_barriers(
+    counter: *mut core::ffi::c_void,
+    back: *mut core::ffi::c_void,
+    ever: bool,
+) -> [Buffer; 2] {
+    let back_before = if ever { ([SYNC_COPY, SYNC_COPY], [ACCESS_COPY_DEST, ACCESS_COPY_DEST]) } else { ([SYNC_NONE, SYNC_COPY], [ACCESS_NO_ACCESS, ACCESS_COPY_DEST]) };
+    [
+        Buffer {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+            resource: counter,
+            offset: 0,
+            size: u64::MAX,
+        },
+        Buffer { sync: back_before.0, access: back_before.1, resource: back, offset: 0, size: u64::MAX },
+    ]
+}
+
+/// Zeroes the first `bytes` of the verify counter `counter` of `list` from
+/// `zeros` ([`direct_check_zero_barriers`]).
+pub(crate) fn direct_check_zero(list: &HostList, counter: &ID3D12Resource, zeros: &ID3D12Resource, bytes: u64, ever: bool) {
+    let [before, after] = direct_check_zero_barriers(counter.as_raw(), ever);
+    record_buffers(list.cmd7(), &[before]);
+    // SAFETY: an open list; live buffers of at least `bytes` bytes (the caller's).
+    unsafe { list.cmd().CopyBufferRegion(counter, 0, zeros, 0, bytes) };
+    record_buffers(list.cmd7(), &[after]);
+}
+
+/// Copies the first `bytes` of the verify counter `counter` of `list` into
+/// its read-back buffer `back` ([`direct_check_copy_barriers`]).
+pub(crate) fn direct_check_copy(list: &HostList, counter: &ID3D12Resource, back: &ID3D12Resource, bytes: u64, ever: bool) {
+    let barriers = direct_check_copy_barriers(counter.as_raw(), back.as_raw(), ever);
+    record_buffers(list.cmd7(), &barriers);
+    // SAFETY: an open list; live buffers of at least `bytes` bytes (the caller's).
+    unsafe { list.cmd().CopyBufferRegion(back, 0, counter, 0, bytes) };
+}
+
 fn card_copy_barriers_before(
     compute: bool,
     src: Option<*mut core::ffi::c_void>,
@@ -2566,6 +2626,28 @@ mod tests {
             false,
         );
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    #[test]
+    fn the_verify_counter_is_ordered_between_dispatches_and_copies() {
+        let (c, b) = (0x10 as *mut core::ffi::c_void, 0x20 as *mut core::ffi::c_void);
+        // First recording: nothing before the zeroing; after it, the dispatches' atomics.
+        let [zero, ready] = direct_check_zero_barriers(c, false);
+        assert_eq!((zero.sync, zero.access), ([SYNC_NONE, SYNC_COPY], [ACCESS_NO_ACCESS, ACCESS_COPY_DEST]));
+        assert_eq!((ready.sync, ready.access), ([SYNC_COPY, SYNC_COMPUTE_SHADING], [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS]));
+        // A later one: after the atomics and the copy out of the recording before.
+        let [zero, _] = direct_check_zero_barriers(c, true);
+        assert_eq!(
+            (zero.sync, zero.access),
+            ([SYNC_COMPUTE_SHADING | SYNC_COPY, SYNC_COPY], [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_SOURCE, ACCESS_COPY_DEST])
+        );
+        // The copy out: after the atomics; the read-back buffer after its last copy in.
+        let [counter, back] = direct_check_copy_barriers(c, b, true);
+        assert_eq!((counter.sync, counter.access), ([SYNC_COMPUTE_SHADING, SYNC_COPY], [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE]));
+        assert_eq!((back.sync, back.access, back.resource), ([SYNC_COPY, SYNC_COPY], [ACCESS_COPY_DEST, ACCESS_COPY_DEST], b));
+        let [_, back] = direct_check_copy_barriers(c, b, false);
+        assert_eq!((back.sync, back.access), ([SYNC_NONE, SYNC_COPY], [ACCESS_NO_ACCESS, ACCESS_COPY_DEST]));
+        assert!([zero, counter, back].iter().all(|x| x.size == u64::MAX && x.offset == 0));
     }
 
     #[test]
