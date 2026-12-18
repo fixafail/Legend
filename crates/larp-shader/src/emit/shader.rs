@@ -401,29 +401,36 @@ impl Shader {
     pub fn flat_group(&self) -> bool {
         match (self.threads, self.wave_size, self.mesh) {
             (Some(t), Some(wave), None) => {
-                wave != 0 && t[0] % wave != 0 && t.iter().product::<u32>() % wave == 0
+                wave != 0 && t[1] * t[2] > 1 && t.iter().product::<u32>() % wave == 0
             }
             _ => false,
         }
     }
 
     /// The thread group the DXIL declares: the console's, except that a
-    /// compute shader requiring a wave size its group's width is not a
-    /// multiple of (8x4 threads in waves of 32) declares the same threads
-    /// in one row, and takes each thread's place in the console's group
-    /// from its flat index.
+    /// compute shader requiring a wave size whose group has more than one
+    /// row of whole waves (8x4 or 32x2 threads in waves of 32) declares the
+    /// same threads in one row, and takes each thread's place in the
+    /// console's group from its flat index.
     ///
     /// Such a shader takes a host wave to hold a wave-aligned run of the
     /// group's flat thread indices (`Lower::thread_id`). D3D12 drivers form
-    /// waves that way. Vulkan promises full subgroups only to a compute
-    /// shader whose group width is a multiple of the subgroup size, and
+    /// the waves of a one-row group that way, but not those of every group
+    /// of several rows: on an RTX 4080 (driver 621.47) each wave of a 32x2,
+    /// 32x4 or 64x2 group is a 16x2 tile, so both waves of a 32x2 group took
+    /// the flat indices of its first row and no thread took a place in the
+    /// second (CS_SkyView, whose sky LUT then lacked the second row of every
+    /// group: horizontal stripes in the sky). One-row groups, and the groups
+    /// narrower than a wave that were probed (8x8, 16x4, 16x16), held
+    /// aligned runs. Vulkan promises full subgroups only to a compute shader
+    /// whose group width is a multiple of the subgroup size, and
     /// vkd3d-proton asks for them only then (`state.c`: `cs_workgroup_size[0]
     /// % subgroup_size_alignment`); otherwise the lanes of a wave are the
     /// driver's choice, two threads can take the same place in the group,
     /// and the title's ray-tracing programs, which keep a stack per thread
-    /// in shared memory, never finish (seen
-    /// under Proton on an NVIDIA GPU: the submission stood on
-    /// the card until the title's watchdog ended the run).
+    /// in shared memory, never finish (seen under Proton on an NVIDIA GPU:
+    /// the submission stood on the card until the title's watchdog ended the
+    /// run).
     pub fn host_threads(&self) -> Option<[u32; 3]> {
         let t = self.threads?;
         Some(if self.flat_group() { [t.iter().product(), 1, 1] } else { t })
@@ -1642,6 +1649,48 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    /// A group of several rows that needs a wave size is declared as one row:
+    /// the host then forms its waves of aligned runs of flat thread indices,
+    /// which the relabelling in `Lower::thread_id` takes. RTX 4080, 621.47:
+    /// a 32x2 group's waves are 16x2 tiles otherwise (CS_SkyView, 3E).
+    #[test]
+    fn groups_of_several_rows_with_a_wave_size_are_declared_as_one_row() {
+        let mut s = Shader::new(false);
+        for (threads, flat) in [
+            ([32, 2, 1], true),
+            ([32, 4, 1], true),
+            ([64, 2, 1], true),
+            ([8, 4, 1], true),
+            ([8, 8, 1], true),
+            ([16, 16, 1], true),
+            ([1, 1, 64], true),
+            ([32, 1, 2], true),
+            ([32, 1, 1], false),
+            ([64, 1, 1], false),
+            ([128, 1, 1], false),
+            // a partial wave: the console's own group
+            ([8, 2, 1], false),
+        ] {
+            s.threads = Some(threads);
+            for wave in [32, 64] {
+                s.wave_size = Some(wave);
+                let product = threads.iter().product::<u32>();
+                let expect = flat && product % wave == 0;
+                assert_eq!(s.flat_group(), expect, "{threads:?} in waves of {wave}");
+                let declared = if expect { [product, 1, 1] } else { threads };
+                assert_eq!(
+                    s.host_threads(),
+                    Some(declared),
+                    "{threads:?} in waves of {wave}"
+                );
+            }
+            // Without a wave size the console's group stands.
+            s.wave_size = None;
+            assert!(!s.flat_group());
+            assert_eq!(s.host_threads(), Some(threads));
+        }
     }
 
     #[test]
