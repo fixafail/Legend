@@ -131,10 +131,10 @@ pub struct HardwareProbe {
     pub dlss_present: bool,
     pub dlss_fg_present: bool,
     pub streamline_present: bool,
-    /// True when Windows Hardware-Accelerated GPU Scheduling (HAGS) is enabled
-    /// (`HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\HwSchMode == 2`),
-    /// which NVIDIA Streamline DLSS-G strictly requires on Windows 10/11.
-    pub hags_enabled: bool,
+    /// Whether Hardware-Accelerated GPU Scheduling (HAGS) runs on the selected card,
+    /// which NVIDIA Streamline DLSS-G strictly requires on Windows 10/11. `None` where
+    /// neither the graphics kernel nor the registry says.
+    pub hags: Option<bool>,
     pub fsr_present: bool,
     pub cache: CacheStats,
 }
@@ -228,8 +228,12 @@ impl HardwareProbe {
 
 /// Runs a complete hardware, runtime DLL, NVIDIA DRS heap, and cache inspection.
 pub fn inspect_system(cfg: &LauncherConfig, settings_pipeline_dir: &str) -> HardwareProbe {
+    let mut kernel_hags = None;
     let (gpu_name, gpu_vendor, vram_bytes, gpu_warning) = match larp_gpu::adapter::preflight() {
-        Ok(gpu) => (gpu.name, GpuVendor::from_pci_id(gpu.vendor), gpu.vram_bytes, None),
+        Ok(gpu) => {
+            kernel_hags = gpu.hardware_scheduling();
+            (gpu.name, GpuVendor::from_pci_id(gpu.vendor), gpu.vram_bytes, None)
+        }
         Err(detail) => (String::new(), GpuVendor::Unknown, 0, Some(gpu_warning(&detail))),
     };
     let ram_bytes = detect_system_ram();
@@ -259,7 +263,7 @@ pub fn inspect_system(cfg: &LauncherConfig, settings_pipeline_dir: &str) -> Hard
     let dlss_fg_present = dll_present(dlss_dir.as_deref(), Some(&runtime_root), "nvngx_dlssg.dll")
         || dll_present(streamline_dir.as_deref(), None, "nvngx_dlssg.dll");
     let streamline_present = streamline_dir.is_some();
-    let hags_enabled = detect_hags_enabled();
+    let hags = hags_state(kernel_hags, registry_hags_mode());
     let fsr_dir = runtime_root.join("fsr");
     let fsr_present = dll_present(
         Some(&fsr_dir),
@@ -288,7 +292,7 @@ pub fn inspect_system(cfg: &LauncherConfig, settings_pipeline_dir: &str) -> Hard
         dlss_present,
         dlss_fg_present,
         streamline_present,
-        hags_enabled,
+        hags,
         fsr_present,
         cache,
     }
@@ -646,8 +650,19 @@ fn detect_windows_build() -> u32 {
     0
 }
 
+/// HAGS as the graphics kernel reports it for the selected card. Only where it gave no
+/// answer does the registry's `HwSchMode` count (2 on, 1 off); a missing value there is
+/// Windows' default and says nothing.
+fn hags_state(kernel: Option<bool>, registry: Option<u32>) -> Option<bool> {
+    kernel.or(match registry {
+        Some(2) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    })
+}
+
 #[cfg(windows)]
-fn detect_hags_enabled() -> bool {
+fn registry_hags_mode() -> Option<u32> {
     use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
 
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
@@ -667,12 +682,12 @@ fn detect_hags_enabled() -> bool {
             &mut size,
         )
     };
-    status == 0 && mode == 2
+    (status == 0).then_some(mode)
 }
 
 #[cfg(not(windows))]
-fn detect_hags_enabled() -> bool {
-    false
+fn registry_hags_mode() -> Option<u32> {
+    None
 }
 
 #[cfg(windows)]
@@ -715,6 +730,19 @@ fn gpu_warning(detail: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A card that Windows 11 schedules by default has no registry value; a value that waits
+    /// for a reboot must not win over what runs now; no answer at all stays unknown.
+    #[test]
+    fn hags_follows_the_kernel_and_never_guesses_from_a_missing_registry_value() {
+        assert_eq!(hags_state(Some(true), None), Some(true));
+        assert_eq!(hags_state(Some(false), Some(2)), Some(false));
+        assert_eq!(hags_state(Some(true), Some(1)), Some(true));
+        assert_eq!(hags_state(None, Some(2)), Some(true));
+        assert_eq!(hags_state(None, Some(1)), Some(false));
+        assert_eq!(hags_state(None, None), None);
+        assert_eq!(hags_state(None, Some(0)), None);
+    }
 
     #[test]
     fn heap_guard_rechecks_after_a_driver_reset_and_cancellation() {

@@ -543,7 +543,7 @@ impl LegendApp {
             &self.cfg,
             &self.gfx,
             self.hw.vram_gib(),
-            self.hw.hags_enabled,
+            self.hw.hags == Some(true),
             false,
         ) {
             Ok(plan) => {
@@ -2125,16 +2125,21 @@ impl LegendApp {
                             Some("nvngx_dlssg.dll (NVIDIA DLSS Frame Generation)"),
                         );
                         let (sl_label, sl_status, sl_tip) =
-                            match (self.hw.streamline_present, self.hw.hags_enabled) {
-                                (true, true) => (
+                            match (self.hw.streamline_present, self.hw.hags) {
+                                (true, Some(true)) => (
                                     "Official FG",
                                     LedStatus::Ok,
                                     "Streamline SDK + Windows HAGS active",
                                 ),
-                                (true, false) => (
+                                (true, Some(false)) => (
                                     "Needs HAGS",
                                     LedStatus::Warn,
                                     "Enable Windows HAGS + reboot for Streamline DLSS-G",
+                                ),
+                                (true, None) => (
+                                    "HAGS unknown",
+                                    LedStatus::Info,
+                                    "Windows did not report HAGS; Auto uses the built-in DLSS FG path",
                                 ),
                                 (false, _) => (
                                     "Optional",
@@ -3943,7 +3948,7 @@ mod layout_tests {
                     dlss_present: true,
                     dlss_fg_present: true,
                     streamline_present: true,
-                    hags_enabled: true,
+                    hags: Some(true),
                     ..nvidia_missing_dlls(32)
                 },
             ),
@@ -4085,7 +4090,7 @@ mod layout_tests {
             dlss_present: true,
             dlss_fg_present: true,
             streamline_present: true,
-            hags_enabled: true,
+            hags: Some(true),
             ..nvidia_missing_dlls(16)
         };
 
@@ -4255,7 +4260,7 @@ mod layout_tests {
             dlss_present: true,
             dlss_fg_present: true,
             streamline_present: true,
-            hags_enabled: true,
+            hags: Some(true),
             monitor_width: 3840,
             monitor_height: 2160,
             ..nvidia_missing_dlls(24)

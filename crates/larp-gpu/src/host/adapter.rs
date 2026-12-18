@@ -64,6 +64,47 @@ impl Adapter {
             driver_text(self.vendor, self.driver)
         )
     }
+
+    /// Whether Windows lets this adapter schedule its own work (HAGS), asked
+    /// of the running graphics kernel; `None` where that does not answer.
+    /// The registry's `HwSchMode` holds a choice made by hand only: Windows
+    /// 11 turns it on for many cards by default and writes no value.
+    pub fn hardware_scheduling(&self) -> Option<bool> {
+        use windows_sys::Wdk::Graphics::Direct3D::*;
+        if on_wine() {
+            return None;
+        }
+        let mut open = D3DKMT_OPENADAPTERFROMLUID {
+            AdapterLuid: windows_sys::Win32::Foundation::LUID {
+                LowPart: self.luid.LowPart,
+                HighPart: self.luid.HighPart,
+            },
+            hAdapter: 0,
+        };
+        // SAFETY: an initialized in-out struct of the documented type.
+        if unsafe { D3DKMTOpenAdapterFromLuid(&mut open) } < 0 {
+            return None;
+        }
+        let mut caps = 0u32;
+        let mut query = D3DKMT_QUERYADAPTERINFO {
+            hAdapter: open.hAdapter,
+            Type: KMTQAITYPE_WDDM_2_7_CAPS,
+            pPrivateDriverData: (&raw mut caps).cast(),
+            PrivateDriverDataSize: size_of::<D3DKMT_WDDM_2_7_CAPS>() as u32,
+        };
+        // SAFETY: the adapter was opened above, and the buffer has the size
+        // of the queried struct, whose only member is these 32 bits.
+        let status = unsafe { D3DKMTQueryAdapterInfo(&mut query) };
+        // SAFETY: the handle opened above, closed once.
+        unsafe { D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER { hAdapter: open.hAdapter }) };
+        (status >= 0).then(|| scheduling_enabled(caps))
+    }
+}
+
+/// `D3DKMT_WDDM_2_7_CAPS` (d3dkmdt.h): bit 0 the card can, bit 1 it does
+/// now, bit 2 it does by the default of Windows.
+fn scheduling_enabled(caps: u32) -> bool {
+    caps & 0b10 != 0
 }
 
 fn mesh_tier(device: &ID3D12Device) -> Option<i32> {
@@ -598,6 +639,22 @@ mod tests {
         });
         select(choices, false).unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn scheduling_counts_as_on_only_while_it_runs() {
+        for (caps, on) in [(0b000, false), (0b001, false), (0b101, false), (0b011, true), (0b111, true)] {
+            assert_eq!(super::scheduling_enabled(caps), on, "{caps:#b}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a compatible physical D3D12 adapter"]
+    fn the_graphics_kernel_says_whether_the_card_schedules() {
+        let card = preflight().expect("dashboard probe");
+        let on = card.hardware_scheduling();
+        println!("{}: hardware scheduling {on:?}", card.label());
+        assert!(on.is_some(), "no answer from a WDDM 2.7 driver");
     }
 
     #[test]
