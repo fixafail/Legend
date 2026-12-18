@@ -211,6 +211,12 @@ pub fn run(
     if narrow != larp_shader::emit::NativeNarrow::Off {
         println!("narrowing    {narrow:?}: the host's f16 conversion, as a probe allowing it would");
     }
+    // `LARP_HOST_DIRECT=read|verify`: compute programs as their direct variants
+    // (`emit::direct`), which the host makes beside the ordinary translation.
+    let direct = direct_mode_from_env(std::env::var("LARP_HOST_DIRECT").ok().as_deref());
+    if direct != larp_shader::emit::direct::Mode::Note {
+        println!("direct       {direct:?}: compute programs' direct variants");
+    }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -396,6 +402,19 @@ fn translate(
 }
 
 fn translate_programs(
+    container: &Container,
+    hash: &str,
+    programs: Vec<NativeProgram>,
+    example: &dyn Fn() -> String,
+    t: &mut Tally,
+    checks: &mut Checks,
+) {
+    let direct = direct_mode_from_env(std::env::var("LARP_HOST_DIRECT").ok().as_deref());
+    larp_shader::emit::direct::with_mode(direct, || translate_each(container, hash, programs, example, t, checks));
+}
+
+/// [`translate_programs`] in the thread's direct mode.
+fn translate_each(
     container: &Container,
     hash: &str,
     programs: Vec<NativeProgram>,
@@ -916,9 +935,29 @@ fn native_narrow_from_env(value: Option<&str>) -> larp_shader::emit::NativeNarro
     }
 }
 
+/// `LARP_HOST_DIRECT`: `read` or `verify` (any case), else the ordinary translation.
+fn direct_mode_from_env(value: Option<&str>) -> larp_shader::emit::direct::Mode {
+    use larp_shader::emit::direct::Mode;
+    match value.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("read") => Mode::Read,
+        Some(v) if v.eq_ignore_ascii_case("verify") => Mode::Verify,
+        _ => Mode::Note,
+    }
+}
+
 #[cfg(test)]
 mod host_max_wave_tests {
     use super::host_max_wave_from_env;
+
+    #[test]
+    fn direct_takes_only_the_two_variants() {
+        use larp_shader::emit::direct::Mode;
+        assert_eq!(super::direct_mode_from_env(Some("Read\n")), Mode::Read);
+        assert_eq!(super::direct_mode_from_env(Some(" verify")), Mode::Verify);
+        for off in [None, Some(""), Some("1"), Some("on"), Some("note")] {
+            assert_eq!(super::direct_mode_from_env(off), Mode::Note, "{off:?}");
+        }
+    }
 
     #[test]
     fn native_narrow_takes_only_the_two_modes() {

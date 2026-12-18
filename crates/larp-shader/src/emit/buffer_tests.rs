@@ -497,6 +497,7 @@ pub(super) mod gpu {
             lds_meetings: l.lds_meetings,
             constant_reads: l.constant_reads,
             slot_views: l.slot_views,
+            direct_views: l.direct_views,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
@@ -542,6 +543,68 @@ pub(super) mod gpu {
                     assert!(!lowered.slot_views.contains(&(1, 1)));
                 });
             }
+        }
+    }
+
+    /// Direct constants ([`super::super::direct`]): a compute program's read of a table's
+    /// constant view at an offset its code fixes is noted in every mode; the direct variant
+    /// reads it through `b0` of the direct space and loads no list word, the verify variant
+    /// reads both ways and counts; a read at an offset the code computes is not noted.
+    #[test]
+    fn direct_constants_are_noted_and_read_through_their_root_constant_buffer() {
+        use super::super::direct::{self, DirectView, Mode};
+
+        assert!(
+            validator::Validator::load(validator::Validator::default_path().as_deref()).is_ok(),
+            "the variants must be validated here"
+        );
+        let mut descriptor = s_load_dwordx4(12, 4);
+        descriptor[1] |= 32; // table slot 1, entry 1
+        let view = DirectView { slot: 1, dword: 8, end: 16 };
+        let program = |offset: u32| {
+            // s_buffer_load_dwordx2 s[16:17], s[12:15], immediate 8 or register s0.
+            let mut body = descriptor.to_vec();
+            body.extend([0xf424_0406, offset]);
+            body.push(vop1(0x001, 0, sgpr(17)));
+            body
+        };
+        let run = |mode: Mode, body: &[u32], views: &[DirectView]| {
+            let views = views.to_vec();
+            super::super::shader::recording(|| {
+                direct::with_mode(mode, || {
+                    build_cs_with_table_entry(body, false, Some((8, ResourceType::Cbv)), |l| {
+                        assert_eq!(l.direct_views, views, "{mode:?}");
+                    })
+                })
+            })
+        };
+        let fixed = program((125 << 25) | 8);
+        let (note, note_ops) = run(Mode::Note, &fixed, &[view]);
+        let (read, read_ops) = run(Mode::Read, &fixed, &[view]);
+        let (verify, verify_ops) = run(Mode::Verify, &fixed, &[view]);
+        let count = |ops: &[String], name: &str| ops.iter().filter(|o| *o == name).count();
+        let rows = count(&note_ops, "cbufferLoadLegacy.i32");
+        let raw = count(&note_ops, "rawBufferLoad.i32");
+        // Read: one row of `b0`, and neither the list word nor the raw view's row.
+        assert_eq!(count(&read_ops, "cbufferLoadLegacy.i32"), rows + 1);
+        assert_eq!(count(&read_ops, "rawBufferLoad.i32") + 2, raw);
+        assert_eq!(count(&read_ops, "atomicBinOp.i32"), 0);
+        // Verify: both, and the first lane's two counts.
+        assert_eq!(count(&verify_ops, "cbufferLoadLegacy.i32"), rows + 1);
+        assert_eq!(count(&verify_ops, "rawBufferLoad.i32"), raw);
+        assert_eq!(count(&verify_ops, "atomicBinOp.i32"), 2);
+        assert_eq!(count(&verify_ops, "waveReadLaneFirst.i32"), count(&note_ops, "waveReadLaneFirst.i32") + 1);
+        assert_eq!(count(&note_ops, "atomicBinOp.i32"), 0);
+        assert!(note.dxil != read.dxil && read.dxil != verify.dxil && note.dxil != verify.dxil);
+        assert_eq!((note.direct_views.len(), read.direct_views.len()), (1, 1));
+        // The ordinary translation does not depend on the mode it was not made in.
+        let (again, _) = run(Mode::Note, &fixed, &[view]);
+        assert_eq!(again.dxil, note.dxil);
+        // An offset the code computes: nothing noted, every mode the same.
+        let computed = program(0);
+        let (plain, _) = run(Mode::Note, &computed, &[]);
+        for mode in [Mode::Read, Mode::Verify] {
+            assert_eq!(run(mode, &computed, &[]).0.dxil, plain.dxil, "{mode:?}");
         }
     }
 
@@ -2900,6 +2963,7 @@ pub(super) mod gpu {
                 half_accesses: 0,
                 constant_reads: Vec::new(),
                 slot_views: Vec::new(),
+                direct_views: Vec::new(),
                 lds_meetings: [0; 2],
             };
             if let Ok(mut v) =
@@ -4674,6 +4738,7 @@ pub(super) mod gpu {
                 lds_meetings: l.lds_meetings,
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,
+                direct_views: l.direct_views,
             };
             if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
                 let mut copy = shader.dxil.clone();
@@ -5601,6 +5666,7 @@ pub(super) mod gpu {
             lds_meetings: pl.lds_meetings,
             constant_reads: pl.constant_reads,
             slot_views: pl.slot_views,
+            direct_views: pl.direct_views,
         };
         if let Ok(mut v) =
             validator::Validator::load(validator::Validator::default_path().as_deref())

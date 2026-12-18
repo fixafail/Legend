@@ -79,6 +79,8 @@ pub(crate) struct Lowered {
     pub half_accesses: u32,
     /// See [`super::HostShader::constant_reads`].
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
+    /// See [`super::HostShader::direct_views`].
+    pub direct_views: Vec<super::DirectView>,
     /// See [`super::HostShader::slot_views`].
     pub slot_views: Vec<(u8, u32)>,
     /// See [`super::HostShader::lds_meetings`].
@@ -740,6 +742,10 @@ struct Lower<'a> {
     /// ([`super::HostShader::constant_reads`]): the end of the bytes read
     /// at fixed offsets, and the reads at computed ones.
     constant_reads: BTreeMap<(u8, u32), (u32, u32)>,
+    /// Tables' constant views a compute program reads at fixed offsets, as
+    /// noted so far ([`super::direct`]): view `k` is `b<k>` of the direct
+    /// variant.
+    direct_views: super::direct::Views,
     /// Table entries (root parameter, entry) whose word the code takes as
     /// a view's slot alone, as lowered so far: a handle that does not take
     /// a list's word either way ([`Self::listed`]) was made of it; every
@@ -5838,6 +5844,7 @@ impl<'a> Lower<'a> {
             half_views: Default::default(),
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
+            direct_views: Default::default(),
             slot_entries: Default::default(),
             halves_only: Default::default(),
             samplers: Vec::new(),
@@ -6783,6 +6790,7 @@ impl<'a> Lower<'a> {
             half_accesses: self.half_accesses,
             lds_meetings: self.lds_counts,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
+            direct_views: std::mem::take(&mut self.direct_views.0),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
             dxil,
             user_data,
@@ -12018,6 +12026,18 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
+        // A compute program's read of a table's constant view at offsets
+        // its code fixes: noted for the direct variant, read through its
+        // root constant buffer there ([`super::direct`]).
+        let direct = self.direct_view(src, constant, count);
+        if let (Some(k), Some(base), super::direct::Mode::Read) = (direct, constant, super::direct::mode()) {
+            self.note_constants(src, Some(base.saturating_add(4 * count)));
+            let h = self.s.direct_cbv_handle(k);
+            for (k, x) in self.cbuffer_dwords(h, base, count).into_iter().enumerate() {
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
         // A table's constant view: its bytes where they lie
         // ([`Self::table_constants`]).
         if let Some((h, at)) = self.table_constants(src)? {
@@ -12025,6 +12045,7 @@ impl<'a> Lower<'a> {
             match constant {
                 Some(base) => {
                     let mut rows: HashMap<u32, V> = HashMap::new();
+                    let mut read = Vec::with_capacity(count as usize);
                     for k in 0..count {
                         let byte = base + 4 * k;
                         let row = match rows.get(&(byte >> 4)) {
@@ -12035,7 +12056,12 @@ impl<'a> Lower<'a> {
                                 r
                             }
                         };
-                        let x = self.s.m.extract(c, row, (byte >> 2) & 3);
+                        read.push(self.s.m.extract(c, row, (byte >> 2) & 3));
+                    }
+                    if let (Some(k), super::direct::Mode::Verify) = (direct, super::direct::mode()) {
+                        self.verify_direct(k, base, &read);
+                    }
+                    for (k, x) in read.into_iter().enumerate() {
                         self.write(inst, Reg::S(code + k as u8), x, None);
                     }
                 }
@@ -12052,38 +12078,99 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let h = self.handle(site, src, false, (13, 0x1_0000))?;
-        let mut rows: HashMap<u32, V> = HashMap::new();
-        for k in 0..count {
-            let x = match constant {
-                Some(base) => {
-                    let byte = base + 4 * k;
-                    let row = match rows.get(&(byte >> 4)) {
-                        Some(&r) => r,
-                        None => {
-                            let ri = self.s.m.i32(byte >> 4);
-                            let r = self.s.op(
-                                c,
-                                "cbufferLoadLegacy.i32",
-                                Attr::ReadOnly,
-                                self.s.t.cbuf_ret,
-                                59,
-                                &[h, ri],
-                            );
-                            rows.insert(byte >> 4, r);
-                            r
-                        }
-                    };
-                    self.s.m.extract(c, row, (byte >> 2) & 3)
-                }
-                None => {
+        let read = match constant {
+            Some(base) => self.cbuffer_dwords(h, base, count),
+            None => (0..count)
+                .map(|k| {
                     let off = self.s.m.i32(4 * k);
                     let a = self.s.m.bin(c, Bin::Add, addr, off);
                     self.cbuffer_dword(h, a)
-                }
-            };
+                })
+                .collect(),
+        };
+        for (k, x) in read.into_iter().enumerate() {
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
         Ok(())
+    }
+
+    /// `count` dwords of constant buffer `h` from byte `base`, fixed in the
+    /// code: each row read once (`cbufferLoadLegacy`), in the current block.
+    fn cbuffer_dwords(&mut self, h: V, base: u32, count: u32) -> Vec<V> {
+        let c = self.cur;
+        let mut rows: HashMap<u32, V> = HashMap::new();
+        let mut out = Vec::with_capacity(count as usize);
+        for k in 0..count {
+            let byte = base + 4 * k;
+            let row = match rows.get(&(byte >> 4)) {
+                Some(&r) => r,
+                None => {
+                    let ri = self.s.m.i32(byte >> 4);
+                    let r = self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, ri]);
+                    rows.insert(byte >> 4, r);
+                    r
+                }
+            };
+            out.push(self.s.m.extract(c, row, (byte >> 2) & 3));
+        }
+        out
+    }
+
+    /// The register of the direct view `src` names for a read of `count`
+    /// dwords from byte `constant` ([`super::direct`]): only a compute
+    /// program's (not a mesh program's), of a table's constant view loaded
+    /// from a fixed place in its table (not in a waterfall loop, where each
+    /// lane may read its own entry), at an offset the code fixes. Every
+    /// translation notes it the same way, so the views of the ordinary and
+    /// the direct translation are one list.
+    fn direct_view(&mut self, src: &Source, constant: Option<u32>, count: u32) -> Option<u32> {
+        let base = constant?;
+        if self.x.native.stage != HwStage::Cs || self.s.mesh.is_some() {
+            return None;
+        }
+        let Source::Loaded { load, .. } = src else {
+            return None;
+        };
+        if self.x.res.waterfall.loads.contains(load) || !self.through_tables(src, true) {
+            return None;
+        }
+        let (slot, dword) = self.table_place(src)?;
+        self.direct_views.view(slot, dword, base.checked_add(4 * count)?)
+    }
+
+    /// The verify variant's compare of the dwords `read` (the old path's,
+    /// from byte `base`) with those of direct view `k` ([`super::direct`]):
+    /// the wave's first lane adds the dwords that differ and those compared
+    /// to the counter. The old values stay the ones used.
+    fn verify_direct(&mut self, k: u32, base: u32, read: &[V]) {
+        let h = self.s.direct_cbv_handle(k);
+        let direct = self.cbuffer_dwords(h, base, read.len() as u32);
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let mut different = self.s.m.i32(0);
+        for (&old, &new) in read.iter().zip(&direct) {
+            let ne = self.s.m.cmp(c, pred::NE, old, new);
+            let one = self.s.m.cast(c, Cast::ZExt, ne, i32t);
+            different = self.s.m.bin(c, Bin::Add, different, one);
+        }
+        let compared = self.s.m.i32(read.len() as u32);
+        // The first lane: the one whose index the wave's first lane reads
+        // (not `waveIsFirstLane`, which lane pairs do not rewrite; paired,
+        // this is the console wave's lane 0).
+        let lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let first_lane = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[lane]);
+        let first = self.s.m.cmp(c, pred::EQ, lane, first_lane);
+        self.s.flags |= flags::WAVE_OPS;
+        let at = self.begin_guarded(Some(first));
+        let u = self.s.direct_check_handle();
+        let b = self.cur;
+        let undef = self.s.m.undef(i32t);
+        let add = self.s.m.i32(0);
+        for (dword, v) in [(super::direct::CHECK_DIFFERENT, different), (super::direct::CHECK_COMPARED, compared)] {
+            let offset = self.s.m.i32(4 * dword);
+            self.s.op(b, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[u, add, offset, undef, undef, v]);
+        }
+        self.end_guarded(at, &[]);
     }
 
     /// A descriptor load (`s_load_dword*` from a table or heap) whose dwords

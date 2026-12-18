@@ -342,6 +342,12 @@ fn encode(key: &CacheKey, s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    word(&mut out, s.direct_views.len() as u32);
+    for v in &s.direct_views {
+        for value in [u32::from(v.slot), v.dword, v.end] {
+            word(&mut out, value);
+        }
+    }
     let digest = entry_digest(key, &out);
     out.extend_from_slice(digest.as_bytes());
     out
@@ -431,6 +437,12 @@ fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = r.word()? as usize;
+    let mut direct_views = Vec::with_capacity(n.min(larp_shader::emit::direct::MOST_VIEWS));
+    for _ in 0..n {
+        let slot = u8::try_from(r.word()?).ok()?;
+        direct_views.push(larp_shader::emit::DirectView { slot, dword: r.word()?, end: r.word()? });
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -446,6 +458,7 @@ fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        direct_views,
     })
 }
 
@@ -512,6 +525,7 @@ fn fixture(tag: u8) -> HostShader {
         lds_meetings: [0, 0],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        direct_views: Vec::new(),
     }
 }
 
@@ -567,6 +581,20 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
     // Aux-only edit leaves both `build_digest` and `rules` unchanged: 0 misses.
     assert_eq!(run_pass(&base_rules), 0);
     std::fs::remove_dir_all(dir).expect("remove test scoped cache");
+}
+
+#[test]
+fn an_entry_keeps_the_direct_views() {
+    let key = CacheKey::for_version("shader.dxil", CACHE_VERSION, b"direct");
+    let mut s = fixture(7);
+    s.direct_views = vec![
+        larp_shader::emit::DirectView { slot: 2, dword: 16, end: 48 },
+        larp_shader::emit::DirectView { slot: 5, dword: 0, end: larp_shader::emit::direct::REACH },
+    ];
+    let bytes = encode(&key, &s);
+    assert_eq!(decode(&key, &bytes), Some(s.clone()));
+    s.direct_views.clear();
+    assert_eq!(decode(&key, &encode(&key, &s)), Some(s), "and none");
 }
 
 #[test]

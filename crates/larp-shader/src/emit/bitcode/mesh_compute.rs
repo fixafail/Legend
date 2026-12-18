@@ -192,6 +192,7 @@ fn vertex(outputs: Vec<SigElement>, layout: Layout) -> HostShader {
         half_accesses: 0,
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        direct_views: Vec::new(),
         lds_meetings: [0; 2],
     }
 }

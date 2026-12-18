@@ -353,6 +353,12 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
+    /// Root CBVs of direct reads ([`super::direct`]): `b<k>` in
+    /// [`super::direct::DIRECT_SPACE`], with their handles.
+    pub direct_cbvs: Vec<(u32, V)>,
+    /// The root UAV `u0` in [`super::direct::DIRECT_SPACE`] that counts the
+    /// compares of a translation that verifies its direct reads.
+    pub direct_check: Option<V>,
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
@@ -467,6 +473,8 @@ impl Shader {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            direct_cbvs: Vec::new(),
+            direct_check: None,
             flags: 0,
             ordered_views: false,
             threads: None,
@@ -674,6 +682,42 @@ impl Shader {
         );
         let h = self.annotate(block, h, 13, 65536);
         self.root_cbvs.push((slot, h));
+        h
+    }
+
+    /// The handle of the root CBV `b<k>` of direct reads in
+    /// [`super::direct::DIRECT_SPACE`], made in the entry block.
+    pub fn direct_cbv_handle(&mut self, k: u32) -> V {
+        if let Some(&(_, h)) = self.direct_cbvs.iter().find(|r| r.0 == k) {
+            return h;
+        }
+        let r = self.m.i32(k);
+        let bind = [r, r, self.m.i32(super::direct::DIRECT_SPACE), self.m.i8(2)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
+        let h = self.annotate(block, h, 13, 65536);
+        self.direct_cbvs.push((k, h));
+        h
+    }
+
+    /// The handle of the root UAV `u0` in [`super::direct::DIRECT_SPACE`] (a
+    /// raw buffer) that counts the compares of direct reads, made in the
+    /// entry block.
+    pub fn direct_check_handle(&mut self) -> V {
+        if let Some(h) = self.direct_check {
+            return h;
+        }
+        let r = self.m.i32(0);
+        let bind = [r, r, self.m.i32(super::direct::DIRECT_SPACE), self.m.i8(1)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
+        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        self.flags |= flags::RAW_BUFFERS;
+        self.direct_check = Some(h);
         h
     }
 
@@ -1004,6 +1048,8 @@ impl Shader {
             || !self.root_cbvs.is_empty()
             || !self.root_srvs.is_empty()
             || !self.root_uavs.is_empty()
+            || !self.direct_cbvs.is_empty()
+            || self.direct_check.is_some()
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
@@ -1054,6 +1100,20 @@ impl Shader {
                     dxil_kind: 13,
                 });
             }
+            for (k, _) in self.direct_cbvs.clone() {
+                let ops = vec![
+                    Some(i32c(&mut self, cbv_list.len() as u32)),
+                    Some(self.m.md_value(u)),
+                    Some(empty),
+                    Some(i32c(&mut self, super::direct::DIRECT_SPACE)),
+                    Some(i32c(&mut self, k)),
+                    Some(i32c(&mut self, 1)),
+                    Some(i32c(&mut self, 65536)),
+                    None,
+                ];
+                cbv_list.push(Some(self.m.md_node(ops)));
+                bindings.push(Binding { kind: 2, space: super::direct::DIRECT_SPACE, register: k, dxil_kind: 13 });
+            }
             if !cbv_list.is_empty() {
                 cbvs = Some(self.m.md_node(cbv_list));
             }
@@ -1099,7 +1159,7 @@ impl Shader {
                 srvs = Some(self.m.md_node(list));
             }
             let mut uavs = None;
-            if !self.root_uavs.is_empty() {
+            if !self.root_uavs.is_empty() || self.direct_check.is_some() {
                 let ty = self
                     .m
                     .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
@@ -1132,6 +1192,23 @@ impl Shader {
                         register: u32::from(slot),
                         dxil_kind: 11,
                     });
+                }
+                if self.direct_check.is_some() {
+                    let ops = vec![
+                        Some(i32c(&mut self, list.len() as u32)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, super::direct::DIRECT_SPACE)),
+                        Some(i32c(&mut self, 0)),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, 11)),
+                        Some(no),
+                        Some(no),
+                        Some(no),
+                        None,
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding { kind: 7, space: super::direct::DIRECT_SPACE, register: 0, dxil_kind: 11 });
                 }
                 uavs = Some(self.m.md_node(list));
             }

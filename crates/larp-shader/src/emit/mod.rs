@@ -109,6 +109,8 @@ pub use by_hash::{
 pub mod sites;
 mod container;
 mod counted;
+pub mod direct;
+pub use direct::{DIRECT_SPACE, DirectView, translate_direct};
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
@@ -308,6 +310,11 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// The tables' constant views a compute program reads at offsets its
+    /// code fixes, which its direct variant reads through root constant
+    /// buffers ([`direct`]): view `k` is `b<k>` in [`DIRECT_SPACE`]. The
+    /// ordinary translation reads them as before; empty for other stages.
+    pub direct_views: Vec<DirectView>,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -408,6 +415,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         lds_meetings: [0; 2],
+        direct_views: Vec::new(),
     })
 }
 
@@ -1354,6 +1362,7 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        direct_views: l.direct_views,
     };
     Ok((shader, wave_size))
 }
