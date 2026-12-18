@@ -289,3 +289,21 @@ bounded error extraction and mock tests. Legend also rejects an unwritten status
 and [skuza-oss/vodka](https://github.com/skuza-oss/vodka) (GPL-3.0-or-later)
 identified invariant waterfall loops. Legend checks the packed keys,
 the bound and the sole escaping value without changing descriptor flags.
+
+## Native narrowing to half (`LARP_NATIVE_NARROW`)
+
+Narrowing an f32 result to f16 with the host's own conversion, after a probe
+on the device, follows larpcity/larp 0a7a86bd (PR #232, GPL-3.0-or-later).
+Legend takes only the narrowing: arithmetic stays in f32, and its probe
+compares all 2^32 inputs with the console's bits before the host's
+conversion is used. Off by default (`crates/larp-shader/src/emit/narrow16.rs`).
+
+## Direct constants (`LARP_SHADER_DIRECT`)
+
+Reading a compute program's constant views at fixed offsets through root
+constant buffers follows oplite/Larp-Lite (GPL-3.0-or-later,
+`emit/direct.rs`, `emit/lower/directreads.rs`), which credits
+larp-more-better (GPL-3.0). Legend writes it for its own translator: constant
+views only, compute programs only, and a verify mode that compares both reads
+on the card. Off by default (`crates/larp-shader/src/emit/direct.rs`,
+`crates/larp-gpu/src/direct.rs`).

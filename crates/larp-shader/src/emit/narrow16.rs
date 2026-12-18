@@ -1,6 +1,7 @@
+// Adapted after larpcity/larp 0a7a86bd (PR #232, GPL-3.0-or-later). See CREDITS.md.
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
-// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// Legend[FAC] source file with adapted parts. Reuse under GPL-3.0-or-later;
 // please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
 
 //! An f32 narrowed to the f16 bits of the console's 16-bit float results,
