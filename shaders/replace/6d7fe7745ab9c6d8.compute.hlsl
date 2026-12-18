@@ -10705,7 +10705,8 @@ void comp_main()
                                             uint tl_204_32 = _50.Load<uint>(((((_204 + 32u) >> 5u) << 2u) >> 2u) * 4 + 0);
                                             uint s_204_32 = min(tl_204_32, NULL_SLOT);
                                             ByteAddressBuffer h_srv_raw_204_32 = heap_srv_raw(s_204_32);
-                                            h_uav_raw_171_416.Store<uint>(shifted_by(sh_171_416, (_25855 >> 2u) * 4 + 0), asuint(asfloat(h_srv_raw_204_32.Load<uint>((((_25822 * 68u) + 24u) >> 2u) * 4 + 0))));
+                                            uint sh_204_32 = view_shifts.Load<uint>(min(s_204_32, 2097151u) * 4);
+                                            h_uav_raw_171_416.Store<uint>(shifted_by(sh_171_416, (_25855 >> 2u) * 4 + 0), asuint(asfloat(h_srv_raw_204_32.Load<uint>(shifted_by(sh_204_32, (((_25822 * 68u) + 24u) >> 2u) * 4 + 0)))));
                                             h_uav_raw_171_416.Store<uint>(shifted_by(sh_171_416, ((_25855 + 4u) >> 2u) * 4 + 0), asuint(cbv_row(cb_204_4128, cbo_204_4128, 48u)).z);
                                         }
                                     }

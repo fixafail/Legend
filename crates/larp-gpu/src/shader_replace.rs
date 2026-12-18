@@ -1710,6 +1710,70 @@ mod tests {
         assert_eq!(loads, 65);
     }
 
+    /// A raw view starts up to 12 bytes before the console's (`t253`), so every
+    /// access through one adds its own slot's shift: the calls on
+    /// `heap_srv_raw` and `heap_uav_raw`, and those on a variable made from
+    /// them. The files that name their views `heap_ByteAddressBuffer` add it
+    /// in statements of their own and are not read here.
+    #[test]
+    fn every_heap_raw_access_applies_its_own_slot_shift() {
+        /// `text` from after an opening parenthesis, cut at its closing one.
+        fn argument(text: &str) -> Option<(&str, &str)> {
+            let mut depth = 1;
+            for (i, c) in text.char_indices() {
+                depth += i32::from(c == '(') - i32::from(c == ')');
+                if depth == 0 {
+                    return Some((&text[..i], &text[i + 1..]));
+                }
+            }
+            None
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let (mut calls, mut unshifted) = (0, Vec::new());
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if !path.extension().is_some_and(|e| e == "hlsl" || e == "hlsli") {
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let source = std::fs::read_to_string(&path).unwrap();
+            let source: String = source.lines().flat_map(|l| [l.split("//").next().unwrap(), "\n"]).collect();
+            let line = |rest: &str| source[..source.len() - rest.len()].matches('\n').count() + 1;
+            for helper in ["heap_srv_raw", "heap_uav_raw"] {
+                for (at, _) in source.match_indices(helper) {
+                    let after = &source[at + helper.len()..];
+                    let Some(after) = after.strip_prefix('(').or_else(|| after.strip_prefix("_nu(")) else { continue };
+                    let (slot, rest) = argument(after).unwrap();
+                    if slot.starts_with("uint ") {
+                        continue; // the helper itself
+                    }
+                    let slot = slot.strip_prefix("NonUniformResourceIndex(").map_or(slot, |s| argument(s).unwrap().0);
+                    if let Some(call) = rest.strip_prefix('.') {
+                        calls += 1;
+                        let args = call.split_once('(').unwrap().1;
+                        if !args.starts_with(&format!("shifted({slot}, ")) {
+                            unshifted.push(format!("{name}:{} {slot}", line(after)));
+                        }
+                        continue;
+                    }
+                    // `ByteAddressBuffer h = heap_srv_raw(s_x);`, its shift in `sh_x`.
+                    let view = source[..at].trim_end().strip_suffix('=').expect("a call or a variable").trim_end();
+                    let view = view.rsplit(char::is_whitespace).next().unwrap();
+                    let shift = format!("shifted_by({}, ", slot.replacen("s_", "sh_", 1));
+                    for (at, dotted) in source.match_indices(&format!("{view}.")) {
+                        calls += 1;
+                        let args = source[at + dotted.len()..].split_once('(').unwrap().1;
+                        if !args.starts_with(&shift) {
+                            unshifted.push(format!("{name}:{} {slot}", line(args)));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(calls > 1000, "only {calls} raw accesses found");
+        assert!(unshifted.is_empty(), "{} raw accesses without their slot's shift:\n{}", unshifted.len(), unshifted.join("\n"));
+    }
+
     #[test]
     fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {
         use std::path::Path;
