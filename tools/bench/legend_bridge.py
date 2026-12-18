@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+# Provenance: LEGEND-FAC-ORIG-2026
+# Repository: https://github.com/fixafail/Legend
+# Community:  https://fluxer.fixafail.dev/
 # Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
 # please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
 

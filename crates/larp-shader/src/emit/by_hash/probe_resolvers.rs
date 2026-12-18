@@ -1,6 +1,12 @@
 // The entries of by_hash::PROBE_RESOLVERS are data only. Rule tag 19 keys
 // the matching resolver's kind and byte PC for each translated program.
 // SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Provenance: LEGEND-FAC-ORIG-2026
+// Repository: https://github.com/fixafail/Legend
+// Community:  https://fluxer.fixafail.dev/
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
 // CS_RaytracingResolve materials with the screen-probe branch, keyed by container.
 // Values are byte PCs of the ray extraction. All 340 sites load the list word
 // with buffer_load_format_x, unpack v3:v0 and later address (v0 << 7) + v3.
