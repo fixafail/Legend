@@ -610,6 +610,35 @@ pub fn native_narrow_probe(
     probe_words(device, &super::probe_dxil(), patience)
 }
 
+/// What a look at the probe's fence says.
+#[derive(Debug, PartialEq, Eq)]
+enum ProbeWait {
+    Done,
+    /// A removed device's fences all read `u64::MAX`: not a result.
+    Removed,
+    Late,
+    Again,
+}
+
+fn probe_wait(completed: u64, waited: std::time::Duration, patience: std::time::Duration) -> ProbeWait {
+    match completed {
+        u64::MAX => ProbeWait::Removed,
+        0 if waited > patience => ProbeWait::Late,
+        0 => ProbeWait::Again,
+        _ => ProbeWait::Done,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_removed_device_is_not_a_probe_result() {
+    let (none, patience) = (std::time::Duration::ZERO, std::time::Duration::from_millis(5));
+    assert_eq!(probe_wait(u64::MAX, none, patience), ProbeWait::Removed);
+    assert_eq!(probe_wait(1, patience * 2, patience), ProbeWait::Done);
+    assert_eq!(probe_wait(0, patience, patience), ProbeWait::Again);
+    assert_eq!(probe_wait(0, patience * 2, patience), ProbeWait::Late);
+}
+
 /// [`native_narrow_probe`] of the probe program `dxil`.
 pub(super) fn probe_words(
     device: &ID3D12Device,
@@ -707,19 +736,31 @@ pub(super) fn probe_words(
         }]);
         list.CopyBufferRegion(&back, 0, &words, 0, BYTES);
         list.Close().map_err(err)?;
-        queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
+        // Nothing may fail between the submission and the wait for it but the signal.
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
-        queue.Signal(&fence, 1).map_err(err)?;
+        let submitted = Some(list.cast().map_err(err)?);
+        queue.ExecuteCommandLists(&[submitted]);
         let start = std::time::Instant::now();
-        while fence.GetCompletedValue() < 1 {
-            if let Err(e) = device.GetDeviceRemovedReason() {
-                return Err(format!("device removed: {}", err(e)));
-            }
-            if start.elapsed() > patience {
-                std::mem::forget((root, pso, words, back, queue, allocator, list, fence));
-                return Err(format!("no result within {} ms", patience.as_millis()));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
+        let failed = match queue.Signal(&fence, 1) {
+            Err(e) => Some(format!("no signal after the probe: {}", err(e))),
+            Ok(()) => loop {
+                match probe_wait(fence.GetCompletedValue(), start.elapsed(), patience) {
+                    ProbeWait::Done => break None,
+                    ProbeWait::Removed => {
+                        let why = device.GetDeviceRemovedReason().err().map(err).unwrap_or_default();
+                        break Some(format!("device removed: {why}"));
+                    }
+                    ProbeWait::Late => {
+                        break Some(format!("no result within {} ms", patience.as_millis()));
+                    }
+                    ProbeWait::Again => std::thread::sleep(std::time::Duration::from_millis(1)),
+                }
+            },
+        };
+        if let Some(why) = failed {
+            // The GPU may still use them.
+            std::mem::forget((root, pso, words, back, queue, allocator, list, fence));
+            return Err(why);
         }
         let mut p = std::ptr::null_mut();
         let range = D3D12_RANGE { Begin: 0, End: BYTES as usize };
