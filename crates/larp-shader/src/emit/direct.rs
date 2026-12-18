@@ -11,7 +11,7 @@
 //!
 //! The host binds a view's root constant buffer only where that shows the bytes the raw view
 //! would give, and runs the ordinary translation everywhere else (`larp-gpu` `draw/direct.rs`).
-//! With `LARP_DIRECT_VERIFY=1` the variant reads both, uses the raw view's value and counts on
+//! With `LARP_SHADER_DIRECT=verify` the variant reads both, uses the raw view's value and counts on
 //! the card, in the root UAV `u0` of [`DIRECT_SPACE`], the dwords it compared and those that
 //! differ ([`CHECK_DIFFERENT`], [`CHECK_COMPARED`]).
 //!
@@ -80,10 +80,7 @@ pub fn mode() -> Mode {
 /// Runs `f` with translations on this thread in `mode` (the offline translator's
 /// `LARP_HOST_DIRECT`, and [`translate_direct`]).
 pub fn with_mode<R>(mode: Mode, f: impl FnOnce() -> R) -> R {
-    let was = MODE.replace(mode);
-    let r = f();
-    MODE.set(was);
-    r
+    crate::ir::with_set(&MODE, mode, f)
 }
 
 /// The direct variant of a compute program's translation: as [`super::translate`], with the

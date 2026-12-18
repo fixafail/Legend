@@ -1184,14 +1184,17 @@ thread_local! {
     static LIVE_QUADS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
+/// Whether [`without_live_quads`] does not hold on this thread.
+#[cfg(test)]
+pub(crate) fn live_quads_on() -> bool {
+    LIVE_QUADS.get()
+}
+
 /// `f` with a pixel program's killed lanes leaving at the kill on their own bit, as every
 /// lane-mask branch is taken ([`Atom::QuadLive`] not made): for a program whose form with
 /// them going on with their quad does not translate.
 pub fn without_live_quads<T>(f: impl FnOnce() -> T) -> T {
-    let was = LIVE_QUADS.replace(false);
-    let r = f();
-    LIVE_QUADS.set(was);
-    r
+    crate::ir::with_set(&LIVE_QUADS, false, f)
 }
 
 /// Builds the per-lane form of `program`.

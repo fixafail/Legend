@@ -1144,6 +1144,25 @@ thread_local! {
     static STILL_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Runs `f` with `cell` at `value` on this thread. What it held before is back when `f`
+/// returns or unwinds: a compile worker that catches a translator's panic goes on with the
+/// next program, which must not be translated in the mode of the one that failed (and its
+/// translation kept in the shader cache, whose key does not name these modes).
+pub(crate) fn with_set<T: Copy + 'static, R>(
+    cell: &'static std::thread::LocalKey<std::cell::Cell<T>>,
+    value: T,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore<T: Copy + 'static>(&'static std::thread::LocalKey<std::cell::Cell<T>>, T);
+    impl<T: Copy + 'static> Drop for Restore<T> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    let _restore = Restore(cell, cell.replace(value));
+    f()
+}
+
 /// Whether [`without_skips`] leaves out the cautious half of its stall guard (the skips kept
 /// in front of a region that reads lanes and has any loop): for a console wave64 compute
 /// program that the guard leaves at 64 lanes on a host of 32-lane waves, which refuses its
@@ -1156,11 +1175,10 @@ pub(crate) fn stall_guard_off() -> bool {
 /// Runs `f` with [`stall_guard_off`]; says whether the program was still left at 64 lanes
 /// ([`note_still_wide`]).
 pub(crate) fn without_stall_guard<R>(f: impl FnOnce() -> R) -> (R, bool) {
-    let before = STALL_GUARD_OFF.replace(true);
-    let wide = STILL_WIDE.replace(false);
-    let r = f();
-    STALL_GUARD_OFF.set(before);
-    (r, STILL_WIDE.replace(wide))
+    with_set(&STILL_WIDE, false, || {
+        let r = with_set(&STALL_GUARD_OFF, true, f);
+        (r, STILL_WIDE.get())
+    })
 }
 
 /// The program translated under [`without_stall_guard`] is left at 64 lanes all the same.
@@ -1174,29 +1192,12 @@ pub(crate) fn scalar_load_skips() -> bool {
 }
 
 pub(crate) fn with_scalar_load_skips<R>(f: impl FnOnce() -> R) -> R {
-    struct Reset {
-        gone: bool,
-        scalar_load_skips: bool,
-    }
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            GONE.set(self.gone);
-            SCALAR_LOAD_SKIPS.set(self.scalar_load_skips);
-        }
-    }
-    let _reset = Reset {
-        gone: GONE.replace(true),
-        scalar_load_skips: SCALAR_LOAD_SKIPS.replace(true),
-    };
-    f()
+    with_set(&GONE, true, || with_set(&SCALAR_LOAD_SKIPS, true, f))
 }
 
 /// Runs `f` with [`gone_on`] for the program being translated on this thread.
 pub(crate) fn with_gone<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let before = GONE.replace(on);
-    let r = f();
-    GONE.set(before);
-    r
+    with_set(&GONE, on, f)
 }
 
 /// The natural loops of a reducible graph: per header, the blocks of its loop (the header,
