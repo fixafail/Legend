@@ -39,6 +39,11 @@ const METALLIC_COLORS: [u32; 6] = [
     0xFF7B_7B7B,
 ];
 
+/// Runs through the scroller once, before the first status text, wherever the
+/// intro is open anyway (preview and cold start). Always English.
+const GREETING: &str =
+    "SPECIAL THANKS FOR SUPPORT TO MAYA1988 AND NEROTHEHERO  GREETINGS TO DUDE01 AND ENZO";
+
 /// Maps ASCII characters to the C64 charset screencode in `assets/intro/font.prg`.
 ///
 /// `font.prg` stores a circled group emblem at screencode 48 (`'0'`), so `'O'` (15)
@@ -243,7 +248,8 @@ impl C64Renderer {
             font,
             visible: [' '; 21],
             fields: Vec::new(),
-            current: Vec::new(),
+            // The text in flight: a status update only changes what follows it.
+            current: GREETING.chars().chain("  ".chars()).collect(),
             latest: String::new(),
             next_field: 0,
             cursor: 0,
@@ -888,6 +894,34 @@ mod tests {
         r.draw(81, "LEGEND");
         assert!(r.emitted >= emitted_before);
         assert_eq!(r.fields[0], "PHASE TWO");
+    }
+
+    #[test]
+    fn early_status_updates_do_not_cut_the_greeting() {
+        let mut r = C64Renderer::new().unwrap();
+        assert!(
+            GREETING.chars().all(|c| c == ' ' || r.font[screen_code(c)].iter().any(|&row| row != 0)),
+            "every character of the greeting needs a glyph"
+        );
+        let init = parse_prewarm_line("PREWARM_INIT").unwrap().scroller.unwrap();
+        let scan = parse_prewarm_line("PREWARM_SCAN 26084").unwrap().scroller.unwrap();
+        let mut shown = String::new();
+        for tick in 0..8 * (GREETING.len() as u64 + 60) {
+            r.message(match tick {
+                0..25 => "STARTING",
+                25..50 => init.as_str(),
+                _ => scan.as_str(),
+            });
+            let before = r.emitted;
+            r.draw(tick, "LEGEND");
+            for i in before..r.emitted {
+                shown.push(r.visible[i as usize % r.visible.len()]);
+            }
+        }
+        let status = shown.strip_prefix(GREETING).expect("the greeting runs first and whole");
+        // The newest status follows at once, from its start; the greeting runs once.
+        assert!(scan.starts_with(status[2..].split("  ").next().unwrap()), "got {status}");
+        assert!(status.starts_with("  ") && !status.contains("GREETINGS"));
     }
 
     #[test]
