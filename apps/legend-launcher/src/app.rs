@@ -54,7 +54,7 @@ use crate::settings_ini::{
     sanitize_for_stability, ultrawide_allowed, ultrawide_switch_resolution,
 };
 use crate::system_probe::{
-    GpuVendor, HardwareProbe, apply_nvidia_shader_heap_2048_elevated, clear_cache_dir_safely,
+    GpuVendor, HardwareProbe, HeapAction, apply_nvidia_shader_heap_2048_elevated, clear_cache_dir_safely,
     format_bytes, inspect_system, open_with_shell, run_zip_logs,
 };
 use crate::theme::{
@@ -150,7 +150,7 @@ pub struct LegendApp {
     settings_audit_dismissed: bool,
     cleanup_dialog: Option<SettingsCleanupDialog>,
     preset_help: Option<HardwarePreset>,
-    nv_heap_fix_declined: bool,
+    nv_heap_pending: bool,
 
     /// Set right before closing the egui window to hand off cleanly to `Legend-FAC.exe run ...`.
     pending_launch: Arc<Mutex<Option<LaunchPlan>>>,
@@ -254,7 +254,7 @@ impl LegendApp {
             settings_audit_dismissed: false,
             cleanup_dialog: None,
             preset_help: None,
-            nv_heap_fix_declined: false,
+            nv_heap_pending: false,
             pending_launch,
         };
 
@@ -312,7 +312,9 @@ impl LegendApp {
     }
 
     fn refresh_probe(&mut self) {
+        self.nv_heap_pending |= self.hw.needs_nvidia_shader_heap_fix();
         self.hw = inspect_system(&self.cfg, &self.gfx.pipeline_cache_dir);
+        self.nv_heap_pending = self.hw.heap_action(self.nv_heap_pending) != HeapAction::Ready;
         self.settings_audit = audit_settings_ini(&self.ini, &self.hw);
         self.opti = scan_optiscaler(
             &self.cfg.resolved_runtime_root(),
@@ -388,34 +390,57 @@ impl LegendApp {
     }
 
     fn apply_nv_heap_fix_now(&mut self) -> bool {
+        // A manual repair button can have a stale probe. Launch already refreshed on save.
+        self.refresh_probe();
+        self.check_nv_heap(Self::offer_nv_heap_repair, Self::refresh_probe)
+    }
+
+    fn offer_nv_heap_repair(&self) -> anyhow::Result<bool> {
+        let s = strings(self.lang);
         let Some(exe) = self.cfg.resolved_runtime_exe() else {
-            self.set_status("Could not locate Legend-FAC executable for nv-profile.", true);
-            return false;
+            anyhow::bail!("Legend-FAC.exe");
         };
-        match apply_nvidia_shader_heap_2048_elevated(&exe) {
-            Ok(true) => {
-                self.refresh_probe();
-                self.nv_heap_fix_declined = false;
-                self.set_status(
-                    "NVIDIA shader heap raised to 2048 MiB — protected against 0x887A0005 crashes.",
-                    false,
-                );
-                true
-            }
-            Ok(false) => {
-                self.nv_heap_fix_declined = true;
-                self.set_status(
-                    "NVIDIA shader heap UAC cancelled — still at 512 MiB default.",
-                    true,
-                );
-                false
-            }
-            Err(e) => {
-                self.nv_heap_fix_declined = true;
-                self.set_status(format!("NVIDIA shader heap update failed: {e:#}"), true);
-                false
-            }
+        let approved = rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title(s.heap_required)
+            .set_description(s.heap_prompt)
+            .set_buttons(rfd::MessageButtons::OkCancel)
+            .show();
+        if approved != rfd::MessageDialogResult::Ok {
+            return Ok(false);
         }
+        apply_nvidia_shader_heap_2048_elevated(&exe)
+    }
+
+    fn check_nv_heap(
+        &mut self,
+        repair: impl FnOnce(&Self) -> anyhow::Result<bool>,
+        refresh: impl FnOnce(&mut Self),
+    ) -> bool {
+        let s = strings(self.lang);
+        match self.hw.heap_action(self.nv_heap_pending) {
+            HeapAction::Ready => return true,
+            HeapAction::Block => {
+                self.set_status(s.heap_blocked, true);
+                return false;
+            }
+            HeapAction::Offer => {}
+        }
+        self.nv_heap_pending = true;
+        match repair(self) {
+            Ok(true) => {
+                // Read the effective setting again from the launcher process.
+                refresh(self);
+                if self.hw.verified_heap_repair() {
+                    self.set_status(s.heap_verified, false);
+                    return true;
+                }
+                self.set_status(s.heap_blocked, true);
+            }
+            Ok(false) => self.set_status(s.heap_cancelled, true),
+            Err(e) => self.set_status(format!("{} ({e:#})", s.heap_blocked), true),
+        }
+        false
     }
 
     fn trigger_update_check(&self, ctx: egui::Context) {
@@ -511,8 +536,8 @@ impl LegendApp {
         if !self.save_all() || self.hw.gpu_warning.is_some() {
             return;
         }
-        if self.hw.needs_nvidia_shader_heap_fix() && !self.nv_heap_fix_declined {
-            let _ = self.apply_nv_heap_fix_now();
+        if !self.check_nv_heap(Self::offer_nv_heap_repair, Self::refresh_probe) {
+            return;
         }
         match LaunchPlan::build(
             &self.cfg,
@@ -1186,7 +1211,7 @@ impl LegendApp {
                     "NV Heap",
                     &nv_lbl,
                     if needs_fix { LedStatus::Warn } else { LedStatus::Ok },
-                    Some("NVIDIA driver shader heap for Legend-FAC.exe (2048 MiB prevents 0x887A0005 crashes)"),
+                    Some("NVIDIA Shader Heap · Legend-FAC.exe"),
                 );
             }
             let warm = !should_show_cold_intro(&self.hw.cache, false);
@@ -1242,13 +1267,13 @@ impl LegendApp {
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 ui.label(
-                                    egui::RichText::new("NVIDIA Shader Heap: 512 MiB")
+                                    egui::RichText::new("NVIDIA Shader Heap")
                                         .size(12.5)
                                         .strong()
                                         .color(LED_WARN),
                                 );
                                 ui.label(
-                                    egui::RichText::new("Auto-raises to 2048 MiB on Launch (1x UAC).")
+                                    egui::RichText::new(s.heap_required)
                                         .size(11.0)
                                         .color(TEXT_SECONDARY),
                                 );
@@ -1381,7 +1406,7 @@ impl LegendApp {
                                 {
                                     "Warning · Clean settings.ini recommended"
                                 } else if self.hw.needs_nvidia_shader_heap_fix() {
-                                    "Protected · NVIDIA 2048 MiB Auto-Fix on Launch"
+                                    s.heap_required
                                 } else {
                                     "Protected · Auto VRAM & Safe Commit"
                                 },
@@ -2777,7 +2802,7 @@ impl LegendApp {
                         callout_banner(
                             ui,
                             LedStatus::Warn,
-                            "NVIDIA default 512 MiB shader heap can trigger 0x887A0005 crashes. Click below to raise to 2048 MiB once.",
+                            s.heap_required,
                         );
                         ui.add_space(6.0);
                         if orange_button(ui, s.sys_fix_nv_heap).clicked() {
@@ -3798,7 +3823,7 @@ mod layout_tests {
                 settings_audit_dismissed: false,
                 cleanup_dialog: None,
                 preset_help: None,
-                nv_heap_fix_declined: false,
+                nv_heap_pending: false,
                 pending_launch: Arc::new(Mutex::new(None)),
             }
         }
@@ -3880,6 +3905,31 @@ mod layout_tests {
             fsr_present: true,
             ..HardwareProbe::default()
         }
+    }
+
+    #[test]
+    fn heap_guard_stops_on_cancel_error_or_ineffective_repair_and_can_retry() {
+        let mut app = LegendApp::for_layout_test(
+            LauncherConfig::default(),
+            GraphicsSettings::default(),
+            nvidia_missing_dlls(16),
+            UiLang::De,
+        );
+        let unused = |_: &mut LegendApp| panic!("unexpected readback");
+        let no_prompt = |_: &LegendApp| panic!("unexpected repair");
+        assert!(!app.check_nv_heap(|_| Ok(false), unused));
+        assert!(app.status_is_error);
+        assert!(!app.check_nv_heap(|_| anyhow::bail!("test"), unused));
+        assert!(!app.check_nv_heap(|_| Ok(true), |_| {}));
+        assert!(!app.check_nv_heap(|_| Ok(true), |a| a.hw.nvidia_shader_heap_mb = None));
+        assert!(!app.check_nv_heap(no_prompt, unused));
+        app.hw.nvidia_shader_heap_mb = Some(None);
+        app.hw.nvidia_heap_can_install = false;
+        assert!(!app.check_nv_heap(no_prompt, unused));
+        app.hw.nvidia_heap_can_install = true;
+        assert!(app.check_nv_heap(|_| Ok(true), |a| a.hw.nvidia_shader_heap_mb = Some(Some(2048))));
+        assert!(!app.status_is_error);
+        assert!(app.check_nv_heap(no_prompt, unused));
     }
 
     fn worst_case_profiles() -> Vec<(&'static str, HardwareProbe)> {

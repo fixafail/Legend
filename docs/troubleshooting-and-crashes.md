@@ -8,7 +8,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 
 | Exit Code (Decimal) | Hex Code | Meaning | Primary Fix |
 |---|---|---|---|
-| **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Run `larp.exe nv-profile --mb 2048` (or `1024`) as Admin.<br>**AMD / Low VRAM:** Use `series-s.cmd`, lower `stream_budget`, delete `Larp\cache`. |
+| **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA** — [check the game host’s shader heap](setup-and-quickstart.md) after driver updates.<br>**AMD / Low VRAM:** Use `series-s.cmd`, lower `stream_budget`, delete `Larp\cache`. |
 | **`-2005270522`** | `0x887A0006` | `DXGI_ERROR_DEVICE_HUNG` | See section 2A. Include the removal reason and DRED output from `play.log` when reporting the hang. |
 | **`-1073741819`** | `0xC0000005` | Access violation | Check the unhandled exception in `crashes.log`. For `amdxc64.dll` during shader compilation on Windows Radeon, see section 2B. For `larp-image-…dll+0x56edab` reading `0xe` on Windows, see section 2F. |
 | **`-1073740791`** | `0xC0000409` | Abort | Check the last diagnostic in `play.log` or `crashes.log` first. If it says `(WaterTarget): no host copy of the texture; stopping`, follow section 2C. |
@@ -21,12 +21,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 ## 2. Detailed Fixes for Common Errors
 
 ### A. Device removed (`0x887A0005`) or device hung (`0x887A0006`)
-- **On NVIDIA GPUs:** Almost always caused by NVIDIA's default **512 MiB shader heap** filling up once ~2,200+ ray-tracing/compute pipelines are loaded right after the loading screen.
-  - **Fix:** Open **PowerShell as Administrator** and run one command:
-    ```powershell
-    & "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048
-    ```
-    *(Use `--mb 1024` on 8 GB cards.)* Verify it applied by running `& "C:\path\to\Larp\bin\larp.exe" nv-profile`.
+- On NVIDIA, check the heap setting for the executable in the affected run. A 512 MiB default can recur after a driver update. See [profile checks and repair](setup-and-quickstart.md). Device loss alone cannot establish the cause.
   - Make sure **Resizable BAR** is enabled in BIOS and Windows **Hardware-Accelerated GPU Scheduling (HAGS)** is on.
 - **NVIDIA, removal minutes into play with the shader heap already set:** the log line `no breadcrumbs (... 0x887A0004)` in older builds is *not* the reason (it only means device-removed data was off); the reason is the `0x887A0005` after it. To find which part of the layer goes with the removal, run one change at a time from a `cmd` window in the `Larp` folder, each until it crashes or clearly outlasts the usual time:
   1. Enable `LARP_D3D12_DRED=1` and confirm that `play.log` says `device-removed data on`. Attach that log, including the submission count, breadcrumbs and any fault address. If the breadcrumbs are `[]` and no address is reported, the cause is still unknown. On NVIDIA, include the shader heap size reported at startup.

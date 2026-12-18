@@ -104,6 +104,13 @@ impl CacheStats {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeapAction {
+    Ready,
+    Offer,
+    Block,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct HardwareProbe {
     pub gpu_name: String,
@@ -118,7 +125,7 @@ pub struct HardwareProbe {
     /// `None` = non-NVIDIA or NVAPI unavailable; `Some(None)` = NVIDIA default 512 MiB;
     /// `Some(Some(mb))` = configured NVIDIA DRS shader heap in MiB.
     pub nvidia_shader_heap_mb: Option<Option<u32>>,
-    /// True when `nv-profile --mb 2048` targets the running executable's effective DRS profile.
+    /// True when `nv-profile --mb 2048 --current-only` targets the running executable's effective DRS profile.
     pub nvidia_heap_can_install: bool,
     pub agility_sdk_version: Option<u32>,
     pub dlss_present: bool,
@@ -157,17 +164,34 @@ impl HardwareProbe {
         self.gpu_vendor == GpuVendor::Nvidia && classify_nvidia_arch(&self.gpu_name) == NvidiaArch::Blackwell
     }
 
-    /// True on Windows NVIDIA systems whose effective shader heap is still at the 512 MiB driver
-    /// default (which causes `0x887A0005` Device Removed once ~50,000+ pipelines accumulate).
+    /// A conflicting application profile prevents a safe write, not detection.
     pub fn needs_nvidia_shader_heap_fix(&self) -> bool {
-        if self.gpu_vendor != GpuVendor::Nvidia || !self.nvidia_heap_can_install {
-            return false;
+        self.gpu_vendor == GpuVendor::Nvidia && larp::small_nvidia_heap(self.nvidia_shader_heap_mb)
+    }
+
+    /// Keep a known risk latched across a cancelled repair or a transient NVAPI failure.
+    /// On a machine without NVAPI, an unknown first reading alone is not a diagnosis.
+    pub fn heap_action(&self, pending: bool) -> HeapAction {
+        if self.needs_nvidia_shader_heap_fix() {
+            if self.nvidia_heap_can_install {
+                HeapAction::Offer
+            } else {
+                HeapAction::Block
+            }
+        } else if pending && self.nvidia_shader_heap_mb.is_none()
+            && matches!(self.gpu_vendor, GpuVendor::Nvidia | GpuVendor::Unknown)
+        {
+            HeapAction::Block
+        } else {
+            HeapAction::Ready
         }
-        match self.nvidia_shader_heap_mb {
-            Some(None) => true,
-            Some(Some(mb)) => mb < 1024,
-            None => false,
-        }
+    }
+
+    pub fn verified_heap_repair(&self) -> bool {
+        self.gpu_vendor == GpuVendor::Nvidia
+            && self.gpu_warning.is_none()
+            && self.nvidia_heap_can_install
+            && matches!(self.nvidia_shader_heap_mb, Some(Some(mb)) if mb >= 2048)
     }
 
     /// Short human-readable label for the NVIDIA shader heap LED pill (only on NVIDIA GPUs).
@@ -176,9 +200,8 @@ impl HardwareProbe {
             return None;
         }
         match self.nvidia_shader_heap_mb {
-            Some(Some(mb)) if mb >= 1024 => Some(format!("{mb} MiB")),
-            Some(Some(mb)) => Some(format!("{mb} MiB (Auto-Fix)")),
-            Some(None) => Some("512 MiB (Auto-Fix)".to_owned()),
+            Some(Some(mb)) => Some(format!("{mb} MiB")),
+            Some(None) => Some("512 MiB".to_owned()),
             None => None,
         }
     }
@@ -214,7 +237,9 @@ pub fn inspect_system(cfg: &LauncherConfig, settings_pipeline_dir: &str) -> Hard
     let (monitor_width, monitor_height, monitor_hz) = detect_primary_monitor_mode();
     let runtime_root = cfg.resolved_runtime_root();
 
-    let (nvidia_shader_heap_mb, nvidia_heap_can_install) = if gpu_vendor == GpuVendor::Nvidia {
+    let (nvidia_shader_heap_mb, nvidia_heap_can_install) = if gpu_vendor == GpuVendor::Nvidia
+        && larp::native_nvidia_profiles()
+    {
         match larp::query_nvidia_shader_heap_mb() {
             Some((mb, can_install)) => (Some(mb), can_install),
             None => (None, false),
@@ -380,7 +405,7 @@ pub fn run_zip_logs(cfg: &LauncherConfig) -> Result<String> {
     Ok(summary.to_owned())
 }
 
-/// Sets the NVIDIA DRS shader heap for the running executable to 2048 MiB (`nv-profile --mb 2048`),
+/// Sets the NVIDIA DRS shader heap for the running executable to 2048 MiB (`nv-profile --mb 2048 --current-only`),
 /// trying directly first (succeeds silently if already elevated) and otherwise triggering a single
 /// clean Windows UAC elevation prompt (`ShellExecuteExW` with `"runas"`).
 ///
@@ -388,7 +413,7 @@ pub fn run_zip_logs(cfg: &LauncherConfig) -> Result<String> {
 #[cfg(windows)]
 pub fn apply_nvidia_shader_heap_2048_elevated(exe: &Path) -> Result<bool> {
     use std::os::windows::process::CommandExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, INFINITE, WaitForSingleObject,
     };
@@ -401,7 +426,7 @@ pub fn apply_nvidia_shader_heap_2048_elevated(exe: &Path) -> Result<bool> {
 
     // 1. Fast silent attempt (works immediately if already running elevated).
     if let Ok(status) = Command::new(exe)
-        .args(["nv-profile", "--mb", "2048"])
+        .args(["nv-profile", "--mb", "2048", "--current-only"])
         .creation_flags(CREATE_NO_WINDOW)
         .status()
         && status.success()
@@ -409,11 +434,11 @@ pub fn apply_nvidia_shader_heap_2048_elevated(exe: &Path) -> Result<bool> {
         return Ok(true);
     }
 
-    // 2. Single clean Windows UAC prompt for `Legend-FAC.exe nv-profile --mb 2048`.
+    // 2. Single clean Windows UAC prompt for `Legend-FAC.exe nv-profile --mb 2048 --current-only`.
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let verb = wide("runas");
     let file = wide(&exe.to_string_lossy());
-    let params = wide("nv-profile --mb 2048");
+    let params = wide("nv-profile --mb 2048 --current-only");
 
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
@@ -436,18 +461,21 @@ pub fn apply_nvidia_shader_heap_2048_elevated(exe: &Path) -> Result<bool> {
     if !info.hProcess.is_null() {
         // SAFETY: Valid process handle returned by `ShellExecuteExW` with `SEE_MASK_NOCLOSEPROCESS`.
         unsafe {
-            let _ = WaitForSingleObject(info.hProcess, INFINITE);
+            let waited = WaitForSingleObject(info.hProcess, INFINITE);
             let mut exit_code = 1u32;
             let got = GetExitCodeProcess(info.hProcess, &mut exit_code);
             let _ = CloseHandle(info.hProcess);
+            if waited != WAIT_OBJECT_0 {
+                bail!("Could not wait for NVIDIA profile repair");
+            }
             if got != 0 && exit_code == 0 {
                 return Ok(true);
             }
-            bail!("nv-profile --mb 2048 exited with code {exit_code}");
+            bail!("nv-profile --mb 2048 --current-only exited with code {exit_code}");
         }
     }
 
-    Ok(true)
+    bail!("Missing NVIDIA profile repair process handle")
 }
 
 #[cfg(not(windows))]
@@ -687,6 +715,56 @@ fn gpu_warning(detail: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heap_guard_rechecks_after_a_driver_reset_and_cancellation() {
+        let mut hw = HardwareProbe {
+            gpu_vendor: GpuVendor::Nvidia,
+            nvidia_shader_heap_mb: Some(Some(2048)),
+            nvidia_heap_can_install: true,
+            ..Default::default()
+        };
+        assert_eq!(hw.heap_action(false), HeapAction::Ready);
+        for small in [None, Some(512), Some(768)] {
+            hw.nvidia_shader_heap_mb = Some(small);
+            assert_eq!(hw.heap_action(false), HeapAction::Offer);
+            assert_eq!(hw.heap_action(true), HeapAction::Offer);
+            assert!(!hw.verified_heap_repair());
+        }
+        hw.nvidia_heap_can_install = false;
+        assert_eq!(hw.heap_action(true), HeapAction::Block);
+        hw.nvidia_shader_heap_mb = None;
+        assert_eq!(hw.heap_action(true), HeapAction::Block);
+        assert_eq!(hw.heap_action(false), HeapAction::Ready);
+        assert!(!hw.verified_heap_repair());
+        hw.nvidia_shader_heap_mb = Some(Some(2048));
+        assert!(!hw.verified_heap_repair());
+        hw.nvidia_heap_can_install = true;
+        assert!(hw.verified_heap_repair());
+        assert_eq!(hw.heap_action(true), HeapAction::Ready);
+        hw.gpu_warning = Some("adapter changed".into());
+        assert!(!hw.verified_heap_repair());
+    }
+
+    #[test]
+    fn heap_guard_respects_other_vendors_and_existing_supported_sizes() {
+        let mut hw = HardwareProbe {
+            nvidia_shader_heap_mb: Some(None),
+            nvidia_heap_can_install: true,
+            ..Default::default()
+        };
+        for vendor in [GpuVendor::Intel, GpuVendor::Amd, GpuVendor::Unknown] {
+            hw.gpu_vendor = vendor;
+            assert_eq!(hw.heap_action(false), HeapAction::Ready);
+            assert!(!hw.verified_heap_repair());
+        }
+        hw.gpu_vendor = GpuVendor::Nvidia;
+        for mb in [1024, 2048, 3072] {
+            hw.nvidia_shader_heap_mb = Some(Some(mb));
+            assert_eq!(hw.heap_action(false), HeapAction::Ready);
+            assert_eq!(hw.verified_heap_repair(), mb >= 2048);
+        }
+    }
 
     #[test]
     fn gpu_banner_preserves_each_failure_and_explains_hybrid_selection() {

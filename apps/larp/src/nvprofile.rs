@@ -459,6 +459,46 @@ pub fn query_own_heap_mb() -> Option<(Option<u32>, bool)> {
     Some((bytes.map(|b| b >> 20), same_profile))
 }
 
+/// Launcher repair is scoped to the real running executable. The regular manual
+/// --mb command also registers larp.exe, which may have a separate driver profile.
+pub fn install_current(mb: u32) -> Result<()> {
+    anyhow::ensure!(crate::native_nvidia_profiles(), "requires native Windows");
+    anyhow::ensure!(SIZES_MB.contains(&mb), "unsupported heap size");
+    let path = own_path()?;
+    let (_, bare) = path.rsplit_once('\\').context("missing executable basename")?;
+    let drs = Drs::open()?;
+    let (app, same) = effective_application(&path, |name| drs.application(name))?;
+    anyhow::ensure!(same, "ambiguous NVIDIA profile for {path}");
+    let target = match app {
+        Some(app) => {
+            let existing = drs.heap(app.profile)?;
+            if existing.is_some_and(|bytes| bytes >= bytes_of(mb)) {
+                return Ok(());
+            }
+            app.profile
+        }
+        None => {
+            let profile = match drs.find_profile(PROFILE)? {
+                Some(handle) => handle,
+                None => drs.create_profile(PROFILE)?,
+            };
+            drs.add_app(profile, bare)?;
+            profile
+        }
+    };
+    if drs.heap(target)?.is_none_or(|bytes| bytes < bytes_of(mb)) {
+        drs.set_heap(target, bytes_of(mb))?;
+    }
+    drs.save()?;
+    drop(drs);
+    // A successful SaveSettings alone is not proof of an effective setting.
+    anyhow::ensure!(
+        matches!(query_own_heap_mb(), Some((Some(actual), true)) if actual >= mb),
+        "NVIDIA profile readback failed for {path}"
+    );
+    Ok(())
+}
+
 pub fn install(mb: u32, exes: &[String]) -> Result<()> {
     if !SIZES_MB.contains(&mb) {
         bail!("--mb {mb}: use 1024 or 2048");

@@ -261,7 +261,7 @@ fn cpu_name() -> Option<String> {
 }
 
 #[cfg(windows)]
-fn system() -> System {
+pub(super) fn system() -> System {
     use std::ffi::{CStr, c_char};
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -322,7 +322,7 @@ fn system() -> System {
 }
 
 #[cfg(not(windows))]
-fn system() -> System {
+pub(super) fn system() -> System {
     System {
         cpu: cpu_name(),
         logical_processors: std::thread::available_parallelism().ok().map(std::num::NonZeroUsize::get),

@@ -45,21 +45,24 @@ Larp\
 ### Step 1 — Point Larp to your game folder
 Double-click **`configure.cmd`** inside your `Larp\` folder and select your unpacked game directory (the folder containing `game_scarlett_master.exe`). This writes `game-dir.txt`.
 
-### Step 2 — Apply the NVIDIA Shader Heap Fix (NVIDIA GPUs only)
-By default, NVIDIA's D3D12 driver limits the shader heap to **512 MiB**, which causes **`exit -2005270523` (`0x887A0005` Device Removed)** right after the loading screen.
+### Step 2 — Check the NVIDIA shader heap on Windows
 
-With LarpCity's `larp.exe`, you **do not** need NVIDIA Profile Inspector. Open **Windows PowerShell as Administrator** and run **one** line (replace the path with your actual `Larp\bin\larp.exe` path):
+A driver update can leave the game using the 512 MiB default again. A small heap is one possible contributor to device loss. On a native Windows NVIDIA adapter, Legend checks the effective driver profile at launch. If the driver reports the default or a setting below 1024 MiB, the launcher offers to set 2048 MiB. The change persists and affects all applications sharing that profile. Windows may ask for administrator permission.
 
-- **For 12 GB+ VRAM cards** (RTX 3060 12GB, 3080 12GB, 3090, 4070+, 5070+, 5080, 5090):
-  ```powershell
-  & "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048
-  ```
-- **For 8–10 GB VRAM cards** (RTX 3060 Ti, 3070, 3070 Ti, 3080 10GB, 4060, 4060 Ti 8GB):
-  ```powershell
-  & "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 1024
-  ```
+Cancelling, an ambiguous profile with a small heap or a failed verification keeps the launcher open. After repair, Legend reads the setting again before launching. A previously configured 1024 MiB heap remains supported. An unavailable first reading alone does not trigger a write or block launch.
 
-*(You can check the current setting anytime without admin rights using `& "C:\path\to\Larp\bin\larp.exe" nv-profile`.)*
+**Manual check** — run this from the installation directory. Use the actual game host executable, which may have its own profile even when both executables are in the same folder.
+
+```powershell
+.\Legend-FAC.exe nv-profile | Out-Host
+```
+
+**Manual repair** — use an administrator PowerShell. Direct `run --execute` stops on a known small NVIDIA heap without prompting or changing the profile. For the existing 8–10 GB option, use `--mb 1024` instead. For a standalone `larp.exe` installation, run both commands with `larp.exe`.
+
+```powershell
+.\Legend-FAC.exe nv-profile --mb 2048 --current-only | Out-Host
+.\Legend-FAC.exe nv-profile | Out-Host
+```
 
 ### Step 3 — Laptop / Dual-GPU Users: Dedicated GPU Selection
 Since **v1.1.8 (#852)**, `larp.exe` automatically prefers high-performance hardware D3D12 adapters that support Enhanced Barriers and skips integrated GPUs that lack it. If your laptop still routes `larp.exe` to an iGPU (e.g., `exit -1073740791` / `WaterTarget`), also set it manually:

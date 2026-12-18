@@ -38,6 +38,16 @@ pub use agility::{D3D12SDKPath, D3D12SDKVersion, choose as choose_agility};
 /// prewarm stamp check so shader pre-warming re-runs automatically after translator updates.
 pub const COMMIT_BUILT: &str = env!("LARP_COMMIT_BUILT");
 
+/// A known default/undersized DRS setting can cause device loss on shader-heavy routes.
+/// Keep the existing 1024 MiB option and distinguish an unreadable profile from a default.
+pub fn small_nvidia_heap(read: Option<Option<u32>>) -> bool {
+    read.is_some_and(|mb| mb.is_none_or(|value| value < 1024))
+}
+
+pub fn native_nvidia_profiles() -> bool {
+    cfg!(windows) && header::system().wine.is_none()
+}
+
 /// Silent read-only query of the running executable's NVIDIA DRS shader heap (in MiB).
 /// Returns `None` on non-NVIDIA GPUs or when NVAPI is unavailable, `Some((None, _))` when the
 /// driver's 512 MiB default applies, and `Some((Some(mb), same_profile))` when configured.
@@ -186,6 +196,9 @@ enum Command {
         /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
         #[arg(long, value_name = "MB")]
         mb: Option<u32>,
+        /// Repair only this executable's effective profile. Never include sibling applications.
+        #[arg(long, requires = "mb", conflicts_with_all = ["remove", "exes"])]
+        current_only: bool,
         /// Remove the "Larp (shader heap)" profile (requires Administrator).
         #[arg(long, conflicts_with_all = ["mb", "exes"])]
         remove: bool,
@@ -297,7 +310,18 @@ pub fn run_cli() -> Result<()> {
             let read = nvprofile::startup_heap(own);
             #[cfg(not(windows))]
             let read: Option<(Option<u32>, bool)> = None;
-            larp_hle::settings::shader_heap_is(read.map(|(mb, _)| mb));
+            let heap = read.map(|(mb, _)| mb);
+            // Direct "run --execute" bypasses the GUI (including the benchmark bridge).
+            // Do not write driver settings from the game. A hybrid PC may have NVAPI
+            // installed even when DXGI actually selects a different vendor.
+            if execute && small_nvidia_heap(heap) && native_nvidia_profiles()
+                && larp_gpu::adapter::preflight().is_ok_and(|gpu| gpu.vendor == 0x10de)
+            {
+                anyhow::bail!(
+                    "NVIDIA shader heap below 1024 MiB. Repair this executable in the launcher or run this same EXE as administrator with nv-profile --mb 2048 --current-only."
+                );
+            }
+            larp_hle::settings::shader_heap_is(heap);
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
@@ -323,10 +347,13 @@ pub fn run_cli() -> Result<()> {
         Command::ZipLogs => ziplogs::run(),
         Command::StartupReport { log } => startup_report::run(log),
         #[cfg(windows)]
-        Command::NvProfile { mb, remove, exes } => {
+        Command::NvProfile { mb, current_only, remove, exes } => {
             if remove {
                 nvprofile::remove()
             } else if let Some(mb) = mb {
+                if current_only {
+                    return nvprofile::install_current(mb);
+                }
                 let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
                 nvprofile::install(mb, &names)
             } else {
@@ -340,6 +367,26 @@ pub fn run_cli() -> Result<()> {
 mod tests {
     use super::{describe_game_dir, parse_budget_mb, title_profile_paths, Cli};
     use clap::Parser;
+
+    #[test]
+    fn only_a_known_default_or_small_heap_requires_repair() {
+        for reading in [Some(None), Some(Some(0)), Some(Some(512)), Some(Some(1023))] {
+            assert!(super::small_nvidia_heap(reading));
+        }
+        for reading in [None, Some(Some(1024)), Some(Some(2048)), Some(Some(4096))] {
+            assert!(!super::small_nvidia_heap(reading));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scoped_heap_repair_cannot_change_other_exe_names_or_remove_a_profile() {
+        let parse = |args: &[&str]| Cli::try_parse_from(["larp", "nv-profile", "--current-only"].into_iter().chain(args.iter().copied()));
+        assert!(parse(&["--mb", "2048"]).is_ok());
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--mb", "2048", "--exe", "other.exe"]).is_err());
+        assert!(parse(&["--remove"]).is_err());
+    }
 
     #[test]
     fn budget_parser_accepts_positive_values_without_shift_overflow() {
