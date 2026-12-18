@@ -72,8 +72,12 @@ pub(crate) struct Pending {
     /// per pipeline, not forever (#335).
     dropped_once: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
-    /// made with its graphics state.
+    /// made with its graphics state; or, with [`Pending::direct`], the
+    /// compute pipeline whose direct variant this is.
     base: Option<Arc<Pending>>,
+    /// The direct variant of `base`'s compute pipeline ([`Pending::direct_of`],
+    /// `crate::direct`): queued by its dispatches and never waited for.
+    direct: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -108,6 +112,7 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: None,
+            direct: false,
         }
     }
 
@@ -129,7 +134,35 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: Some(base.clone()),
+            direct: false,
         }
+    }
+
+    /// What the direct variant of `base`'s compute pipeline is made from
+    /// (`super::direct_pipeline`): the same program, translated to read its
+    /// direct views through root constant buffers, and a key of its own.
+    pub(crate) fn direct_of(base: &Arc<Pending>) -> Pending {
+        Pending {
+            shaders: base.shaders.clone(),
+            graphics: None,
+            queue_state: AtomicU8::new(NOT_QUEUED),
+            maker: AtomicU32::new(0),
+            made: OnceLock::new(),
+            key: direct_key(&base.key),
+            asked: AtomicU64::new(u64::MAX),
+            warmed: AtomicBool::new(false),
+            world: AtomicBool::new(false),
+            #[cfg(feature = "diagnostics")]
+            dropped: Mutex::new(None),
+            dropped_once: AtomicBool::new(false),
+            base: Some(base.clone()),
+            direct: true,
+        }
+    }
+
+    /// Whether it is a quad mask variant ([`Pending::quad_of`]).
+    fn quad(&self) -> bool {
+        self.base.is_some() && !self.direct
     }
 
     /// What identifies it across runs ([`key_of`]).
@@ -168,6 +201,7 @@ impl Pending {
         }
         let host = || match &self.base {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+            Some(_) if self.direct => HostPipeline::new_direct(&self.shaders),
             Some(base) => {
                 let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
                 if let Some(p) = &made {
@@ -199,7 +233,7 @@ impl Pending {
         // held; released there, each was made again at its first draw, and
         // drawn whole with its base pipeline until then ([`ready`]), which
         // shows (dithered clouds flickering).
-        let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), commit_low);
+        let keep_quad = !compute && keeps_quad_variant(self.quad(), commit_low);
         // One the title created during its world's load (`LARP_KEEP_WORLD_LOAD`)
         // is made and kept too, as if a draw had asked for it, under the same
         // commit guard as the drawn ones and the quad mask variants.
@@ -231,8 +265,11 @@ impl Pending {
                     }
                     _ => true,
                 };
-                if made.is_some() || passed {
-                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                // A direct variant is never warmed from the manifest: it is
+                // made only for dispatches that ask for it.
+                let run_own = super::samplers::take_run_own();
+                if (made.is_some() || passed) && !self.direct {
+                    super::manifest::note(&self.key, name, run_own);
                 } else if !checked {
                     super::manifest::forget(&self.key);
                 }
@@ -244,7 +281,10 @@ impl Pending {
                 let made = host();
                 if made.is_some() {
                     let name = super::blobs::take_last_name();
-                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                    let run_own = super::samplers::take_run_own();
+                    if !self.direct {
+                        super::manifest::note(&self.key, name, run_own);
+                    }
                 }
                 made
             },
@@ -272,8 +312,12 @@ impl Pending {
             if world && keep_finished && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
             }
-            let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
-            kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            if self.direct {
+                crate::direct::made(made.is_some());
+            } else {
+                let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
+                kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            }
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
@@ -316,18 +360,20 @@ impl Pending {
     }
 
     /// Whether it is a compute pipeline.
-    fn computes(&self) -> bool {
+    pub(crate) fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
     }
 
     /// What the host driver compiles for it, one key per shader ([`Queue::pop_limited`]):
     /// the shared container (never freed), and the low bit for a quad mask
-    /// variant's pixel stage, which is a program of its own.
+    /// variant's pixel stage or a direct variant's compute stage, each a
+    /// program of its own.
     fn stage_keys(&self) -> impl Iterator<Item = usize> + '_ {
-        let quad = self.base.is_some();
-        self.shaders
-            .iter()
-            .map(move |s| Arc::as_ptr(s) as usize | usize::from(quad && s.stage == "pixel"))
+        let quad = self.quad();
+        let direct = self.direct;
+        self.shaders.iter().map(move |s| {
+            Arc::as_ptr(s) as usize | usize::from((quad && s.stage == "pixel") || (direct && s.stage == "compute"))
+        })
     }
 
 
@@ -1013,7 +1059,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     {
-        if let Some(base) = &p.base {
+        if let Some(base) = p.base.as_ref().filter(|_| p.quad()) {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
         }
@@ -1033,7 +1079,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
         match budgeted_wait(
             p.lasting(),
-            p.base.is_some(),
+            p.quad(),
             p.dropped_once.load(Ordering::Relaxed),
             pipeline_wait_budget(),
             quad_variant_waits(),
@@ -1066,6 +1112,24 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// The direct variant's host pipeline ([`Pending::direct_of`]) if it is made;
+/// queued behind what draws and dispatches ask for on first use, and never
+/// waited for: until it is made, or without pipeline workers, its
+/// dispatches run the compute pipeline it is the variant of.
+pub(crate) fn ready_direct(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if let Some(made) = p.made.get() {
+        return made.as_ref();
+    }
+    if p.asked.load(Ordering::Relaxed) == u64::MAX {
+        let frame = crate::frame::current();
+        let _ = p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    if workers() {
+        start(p, QUEUED);
+    }
+    None
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1339,7 +1403,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                 nth,
                 frame,
                 pso = %p.key(),
-                quad = p.base.is_some(),
+                quad = p.quad(),
                 base_pso = p.base.as_ref().map(|base| base.key()),
                 created_in_play = from_blob.n + compiled.n,
                 created_in_play_from_blob = from_blob.n,
@@ -1694,6 +1758,11 @@ fn until_made(p: &Pending, left: Duration) {
 /// The key of the quad mask variant of the pipeline with `key`.
 fn quad_key(key: &str) -> String {
     blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
+}
+
+/// The key of the direct variant of the compute pipeline with `key`.
+fn direct_key(key: &str) -> String {
+    blake3::hash(format!("{key} direct").as_bytes()).to_hex()[..32].to_owned()
 }
 
 /// Title pipelines by key: the title's creation of one the list named
@@ -3735,6 +3804,7 @@ mod tests {
             cull: false,
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            direct: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
     }
@@ -3835,7 +3905,27 @@ mod tests {
             cull: false,
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            direct: OnceLock::new(),
         })
+    }
+
+    #[test]
+    fn a_direct_variant_is_no_quad_variant_and_its_program_is_its_own() {
+        let base = pending("compute", "c1");
+        let direct = Pending::direct_of(&base);
+        assert!(direct.direct && !direct.quad() && direct.computes());
+        assert_ne!(direct.key(), base.key());
+        assert_ne!(direct.key(), quad_key(base.key()));
+        assert_eq!(direct.key(), direct_key(base.key()));
+        // The driver compiles the direct translation apart from the program's own.
+        let own: Vec<usize> = base.stage_keys().collect();
+        let variant: Vec<usize> = direct.stage_keys().collect();
+        assert_eq!(variant, own.iter().map(|k| k | 1).collect::<Vec<_>>());
+        assert!(own.iter().all(|k| k & 1 == 0));
+        let graphics = Arc::new(Pending::new(vec![shader("vertex", "v1"), shader("pixel", "p1")], None));
+        let quad = Pending::quad_of(&graphics);
+        assert!(quad.quad() && !quad.direct);
+        assert!(!graphics.quad() && !base.quad());
     }
 
     /// What worker `worker` pops, by its shaders' names.

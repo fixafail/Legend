@@ -582,6 +582,11 @@ pub(crate) struct State {
     /// True only right after [`State::clear_for_recycle`], so [`State::reset`]
     /// on an untouched spare state can skip a redundant [`State::clear`].
     recycled_clean: bool,
+    /// Direct constants (`crate::direct`): the raw views of constants this
+    /// list made at its single slots, by title heap and slot, as the slots
+    /// show them now; a slot handed out again is forgotten here first
+    /// ([`State::single_with`]).
+    direct_slots: crate::host::FastMap<(usize, u32), crate::direct::Slot>,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -1009,6 +1014,7 @@ impl State {
         self.own_table_cache.clear();
         self.own_table_entries.clear();
         self.own_table_scope = (0, 0, 0, 0);
+        self.direct_slots.clear();
         self.tables_gone = true;
     }
 }
@@ -2956,6 +2962,7 @@ impl State {
             input_index,
             input_copies,
             recycled_clean,
+            direct_slots,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -3041,6 +3048,7 @@ impl State {
         *input_index = None;
         input_copies.reuse();
         *recycled_clean = false;
+        direct_slots.reuse();
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -4021,8 +4029,11 @@ impl State {
         });
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
+        // One with direct constants is set after the bind, or its direct
+        // variant is ([`State::direct`]).
         let pso_raw = p.pso.as_raw() as usize;
-        if self.host_pipeline != pso_raw {
+        let later = compute && p.stages.first().is_some_and(|s| s.direct.is_some());
+        if self.host_pipeline != pso_raw && !later {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = pso_raw;
@@ -4942,6 +4953,7 @@ impl State {
             note_dropped();
             return;
         }
+        self.direct(list, p, true);
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
@@ -4979,6 +4991,123 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Direct constants (`crate::direct`), after the bind of compute
+    /// pipeline `p`, if its stage has them: with `allowed` and the bytes of
+    /// each of its direct views shown where the list word of the view's
+    /// entry names them ([`State::direct_places`]), the views' root constant
+    /// buffers there and the direct variant set; else the parameters given
+    /// bytes that read zeros, which the pipeline's own program does not read,
+    /// and the pipeline set. (Indirect dispatches run the pipeline: what
+    /// their records bind is the pipeline's root signature's either way, but
+    /// they are left to a later step.)
+    fn direct(&mut self, list: &HostList, p: &HostPipeline, allowed: bool) {
+        use crate::direct::Kind;
+        let Some(d) = p.stages.first().and_then(|s| s.direct.as_ref()) else { return };
+        let mut at = [(0u64, Kind::Zeros); larp_shader::emit::direct::MOST_VIEWS];
+        let chosen = if allowed { self.direct_places(p, d, &mut at) } else { Err(None) };
+        let zeros = crate::shadow::zeros();
+        let (run, given) = match chosen {
+            Ok(v) => (v, true),
+            Err(why) => {
+                if let Some(why) = why {
+                    crate::direct::refused(why);
+                }
+                (p, false)
+            }
+        };
+        if !given && zeros.is_none() {
+            // (The pipeline's own program reads none of the parameters left unset.)
+            once!("direct constants: no buffer of zeros, the parameters of direct views are left unset");
+        }
+        for k in 0..d.views.len() {
+            let gpu = if given { Some(at[k].0) } else { zeros };
+            if let Some(gpu) = gpu {
+                // SAFETY: an open list with the root signature set; the bytes live until the
+                // list has run (`crate::direct`: lifetime).
+                unsafe { self.sent.set(list, true, d.first + k as u32, Arg::Cbv, gpu) };
+            }
+        }
+        if let Some(param) = d.check
+            && let Some(gpu) = crate::direct::check_gpu().or(zeros)
+        {
+            // SAFETY: as above; the counter lives as long as the process.
+            unsafe { self.sent.set(list, true, param, Arg::Uav, gpu) };
+        }
+        let pso_raw = run.pso.as_raw() as usize;
+        if self.host_pipeline != pso_raw {
+            // SAFETY: an open list and a live pipeline.
+            unsafe { list.cmd().SetPipelineState(&run.pso) };
+            self.host_pipeline = pso_raw;
+        }
+        if given {
+            if self.kept_pipelines.insert((pso_raw, run.root.as_raw() as usize)) {
+                list.use_and_keep_pipeline(&run.pso, &run.root, &run.name);
+            }
+            crate::direct::given(at[..d.views.len()].iter().map(|a| a.1));
+        }
+    }
+
+    /// The direct variant of the bound compute pipeline `p`, made with `p`'s
+    /// root signature, and in `at` where each of the direct views `d` of its
+    /// stage is to be bound: the bytes the list word of the view's entry, as
+    /// this bind left it, names (`crate::direct::place_of`); 256 bytes later
+    /// with `LARP_DIRECT_VERIFY_WRONG`. Why not, else.
+    fn direct_places(
+        &self,
+        p: &HostPipeline,
+        d: &crate::pipeline::host::StageDirect,
+        at: &mut [(u64, crate::direct::Kind)],
+    ) -> Result<&'static HostPipeline, Option<crate::direct::Why>> {
+        use crate::direct::Why;
+        let v = crate::pipeline::direct_pipeline(self.pipeline as This).ok_or(Why::NotMade)?;
+        if v.root.as_raw() != p.root.as_raw() {
+            return Err(Some(Why::OtherRoot));
+        }
+        let heap = match self.heaps[0] {
+            0 => return Err(Some(Why::NoWord)),
+            h => crate::descriptor::heap(h as This),
+        };
+        let host = heap.host().ok_or(Why::NoWord)?;
+        let heap_key = std::ptr::from_ref(heap) as usize;
+        // The heap view: a raw view of the fed heap's card buffer from its first byte.
+        let heap_view = host.heap_view_range().and_then(|(start, end)| {
+            let (gpu, from) = crate::direct::card_buffer_at()?;
+            (from == start).then_some((gpu, end - start))
+        });
+        let zeros = crate::shadow::zeros().map(|gpu| (gpu, crate::shadow::NULL_PAGE));
+        let shift = if crate::direct::wrong() { 256 } else { 0 };
+        for (k, view) in d.views.iter().enumerate() {
+            let word = self.direct_word(view).ok_or(Why::NoWord)?;
+            let slots = &self.direct_slots;
+            let (gpu, kind) = crate::direct::place_of(
+                word,
+                view.end + shift,
+                heap_view,
+                host.title_null(),
+                |w| slots.get(&(heap_key, w)).copied(),
+                zeros,
+            )?;
+            at[k] = (gpu + u64::from(shift), kind);
+        }
+        Ok(v)
+    }
+
+    /// The word of the list this bind gave the compute stage's table at
+    /// `view`'s slot, at the view's entry; none if the bind gave that slot no
+    /// list (the stage's user data then names no list of this bind's).
+    fn direct_word(&self, view: &larp_shader::emit::DirectView) -> Option<u32> {
+        if !self.scratch.made.iter().any(|m| m.0 == view.slot && m.1 != u32::MAX) {
+            return None;
+        }
+        let placed = self.scratch.starts.iter().find(|p| p.slot == view.slot)?;
+        let k = view.entry() as usize;
+        match placed.source {
+            Source::Table(at) => self.built_ref(true, at).words.get(k).copied(),
+            Source::Own(start) => self.scratch.words.get(start..start + placed.len)?.get(k).copied(),
+            Source::Cached(idx) => self.own_table_entries.get(idx)?.words.get(k).copied(),
+        }
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -7161,8 +7290,14 @@ impl State {
                     let index = self.single(heap_key, host)?;
                     // (With the room a constant buffer view of them had:
                     // each source holds them on 256 bytes.)
-                    host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256))
+                    let len = u64::from(size).next_multiple_of(256);
+                    host.raw_at(index, &buffer, offset, len)
                         .unwrap_or_else(|hr| crate::host::fail(format_args!("required table SRV refused: {hr:?}")));
+                    if crate::direct::on() {
+                        // SAFETY: a live buffer. (The raw view begins on 4 bytes.)
+                        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + offset / 4 * 4;
+                        self.direct_slots.insert((heap_key, index), crate::direct::Slot { gpu, len });
+                    }
                     count(constant_kind);
                     count(constant_made_kind);
                     constants(index)
@@ -7312,6 +7447,9 @@ impl State {
         }
         let index = self.single(heap_key, host)?;
         host.null_raw_at(index);
+        if crate::direct::on() {
+            self.direct_slots.insert((heap_key, index), crate::direct::Slot { gpu: 0, len: 0 });
+        }
         self.list_views.insert((heap_key, 0), ListView { slot: index, base: 0, width: 0 });
         Some(index)
     }
@@ -7323,7 +7461,16 @@ impl State {
         self.single_with(heap_key, |n| host.dynamic(n))
     }
 
-    fn single_with(&mut self, heap_key: usize, mut alloc: impl FnMut(u32) -> Option<u32>) -> Option<u32> {
+    fn single_with(&mut self, heap_key: usize, alloc: impl FnMut(u32) -> Option<u32>) -> Option<u32> {
+        let index = self.single_taken(heap_key, alloc)?;
+        // What it showed is no longer what it shows (`crate::direct`).
+        if !self.direct_slots.is_empty() {
+            self.direct_slots.remove(&(heap_key, index));
+        }
+        Some(index)
+    }
+
+    fn single_taken(&mut self, heap_key: usize, mut alloc: impl FnMut(u32) -> Option<u32>) -> Option<u32> {
         if self.singles.0 != heap_key {
             self.singles.0 = heap_key;
             self.singles.1.clear();
@@ -7969,7 +8116,11 @@ impl State {
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED).is_some(),
             MESH => self.prepare_for(list, false, true).is_some(),
-            DISPATCH => self.bind(list, p, true),
+            // (Indirect dispatches run the pipeline itself: `State::direct`.)
+            DISPATCH => self.bind(list, p, true) && {
+                self.direct(list, p, false);
+                true
+            },
             _ => false,
         };
         if !ran {

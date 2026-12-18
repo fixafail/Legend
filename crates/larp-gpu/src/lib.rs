@@ -87,6 +87,7 @@ mod copystat;
 #[cfg(feature = "diagnostics")]
 pub use copystat::Counting;
 pub mod descriptor;
+mod direct;
 pub mod device;
 mod draw;
 mod perf_flags;

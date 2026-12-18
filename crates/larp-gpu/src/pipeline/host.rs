@@ -440,6 +440,17 @@ pub(crate) struct Stage {
     pub(crate) quad: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
+    /// The root constant buffers of its direct constants (`crate::direct`), with the switch on.
+    pub(crate) direct: Option<StageDirect>,
+}
+
+/// A compute stage's direct constants (`crate::direct`): the root parameters of their root
+/// constant buffers (view `k` at `first + k`, `b<k>` in `larp_shader::emit::DIRECT_SPACE`), the
+/// views, and the verify counter's root parameter (`u0` there) with `verify`.
+pub(crate) struct StageDirect {
+    pub(crate) first: u32,
+    pub(crate) views: Vec<larp_shader::emit::DirectView>,
+    pub(crate) check: Option<u32>,
 }
 
 /// What a bind of a stage reads of its program alone, laid out once when
@@ -690,7 +701,16 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
-        Self::build(shaders, g, quad, true)
+        Self::build(shaders, g, quad, true, false)
+    }
+
+    /// The direct variant of a compute pipeline (`super::direct_pipeline`): its program's direct
+    /// translation (`Shader::direct_translated`) with the root signature and bind plan of the
+    /// ordinary one, its direct constants' root parameters included (`crate::direct`).
+    pub(crate) fn new_direct(shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
+        let made = Self::build(shaders, None, false, true, true)?;
+        made.stages.first().and_then(|s| s.direct.as_ref())?;
+        Some(made)
     }
 
     fn build(
@@ -698,6 +718,7 @@ impl HostPipeline {
         g: Option<&GraphicsState>,
         quad: bool,
         allow_fixed: bool,
+        direct: bool,
     ) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
@@ -721,6 +742,9 @@ impl HostPipeline {
         let mesh = find("mesh");
         if quad && compute.is_some() {
             return refuse("a quad mask variant of a compute pipeline", shaders);
+        }
+        if direct && (compute.is_none() || !crate::direct::on()) {
+            return refuse("a direct variant of a graphics pipeline or with the switch off", shaders);
         }
         // The variant's pixel stage where the pipeline has none.
         let quad_stage = match (quad, find("pixel"), mesh.or(find("vertex"))) {
@@ -749,6 +773,14 @@ impl HostPipeline {
         }
         for &(s, _, quad) in &stages {
             translation(s, quad)?;
+        }
+        // The code: the direct variant's program is its direct translation; everything else
+        // (the root signature, the bind plan) is the ordinary translation's.
+        fn code_translation(s: &Shader, quad: bool, direct: bool) -> Option<&Translated> {
+            if direct { s.direct_translated() } else { translation(s, quad) }
+        }
+        if direct {
+            stages.iter().try_for_each(|&(s, _, _)| code_translation(s, false, true).map(|_| ()))?;
         }
         let host = host()?;
         // The adapter does not change for the process: ask DXGI once, not
@@ -791,6 +823,7 @@ impl HostPipeline {
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                 quad,
                 plan: Plan::of(translated),
+                direct: None,
             };
             if allow_fixed && compute.is_some() && host.is_discrete_nvidia() && !crate::host::on_wine() {
                 stage.plan.fixed_list = FixedList::prove(shader, translated, &stage.plan.tables);
@@ -880,6 +913,40 @@ impl HostPipeline {
                     });
                 }
             }
+            // Direct constants (`crate::direct`): a root constant buffer per view, and the verify
+            // counter, after the program's own parameters; in the ordinary pipeline too, which
+            // shares the root signature with the direct variant's.
+            if compute.is_some() && crate::direct::on() && !translated.replaced && !t.direct_views.is_empty()
+                && !crate::direct::left_out(&shader.hash)
+            {
+                let verify = crate::direct::mode() == crate::direct::Mode::Verify;
+                let more = 2 * t.direct_views.len() as u32 + 2 * u32::from(verify);
+                // (A root signature holds at most 64 dwords.)
+                if root_cost(&params).0 + more <= 64 {
+                    let first = params.len() as u32;
+                    let descriptor = |kind, register| D3D12_ROOT_PARAMETER1 {
+                        ParameterType: kind,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                ShaderRegister: register,
+                                RegisterSpace: larp_shader::emit::DIRECT_SPACE,
+                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                            },
+                        },
+                        ShaderVisibility: visibility,
+                    };
+                    for k in 0..t.direct_views.len() as u32 {
+                        params.push(descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV, k));
+                    }
+                    let check = verify.then(|| {
+                        params.push(descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0));
+                        params.len() as u32 - 1
+                    });
+                    stage.direct = Some(StageDirect { first, views: t.direct_views.clone(), check });
+                } else {
+                    crate::direct::refused(crate::direct::Why::NoRoom);
+                }
+            }
             places.extend(super::samplers::places(&host.device, &t.static_samplers));
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
@@ -913,7 +980,7 @@ impl HostPipeline {
             Ok(root) => root,
             Err(e) if bound.iter().any(|s| s.plan.fixed_list.is_some()) => {
                 tracing::warn!(error = %e, ?shaders, "fixed list signature refused, retrying bounded table");
-                return Self::build(shaders, g, quad, false);
+                return Self::build(shaders, g, quad, false, direct);
             }
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
@@ -923,7 +990,7 @@ impl HostPipeline {
         // Only names the cached blobs from here on.
         root_blob.extend(places);
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
+            stages.get(i).and_then(|&(s, _, quad)| code_translation(s, quad, direct)).map_or(
                 D3D12_SHADER_BYTECODE::default(),
                 |t| D3D12_SHADER_BYTECODE {
                     pShaderBytecode: t.host.dxil.as_ptr().cast(),
@@ -933,7 +1000,7 @@ impl HostPipeline {
         };
         // The same code as bytes for the pipeline's name on disk, borrowed
         // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)));
+        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| code_translation(s, quad, direct)));
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -959,7 +1026,7 @@ impl HostPipeline {
                 Err(e) if bound[0].plan.fixed_list.is_some() => {
                     tracing::warn!(error = %e, ?shaders, "fixed list pipeline refused, retrying bounded table");
                     // Rebuild the signature, blob key and bind plan together.
-                    return Self::build(shaders, g, quad, false);
+                    return Self::build(shaders, g, quad, false, direct);
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");

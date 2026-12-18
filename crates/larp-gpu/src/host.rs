@@ -17555,6 +17555,7 @@ impl Meter {
             crate::reflex::line();
             crate::cardzones::report();
             window_peaks_line(peaks_us, prep_sub_peaks_us, extra_peaks_us, catchup_pairs);
+            crate::direct::report();
             let (oversize, private, refits) = crate::rt::placement_totals();
             tracing::info!(
                 "  integrity: view_unheld_total={} rt_build_clamped_total={} owned_no_upload_total={} \

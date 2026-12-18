@@ -876,7 +876,15 @@ impl Read {
     /// COMPUTE_SHADING, AccessAfter INDIRECT_ARGUMENT gets SHADER_RESOURCE.
     /// (vkd3d-proton's mapping of the two has both already; D3D12 does not
     /// promise it.)
+    /// With direct constants on (`crate::direct`), the kept entries that let
+    /// compute shaders read or write after them let them read constants too
+    /// (`crate::direct::constants_too`): the direct variants read through
+    /// root constant buffers what the title's barriers make visible to its
+    /// views (the specification: an access made visible to one access type
+    /// is not therefore visible to another). Kept entries are global
+    /// barriers, which name no layout; texture entries are left as they are.
     fn widen(&mut self) {
+        let direct = crate::direct::on();
         for g in &mut self.kept {
             let before = *g;
             if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
@@ -886,6 +894,13 @@ impl Read {
                 g.access[1] |= ACCESS_SHADER_RESOURCE;
             }
             self.widened += u32::from(*g != before);
+            if direct {
+                let access = crate::direct::constants_too(g.sync[1], g.access[1]);
+                if access != g.access[1] {
+                    crate::direct::WIDENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    g.access[1] = access;
+                }
+            }
         }
     }
 

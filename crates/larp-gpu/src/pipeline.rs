@@ -67,6 +67,8 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// A compute program's direct variant ([`Shader::direct_translated`]).
+    direct: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -116,6 +118,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 cull: cullfirst::classify(stage, bytes),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                direct: OnceLock::new(),
             })
         })
         .clone()
@@ -323,6 +326,49 @@ impl Shader {
     }
 }
 
+impl Shader {
+    /// A compute program's direct variant (`crate::direct`), made on first use: its translation
+    /// that reads the constant views of `HostShader::direct_views` through root constant
+    /// buffers (with `verify`, both ways). None with the switch off, for other stages, for a
+    /// program with no such view, a replacement's code or one left out
+    /// (`crate::direct::left_out`), and for one whose variant does not translate or notes other
+    /// views than its translation: its dispatches run the translation.
+    pub(crate) fn direct_translated(&self) -> Option<&Translated> {
+        timed(&self.direct, || {
+            if self.stage != "compute" || !crate::direct::on() || crate::direct::left_out(&self.hash) {
+                return None;
+            }
+            let first = self.translated()?;
+            if first.replaced || first.host.direct_views.is_empty() {
+                return None;
+            }
+            let verify = crate::direct::mode() == crate::direct::Mode::Verify;
+            let zone = larp_tracy::zone!("shader translation (direct variant)", "{}", self.hash);
+            let done = translate_with(&self.container, |c| crate::shader_cache::host_shader_direct(c, verify));
+            drop(zone);
+            match done {
+                Ok(t) if t.host.direct_views == first.host.direct_views => {
+                    tracing::trace!(hash = %self.hash, views = t.host.direct_views.len(), verify, "direct variant: translated");
+                    Some(t)
+                }
+                Ok(t) => {
+                    tracing::warn!(
+                        hash = %self.hash,
+                        views = ?t.host.direct_views,
+                        translation = ?first.host.direct_views,
+                        "direct variant: notes other views than the translation, its dispatches run the translation"
+                    );
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!(hash = %self.hash, error = %e, "direct variant: does not translate, its dispatches run the translation");
+                    None
+                }
+            }
+        })
+    }
+}
+
 /// The time taken to have a shader's translation (or its quad mask
 /// variant's), in ns since the start: by the thread that made it (with the
 /// cache's read and the console program's parse; a variant's includes its
@@ -398,6 +444,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         cull: false,
         translated,
         quad: OnceLock::new(),
+        direct: OnceLock::new(),
     }))
 }
 
@@ -417,6 +464,21 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`).
 fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+    translate_with(container, |c| {
+        if quad_masked {
+            crate::shader_cache::host_shader_quad_masked(c)
+        } else {
+            crate::shader_cache::host_shader(c)
+        }
+    })
+}
+
+/// The translation of `container` as `host` gives it (the program's, or a variant's), and the
+/// console programs of the container.
+fn translate_with(
+    container: &[u8],
+    host: impl FnOnce(&[u8]) -> Result<larp_shader::emit::HostShader, String>,
+) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -425,11 +487,7 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
-    } else {
-        crate::shader_cache::host_shader(container)?
-    };
+    let host = host(container)?;
     Ok(native_half(host, programs))
 }
 
@@ -566,6 +624,8 @@ struct Pipeline {
     /// start if the list had it (`make::listed`), else queued when a draw
     /// first asks for it.
     quad: OnceLock<Arc<make::Pending>>,
+    /// Its direct variant's ([`direct_pipeline`]): queued when a dispatch first asks for it.
+    direct: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
 }
@@ -616,6 +676,20 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     }
     let p = pipeline(this);
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+}
+
+/// The direct variant of a compute pipeline's host pipeline (`crate::direct`): its program's
+/// direct translation with the same root signature. Queued on first use and never waited for:
+/// `None` while it is being made or if it cannot be, and the dispatch runs the pipeline.
+pub(crate) fn direct_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    if p.builder || !p.host.computes() {
+        return None;
+    }
+    make::ready_direct(p.direct.get_or_init(|| make::shared(make::Pending::direct_of(&p.host))))
 }
 
 /// Host pipelines queued and not made yet.
@@ -782,6 +856,7 @@ fn hand_out(
         packet: [0; 8],
         host,
         quad,
+        direct: OnceLock::new(),
         builder,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),

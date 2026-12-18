@@ -121,6 +121,14 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
+/// The direct variant of a compute program's translation
+/// (`larp_shader::emit::translate_direct`, `crate::direct`), from the cache when there is one:
+/// an entry of its own beside the program's translation, one for each of its two forms.
+pub(crate) fn host_shader_direct(container: &[u8], verify: bool) -> Result<HostShader, String> {
+    let name = if verify { "shader-direct-verify.dxil" } else { "shader-direct.dxil" };
+    translation(container, name, |c| larp_shader::emit::translate_direct(c, verify).map_err(|e| e.to_string()))
+}
+
 /// The pixel variant is independent of its producer. The mesh code depends
 /// on the exact consumer, including its quad variant and translator rules.
 pub(crate) fn linked_pixel(container: &[u8], quad: bool) -> Result<HostShader, String> {
