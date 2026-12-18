@@ -260,6 +260,7 @@ fn split_programs_keep_group_base() {
         "4031c6c05fa7ec48",
         "4a1a6cda9de2974b",
         "63381c3250b287fa",
+        "6d7fe7745ab9c6d8",
         "7168dd781ca7efb9",
         "71883e40620a567a",
         "731a39171b568298",
@@ -268,10 +269,19 @@ fn split_programs_keep_group_base() {
         "cfd83392ec9ae408",
         "d2b169b82f67ec5b",
         "dd411d22d78b3625",
+        "f22a76fcb967ee59",
         "f41afb810c1e29c6",
         "ff6fdf23ce0b9048",
     ]);
-    assert_eq!(pending.len(), 24);
+    assert_eq!(pending.len(), 26);
+    // The dword from which the program's replacement (`shaders/replace`) reads the base: the
+    // host writes it where the translation has it, so a layout that moves must move both.
+    const REPLACED: [(&str, u32); 4] = [
+        ("0873f80dd84a3c5c", 12),
+        ("3592426e3e9142d8", 12),
+        ("6d7fe7745ab9c6d8", 12),
+        ("f22a76fcb967ee59", 8),
+    ];
     for source in sources(&corpus) {
         let bytes = source.bytes().expect("unpack shader record");
         let digest = blake3::hash(&bytes).to_hex();
@@ -288,6 +298,9 @@ fn split_programs_keep_group_base() {
         let index = bases[0].index;
         assert!(index < shader.user_data_dwords(), "{hash}");
         assert_eq!(shader.user_data.iter().filter(|u| u.index == index).count(), 1, "{hash}");
+        if let Some((_, dword)) = REPLACED.iter().find(|(h, _)| *h == hash) {
+            assert_eq!(index as u32, *dword, "{hash}: shaders/replace reads another dword");
+        }
         eprintln!("{hash} Other(260) user[{index}]");
         if pending.is_empty() {
             break;
