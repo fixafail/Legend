@@ -9,9 +9,10 @@
 //!   GFX10 code before the program is decoded (a program may have several such stretches),
 //!   on a host of 32-lane waves or on every host as the rule says ([`replace_code`],
 //!   consulted from [`crate::native::NativeProgram::patched_code`], which every translation
-//!   path builds its IR from). What follows – IR, structurisation, lowering – then treats the
-//!   program like any other. The key is the length and FNV-1a of the code, the only bytes
-//!   that path holds.
+//!   path builds its IR from). Code that needs more room than the stretch has goes behind the
+//!   program's end, reached and left by the far jump the title's compiler writes. What follows –
+//!   IR, structurisation, lowering – then treats the program like any other. The key is the
+//!   length and FNV-1a of the code, the only bytes that path holds.
 //!   The shadow atlas' two writers have a second table per [`ShadowAtlasForm`]
 //!   ([`SHADOW_ATLAS_LAYOUT`], [`SHADOW_ATLAS_LINEAR`]), chained after [`CODE`] in the form the
 //!   loader of the replacements settled ([`set_shadow_atlas_form`]); each program's cache key
@@ -44,7 +45,9 @@ pub(crate) struct Code {
     /// rule.)
     pub len: usize,
     pub fnv: u64,
-    /// The bytes replaced, `from..to`: `words`, then `s_nop` up to `to`.
+    /// The bytes replaced, `from..to`: `words`, then `s_nop` up to `to`. A stretch that starts at
+    /// `len` goes behind the program's end, for code that has no room in it (reached by a jump
+    /// another rule of the program puts in its place).
     pub from: usize,
     pub to: usize,
     pub words: &'static [u32],
@@ -77,12 +80,42 @@ const GI_ULTRA_REFLECT: &[Code] = include!("by_hash/gi_ultra_reflect.rs");
 /// `0`, `off`, `false` or `no` (read once).
 pub fn gi_ultra_reflect_fix() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| gi_ultra_reflect_fix_for(std::env::var("LARP_GI_ULTRA_REFLECT_FIX").ok().as_deref()))
+    *ON.get_or_init(|| gi_ultra_fix_for(std::env::var("LARP_GI_ULTRA_REFLECT_FIX").ok().as_deref()))
 }
 
-/// [`gi_ultra_reflect_fix`] for a value of the variable: only an off word (surrounding whitespace
+/// `LARP_GI_ULTRA_PROBE_FIX` (on unless `=0`): entries of [`CODE`]'s kind for GI Ultra's screen
+/// probes (see the file): the two programs that read maps made for blocks of 16 x 16 pixels by the
+/// number of a probe's cell read them by the block the cell is in, where cells are 8 x 8.
+///
+/// Cache: PARTIAL, as with [`GI_ULTRA_REFLECT`]: only the two programs' keys change with it.
+const GI_ULTRA_PROBES: &[Code] = include!("by_hash/gi_ultra_probes.rs");
+
+/// Whether [`GI_ULTRA_PROBES`] applies: on unless `LARP_GI_ULTRA_PROBE_FIX` is `0`, `off`, `false`
+/// or `no` (read once).
+pub fn gi_ultra_probe_fix() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| gi_ultra_fix_for(std::env::var("LARP_GI_ULTRA_PROBE_FIX").ok().as_deref()))
+}
+
+/// Which of GI Ultra's code rules apply.
+#[derive(Clone, Copy)]
+struct GiUltra {
+    /// [`GI_ULTRA_REFLECT`].
+    reflect: bool,
+    /// [`GI_ULTRA_PROBES`].
+    probes: bool,
+}
+
+impl GiUltra {
+    /// What the switches say.
+    fn asked() -> Self {
+        Self { reflect: gi_ultra_reflect_fix(), probes: gi_ultra_probe_fix() }
+    }
+}
+
+/// A GI Ultra switch for a value of its variable: only an off word (surrounding whitespace
 /// and case ignored, as the other switches' words) turns it off.
-fn gi_ultra_reflect_fix_for(env: Option<&str>) -> bool {
+fn gi_ultra_fix_for(env: Option<&str>) -> bool {
     !env.map(str::trim).is_some_and(|s| {
         s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("no")
     })
@@ -217,25 +250,25 @@ pub fn set_shadow_atlas_form(form: ShadowAtlasForm) {
     SHADOW_ATLAS_FORM.store(v, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The rules of [`CODE`] (and, switched on, [`GI_ULTRA_REFLECT`]) for a program's GFX10 code as
-/// stored, on this host, in the table's order: a program may have several, each a stretch of its
-/// own. The atlas form's follow.
+/// The rules of [`CODE`] (and, switched on, [`GI_ULTRA_REFLECT`] and [`GI_ULTRA_PROBES`]) for a
+/// program's GFX10 code as stored, on this host, in the table's order: a program may have several,
+/// each a stretch of its own. The atlas form's follow.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    code_rules_in(code, gi_ultra_reflect_fix(), shadow_atlas_form())
+    code_rules_in(code, GiUltra::asked(), shadow_atlas_form())
 }
 
-fn code_rules_in(code: &[u8], gi_ultra_reflect: bool, form: ShadowAtlasForm) -> impl Iterator<Item = &'static Code> {
-    code_rules_keyed(code.len(), code_key(code), gi_ultra_reflect, form)
+fn code_rules_in(code: &[u8], gi_ultra: GiUltra, form: ShadowAtlasForm) -> impl Iterator<Item = &'static Code> {
+    code_rules_keyed(code.len(), code_key(code), gi_ultra, form)
 }
 
 /// [`code_rules`] by the key ([`Code::len`], [`Code::fnv`]) of the program's code.
 fn code_rules_keyed(
     len: usize,
     fnv: u64,
-    gi_ultra_reflect: bool,
+    gi_ultra: GiUltra,
     form: ShadowAtlasForm,
 ) -> impl Iterator<Item = &'static Code> {
-    let opt_in = [(gi_ultra_reflect, GI_ULTRA_REFLECT)];
+    let opt_in = [(gi_ultra.reflect, GI_ULTRA_REFLECT), (gi_ultra.probes, GI_ULTRA_PROBES)];
     CODE.iter()
         .chain(atlas_rules(form))
         .chain(opt_in.into_iter().filter(|&(on, _)| on).flat_map(|(_, entries)| entries))
@@ -245,19 +278,23 @@ fn code_rules_keyed(
 
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] and the atlas form replace in
 /// that program on this host.
-pub(crate) fn replace_code(code: &mut [u8]) {
+pub(crate) fn replace_code(code: &mut Vec<u8>) {
     replace_code_in(code, shadow_atlas_form());
 }
 
-pub(crate) fn replace_code_in(code: &mut [u8], form: ShadowAtlasForm) {
-    let rules: Vec<&Code> = code_rules_in(code, gi_ultra_reflect_fix(), form).collect();
+pub(crate) fn replace_code_in(code: &mut Vec<u8>, form: ShadowAtlasForm) {
+    let rules: Vec<&Code> = code_rules_in(code, GiUltra::asked(), form).collect();
     for rule in rules {
         apply(code, rule);
     }
 }
 
-/// `code` with one stretch replaced: the rule's words, then `s_nop` up to its end.
-fn apply(code: &mut [u8], rule: &Code) {
+/// `code` with one stretch replaced (or, behind its end, added): the rule's words, then `s_nop` up
+/// to its end.
+fn apply(code: &mut Vec<u8>, rule: &Code) {
+    if rule.to > code.len() {
+        code.resize(rule.to, 0);
+    }
     let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
     for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
         code[at..at + 4].copy_from_slice(&word.to_le_bytes());
@@ -1106,6 +1143,9 @@ impl Feed {
 mod tests {
     use super::*;
 
+    const ALL: GiUltra = GiUltra { reflect: true, probes: true };
+    const NONE: GiUltra = GiUltra { reflect: false, probes: false };
+
     /// Each program [`ROUNDED_POINT_SAMPLES`] names gets the move in its lowering details, and
     /// a program it does not name does not.
     #[test]
@@ -1235,14 +1275,74 @@ mod tests {
         assert_eq!(lds_rule_in(&code, false), None);
     }
 
+    /// [`GI_ULTRA_PROBES`] has rules for exactly its two programs, under its own switch alone, and
+    /// no other table replaces code in them. A stretch lies inside the code or starts right behind
+    /// it, its words fit, and no two of a program overlap.
+    #[test]
+    fn gi_ultra_probe_rules_are_for_their_two_programs() {
+        let programs = [(488960, 0xcd23_0f7c_c5d9_725e, 6), (333760, 0x8631_d364_a1b0_2e46, 2)];
+        assert_eq!(GI_ULTRA_PROBES.len(), 8);
+        for (len, fnv, n) in programs {
+            let rules = |on| code_rules_keyed(len, fnv, on, ShadowAtlasForm::Console).count();
+            assert_eq!(rules(ALL), n);
+            assert_eq!(rules(GiUltra { reflect: false, probes: true }), n);
+            assert_eq!(rules(GiUltra { reflect: true, probes: false }), 0, "{fnv:#018x}: rules of another table");
+            assert_eq!(rules(NONE), 0);
+            assert_eq!(code_rules_keyed(len, fnv ^ 1, ALL, ShadowAtlasForm::Console).count(), 0);
+        }
+        for (i, r) in GI_ULTRA_PROBES.iter().enumerate() {
+            let at = format!("{:#018x} at {:#x}", r.fnv, r.from);
+            assert!(r.every_host, "{at}");
+            assert!(r.from < r.to && r.from % 4 == 0 && r.to % 4 == 0, "{at}");
+            assert!(r.to <= r.len || r.from == r.len, "{at}: neither in the code nor right behind it");
+            assert!(r.words.len() * 4 <= r.to - r.from, "{at}: too many words");
+            for b in &GI_ULTRA_PROBES[i + 1..] {
+                assert!(r.fnv != b.fnv || r.to <= b.from || b.to <= r.from, "{at}: overlaps {:#x}", b.from);
+            }
+        }
+    }
+
+    /// The stretch behind a program's end is reached from the place it stands in for and leads back
+    /// to the instruction after it: in a program of the same length that does nothing else, the
+    /// decoder walks the jump, the stretch and the way back, and from there to the end.
+    #[test]
+    fn gi_ultra_probe_stretches_behind_the_end_lead_back() {
+        use crate::gfx10::{Flow, control, decode};
+        for (len, fnv, from, back) in
+            [(488960, 0xcd23_0f7c_c5d9_725e, 0x2f8, 0x34c), (333760, 0x8631_d364_a1b0_2e46, 0xc50, 0xc68)]
+        {
+            let mut code: Vec<u8> = S_NOP.to_le_bytes().repeat(len / 4);
+            code[len - 4..].copy_from_slice(&0xBF81_0000u32.to_le_bytes()); // s_endpgm
+            for rule in code_rules_keyed(len, fnv, ALL, ShadowAtlasForm::Console) {
+                apply(&mut code, rule);
+            }
+            let list = decode(&code).unwrap();
+            let jumps: Vec<(usize, usize)> = list
+                .iter()
+                .enumerate()
+                .filter(|(_, i)| i.name() == Some("s_setpc_b64"))
+                .map(|(n, i)| match control(i, code.len(), |at| list[..n].iter().rfind(|b| b.offset < at)).unwrap() {
+                    Flow::Jump(to) => (i.offset, to),
+                    flow => panic!("{:#x}: {flow:?}", i.offset),
+                })
+                .collect();
+            assert_eq!(jumps, [(from + 16, len), (code.len() - 4, back)], "{fnv:#018x}");
+            // nothing of what the jump goes over is left to run, and the rest of the program is
+            assert!(!list.iter().any(|i| (from + 20..back).contains(&i.offset)));
+            assert!(list.iter().any(|i| i.offset == back) && list.iter().any(|i| i.offset == len - 4));
+            let last = list.last().unwrap();
+            assert_eq!(last.offset + 4, code.len());
+        }
+    }
+
     #[test]
     fn gi_ultra_switch_words() {
-        assert!(gi_ultra_reflect_fix_for(None), "on by default");
+        assert!(gi_ultra_fix_for(None), "on by default");
         for on in ["1", "on", "true", "yes", "", "garbage", " 1 "] {
-            assert!(gi_ultra_reflect_fix_for(Some(on)), "{on:?}");
+            assert!(gi_ultra_fix_for(Some(on)), "{on:?}");
         }
         for off in ["0", "off", "OFF", "false", "No", " 0", "0 ", "0\r"] {
-            assert!(!gi_ultra_reflect_fix_for(Some(off)), "{off:?}");
+            assert!(!gi_ultra_fix_for(Some(off)), "{off:?}");
         }
     }
 
@@ -1271,14 +1371,14 @@ mod tests {
             // A program of the key's length with other code is none of them.
             let other = vec![0xA5u8; *len];
             assert_ne!(code_key(&other), *fnv);
-            assert_eq!(code_rules_in(&other, true, ShadowAtlasForm::Console).count(), 0, "{len}: rules for code that is not the program's");
-            assert_eq!(code_rules_in(&other, false, ShadowAtlasForm::Console).count(), 0);
+            assert_eq!(code_rules_in(&other, ALL, ShadowAtlasForm::Console).count(), 0, "{len}: rules for code that is not the program's");
+            assert_eq!(code_rules_in(&other, NONE, ShadowAtlasForm::Console).count(), 0);
             // The program's own key: its rules with the switch on, none with it off.
-            let on = code_rules_keyed(*len, *fnv, true, ShadowAtlasForm::Console).count();
+            let on = code_rules_keyed(*len, *fnv, ALL, ShadowAtlasForm::Console).count();
             let n = GI_ULTRA_REFLECT.iter().filter(|r| r.len == *len && r.fnv == *fnv).count();
             assert!(n >= 8, "{len}: {n} rules");
             assert_eq!(on, n);
-            assert_eq!(code_rules_keyed(*len, *fnv, false, ShadowAtlasForm::Console).count(), 0);
+            assert_eq!(code_rules_keyed(*len, *fnv, GiUltra { reflect: false, probes: true }, ShadowAtlasForm::Console).count(), 0);
             assert!(!CODE.iter().any(|r| r.len == *len && r.fnv == *fnv));
         }
         // A replaced stretch stays inside the code and leaves the words of every other offset alone.

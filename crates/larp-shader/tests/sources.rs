@@ -13,6 +13,17 @@ use std::path::{Path, PathBuf};
 /// the translator's.
 const DATA_ENTRIES: &str = "// The entries of ";
 
+/// Whether a file begins with data entries, after Legend's own header where it has one.
+fn data_entries(text: &str) -> bool {
+    let body = if text.starts_with("// SPDX-License-Identifier: ") {
+        text.find(DATA_ENTRIES).map_or("", |at| &text[at..])
+    } else {
+        text
+    };
+    let header = &text[..text.len() - body.len()];
+    body.starts_with(DATA_ENTRIES) && header.lines().all(|l| l.starts_with("//"))
+}
+
 /// Whether `name` (relative to `src`, `/`-separated) is a module its parent
 /// declares only for tests: `#[cfg(test)]` on the line before `mod <stem>;`.
 /// Such a file is never compiled into the translator, so editing it must not
@@ -92,7 +103,7 @@ fn sources_holds_every_source_but_the_data_entries_once() {
         let in_core = core.iter().any(|s| *s == text);
         let in_scoped = scoped.iter().any(|s| *s == text);
         let in_aux = aux.iter().any(|s| *s == text);
-        if text.starts_with(DATA_ENTRIES) {
+        if data_entries(&text) {
             assert!(
                 name.starts_with("emit/by_hash/") || name == "emit/sites/table.rs",
                 "{name}: data entries outside `emit/by_hash/` and `emit/sites/table.rs`"
