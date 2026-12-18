@@ -208,6 +208,9 @@ with [4684b4b](https://github.com/fixafail/Razor/commit/4684b4b)
 and skuza-oss/vodka v0.7.5 (ExzoTikStyle, larpcity/larp #6758, #2260,
 #6659 and #3746, GPL-3.0-or-later). Legend retains the independent
 serial writer check, the refusal epoch and retry on failed decommit.
+That slots given back under a storage read must not be handed out again
+while their small page lives on was reported by v8816 in skuza-oss/vodka
+#4232 (GPL-3.0-or-later). Legend's fix and its tests are its own.
 
 BC detiling, D3D12MA query caching and failure handling, scoped placement
 reservations and subresource-specific frame-generation copies adapt
