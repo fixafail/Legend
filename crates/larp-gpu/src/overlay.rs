@@ -7,10 +7,11 @@
 //! copied into the swap chain's buffer.
 //!
 //! A panel is drawn into pixels on the processor once per change of its
-//! content, into an upload buffer of its own, and each present while it
-//! shows blends that buffer over the back buffer on the card (`blend`; a
-//! format nothing can be blended over gets it copied in, solid,
-//! `CopyTextureRegion`), on either path a picture reaches the swap chain
+//! content, into an upload buffer of its own, goes from there into the
+//! card's memory once, and each present while it shows blends it from
+//! there over the back buffer (`blend`; a format nothing can be blended
+//! over gets the upload buffer copied in, solid, `CopyTextureRegion`), on
+//! either path a picture reaches the swap chain
 //! by (`Host::present`, and frame generation's own presents). With none
 //! shown, the present reads one flag and nothing else is done; nothing runs
 //! on the recording threads.
@@ -964,7 +965,8 @@ mod copy {
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
     /// it. A changed panel is drawn into a new buffer; the one before lives
-    /// on with the lists that copy from it.
+    /// on with the lists that copy from it. A blended one is copied on, once
+    /// per change, into memory of the card's own (`card`) and read there.
     struct Drawn {
         output: (u32, u32, i32, (u32, u32)),
         buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
@@ -976,6 +978,43 @@ mod copy {
         at: Option<(u32, u32)>,
         /// The buffer holds RGBA blended over the frame, not a texture copied.
         blend: bool,
+        /// The card's own copy of a blended picture, and its size in bytes. One for all
+        /// changes: whatever reads or writes it runs on the one graphics queue, in order.
+        card: Option<(ID3D12Resource, u64)>,
+    }
+
+    /// The card's own copies are made in steps of this many bytes, so that a panel a row
+    /// longer than the one before finds room in the same one.
+    const CARD_STEP: u64 = 256 << 10;
+
+    /// Has `list` copy the `bytes` of the picture in `from` into the card's own copy, made or
+    /// made larger first where it is too small. Every frame of the panel blends from it: left in
+    /// the upload buffer, the whole picture went over the bus again for each frame, though it
+    /// changes twice a second. None: no memory for it, the picture is read where it is.
+    fn to_card(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        card: &mut Option<(ID3D12Resource, u64)>,
+        from: &ID3D12Resource,
+        bytes: u64,
+    ) -> Option<ID3D12Resource> {
+        if card.as_ref().is_none_or(|c| c.1 < bytes) {
+            let room = bytes.next_multiple_of(CARD_STEP);
+            *card = Some((host.default_read_buffer(crate::hostmem::Pool::Sharpen, room)?, room));
+        }
+        let (card, _) = card.as_ref()?;
+        // SAFETY: an open list and two live buffers of at least `bytes`, kept by the caller until
+        // the list has run. A buffer is in the common state where a list begins, and a copy may
+        // write it there; from the barrier on the pixel shader may read it.
+        unsafe {
+            list.CopyBufferRegion(card, 0, from, 0, bytes);
+            list.ResourceBarrier(&[crate::host::transition(
+                card,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            )]);
+        }
+        Some(card.clone())
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -1020,16 +1059,19 @@ mod copy {
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
-        let buffers: Vec<ID3D12Resource> = PLACES
+        let mut buffers: Vec<ID3D12Resource> = Vec::new();
+        let read: Vec<ID3D12Resource> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
             .filter(|&&place| place != Place::Corner || !super::corner_waits())
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
+            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place, &mut buffers))
             .collect();
+        buffers.extend(read);
         (!buffers.is_empty()).then_some(buffers)
     }
 
-    /// [`record`] for the panel at `place`.
+    /// [`record`] for the panel at `place`: the buffer the list reads the picture from. What the
+    /// list copies on the way there goes into `copied`, whether or not it is drawn after.
     #[allow(clippy::too_many_arguments)]
     fn record_one(
         host: &crate::host::Host,
@@ -1040,6 +1082,7 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
+        copied: &mut Vec<ID3D12Resource>,
     ) -> Option<ID3D12Resource> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
@@ -1047,7 +1090,7 @@ mod copy {
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, at: None, blend: false });
+        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, at: None, blend: false, card: None });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let draw = |panel: &Panel| {
             let (picture, inset) = match place {
@@ -1088,6 +1131,13 @@ mod copy {
                         Depth: 1,
                         RowPitch: pitch as u32,
                     },
+                };
+                let resource = match to_card(host, list, &mut d.card, &resource, pitch * u64::from(picture.height)) {
+                    Some(card) => {
+                        copied.extend([resource, card.clone()]);
+                        card
+                    }
+                    None => resource,
                 };
                 d.buffer = Some((resource, footprint));
                 d.number = number;

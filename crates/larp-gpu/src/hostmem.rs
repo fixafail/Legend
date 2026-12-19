@@ -86,7 +86,7 @@ pub(crate) enum Pool {
     FrameGen,
     /// What the layer's own passes over the picture take: the sharpening pass's copy of the
     /// upscaled picture (`crate::sharpen`), a look's entries and its copy of the title's tone
-    /// table (`crate::lut`).
+    /// table (`crate::lut`), the panels' pictures (`crate::overlay`).
     Sharpen,
     /// Upload and staging memory the CPU fills for the card to read.
     Upload,
