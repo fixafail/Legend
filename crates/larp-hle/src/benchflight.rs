@@ -380,6 +380,12 @@ pub struct HoverSpot {
     pub dwell_s: f64,
 }
 
+impl HoverSpot {
+    fn same_view(&self, other: &Self) -> bool {
+        (self.pos, self.yaw_deg, self.pitch_deg) == (other.pos, other.yaw_deg, other.pitch_deg)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NativeMode {
     Walk,
@@ -2086,7 +2092,9 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
                                 );
                                 *spot_idx = next;
                                 *spot_started = now;
-                                *spot_ticks = 0;
+                                // The same view goes on without a cut: one every 3 s flickered in a
+                                // still picture, which free play at the same place did not.
+                                *spot_ticks = if ns.same_view(spot) { CUT_TICKS } else { 0 };
                                 *captured = false;
                             } else {
                                 tracing::info!(
@@ -2874,6 +2882,17 @@ mod tests {
             );
             prev = cur;
         }
+    }
+
+    #[test]
+    fn a_stop_cuts_only_to_another_view() {
+        let route = FlightRoute::parse(
+            "name r\nhover a -503.0 -645.0 16.0 -90 -14 26\nhover b -503.0 -645.0 16.0 -90 -14 3.0\n\
+             hover c -503.0 -645.0 16.0 -89 -14 3.0\nhover d -440.0 -25.0 5.5 -89 -14 3.0\n",
+        )
+        .unwrap();
+        let same = |i: usize| route.hovers[i + 1].same_view(&route.hovers[i]);
+        assert_eq!([same(0), same(1), same(2)], [true, false, false]);
     }
 
     #[test]
