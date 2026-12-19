@@ -340,6 +340,11 @@ bindings by Adam Kewley and contributors (Apache-2.0). libdeflate is under the M
 > CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 > SOFTWARE.
 
+## Color looks in `luts`
+
+DAEDAL Cinematic Looks 33-point .cube LUTs ([daedal.art](https://daedal.art/), CC0 1.0 Universal). The ten files are kept byte for byte;
+reading them and laying them over the picture is Legend's own (`crates/larp-hle/src/cube.rs`, `crates/larp-gpu/src/lut.rs`).
+
 ## Further sources named in the code
 
 Each is credited beside the code it contributed to.

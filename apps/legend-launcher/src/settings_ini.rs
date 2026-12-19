@@ -1536,14 +1536,14 @@ impl SettingsIniAudit {
 /// Inspects `ini` against Legend's runtime setting table (`larp_game::settings`)
 /// and `[layer]` keys without modifying any file.
 pub fn audit_settings_ini(ini: &SettingsIniFile, hw: &HardwareProbe) -> SettingsIniAudit {
-    use larp_game::settings::{Page, SETTINGS, renamed_key};
+    use larp_game::settings::{LUT_KEY, Page, SETTINGS, renamed_key};
 
     let mut audit = SettingsIniAudit::default();
     let low_vram = hw.is_low_vram_gpu();
 
     for (key, value) in ini.entries() {
         let lower = key.to_ascii_lowercase();
-        if LAYER_KEYS.iter().any(|k| *k == lower) {
+        if lower == LUT_KEY || LAYER_KEYS.iter().any(|k| *k == lower) {
             continue;
         }
         let canonical = renamed_key(&lower).unwrap_or(lower.as_str());
@@ -2247,7 +2247,8 @@ mod tests {
 
         // 1. Clean Legend settings + one harmless [untested] tweak on 16 GB -> no warning.
         let mild = SettingsIniFile::parse(
-            "[picture]\nupscaler = dlss\nupscaler_mode = quality\n[untested]\ngrass_lod = 1\nwater_quality = default\n[layer]\naudio_buffer = high\n",
+            "[picture]\nupscaler = dlss\nupscaler_mode = quality\ncolor_lut = 04-Forest-45\ncolor_lut_strength = 60\n\
+             [untested]\ngrass_lod = 1\nwater_quality = default\n[layer]\naudio_buffer = high\n",
         );
         let mild_16 = audit_settings_ini(&mild, &gpu_16gb);
         assert!(!mild_16.needs_attention(), "{mild_16:?}");

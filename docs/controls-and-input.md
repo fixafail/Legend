@@ -51,6 +51,17 @@ Use `profile = classic`, `profile = modern` or `profile = custom` in `controls.i
 ### The `F10` menu
 Arrow keys or D-pad pick a row and change its value, `Enter` / `A` opens its list, `Q` / `E` or `LB` / `RB` turn the tabs, `Space` / `X` sets a row back to its default and `F` / `Y` the whole tab. The pill at a row's right says when a change acts: **LIVE** at once, **RESTART** at the next start. `M` switches between this look and the classic text panel at any time.
 
+### Color & LUT (`F10`)
+The tab changes the game's own picture before its HUD is drawn, at once and without a restart. Every slider rests at **0**, the game's original; `Space` / `X` sets a row back to 0, `F` / `Y` the whole tab, and **Show the original** shows the game's picture for a comparison.
+
+- **LUT preset:** left and right go through the looks in the folder `luts` beside `Legend-FAC.exe`, `Enter` / `A` lists them. Ten looks come along: Blockbuster, Teal & Orange, Stock 250D, Forest, Desert, Stock 500T, Moody, Nordic, Bleach Bypass and Golden Hour.
+- **Your own looks:** put a `.cube` file into `luts`, or pick one from any folder with **Other .cube file...** at the end of the list. Three-dimensional tables (`LUT_3D_SIZE` 2 to 129) made for a Rec.709 picture with gamma 2.4 are read, with or without a `DOMAIN_MIN` / `DOMAIN_MAX`. One-dimensional tables and tables for log footage are not for this.
+- **LUT strength:** 0 to 100 percent. Picking a look sets it to 100 if it was 0, picking **Off** sets it back to 0.
+- **Save look** / **Load look** keep everything of the tab in a small file in the folder `looks` beside `settings.ini`, or in any other folder.
+- With an HDR10 screen a look works on the part of the picture an ordinary screen could show; brighter light keeps its brightness.
+
+In `settings.ini` the look is `color_lut` (the file's name without `.cube`, or its whole path) and `color_lut_strength`. Export and import of the settings carry a look from `luts` by its name, never a path. These controls need game build 1.0.2.1 (checked at start); with any other build the game keeps its own colors.
+
 ### Vehicle Controls
 - **Keyboard driving** (on by default in Classic PC, configurable with `keyboard_driving` in `controls.ini`). At the wheel, `W` / `S` are gas / brake, `A` / `D` steer, `Space` is the handbrake, and `Shift` / `Ctrl` lean.
 - **Automatic vehicle camera** (default) follows the controller and waits 1.5 seconds after mouse movement before recentering. If your existing `controls.ini` sets `vehicle_auto_center = 0`, change it to `auto` to restore this behavior.

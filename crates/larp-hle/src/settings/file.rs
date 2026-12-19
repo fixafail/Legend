@@ -31,7 +31,7 @@ pub(super) struct Entry<'a> {
 /// value needs them ([`written`]), and what it writes reads back, except a
 /// value holding a quote then spaces and a `;` or `#`, which no line can
 /// tell from a value and a comment (a Windows path holds no quote).
-fn split_value(value: &str) -> (&str, Option<usize>) {
+pub(super) fn split_value(value: &str) -> (&str, Option<usize>) {
     let start = value.len() - value.trim_start().len();
     if let Some(rest) = value[start..].strip_prefix('"') {
         let mut quotes = rest.match_indices('"').map(|(at, _)| at);
@@ -49,7 +49,7 @@ fn split_value(value: &str) -> (&str, Option<usize>) {
 /// `value` as the menu's save writes it: in double quotes when, written
 /// plain, it would not read back as itself (a `;` or `#` in it, spaces at
 /// either end, or a leading quote).
-fn written(value: &str) -> std::borrow::Cow<'_, str> {
+pub(super) fn written(value: &str) -> std::borrow::Cow<'_, str> {
     if value.contains([';', '#']) || value.trim() != value || value.starts_with('"') {
         format!("\"{value}\"").into()
     } else {
@@ -257,6 +257,16 @@ pub(super) fn default_text() -> String {
             }
             out.push_str(&format!("; {tail}\n"));
             out.push_str(&format!("{} = default\n", s.key));
+            if s.key == "color_lut_strength" {
+                out.push_str(&format!(
+                    "\n; LUT preset. A look from a .cube file laid over the picture before the HUD, as strong as\n\
+                     ; color_lut_strength says.\n\
+                     ; Values: default (none), the name of a file in the folder luts beside the program without its\n\
+                     ; ending, or the whole path of a .cube file on a drive. Takes effect at once from the menu.\n\
+                     {} = default\n",
+                    super::LUT_KEY
+                ));
+            }
         }
     }
     // The layer's own keys (`super::LAYER_KEYS`), not in the menu.

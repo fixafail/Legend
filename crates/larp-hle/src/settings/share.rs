@@ -24,7 +24,7 @@ use larp_game::settings::{SETTINGS, When};
 use crate::modules::gameinput::mouse::{self, AutoCenterMode, ControlsImport, Profile};
 
 use super::extra::{self, STARTS, Store};
-use super::{LAYER_KEYS, Pick, State, look, menu, parse as parse_choice};
+use super::{LAYER_KEYS, LUT_KEY, Pick, State, file, look, menu, parse as parse_choice};
 
 /// The columns a note has in the classic panel's one line.
 const NOTE_COLUMNS: usize = 74;
@@ -88,6 +88,7 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
         let text = o.wanted.map_or("default", |i| o.def.choices[i].text);
         out.push(entry(SETTINGS_SECTION, o.def.key, text));
     }
+    out.extend(look_entry(s).filter(|e| !looks_like_path(&e.value)));
     out.push(entry(MENU_SECTION, "style", if menu::classic(s) { "classic" } else { "new" }));
     out.push(entry(MENU_SECTION, "see", menu::see(s).to_string()));
     out.push(entry(MENU_SECTION, "text", look::text_name(s)));
@@ -120,13 +121,19 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
     out
 }
 
+/// The look chosen for the picture; one's own from elsewhere is its path, which only a look
+/// saved on this PC keeps.
+pub(super) fn look_entry(s: &State) -> Option<Entry> {
+    Some(entry(SETTINGS_SECTION, LUT_KEY, s.lut.as_deref()?))
+}
+
 /// The export's text.
 pub(super) fn render(entries: &[Entry]) -> String {
     let mut out = format!("[{HEADER}]\nversion = {VERSION}\n");
     for section in [SETTINGS_SECTION, MENU_SECTION, CONTROLS_SECTION] {
         out.push_str(&format!("\n[{section}]\n"));
         for e in entries.iter().filter(|e| e.section == section && !excluded(&e.key)) {
-            out.push_str(&format!("{} = {}\n", e.key, e.value));
+            out.push_str(&format!("{} = {}\n", e.key, file::written(&e.value)));
         }
     }
     out
@@ -151,7 +158,11 @@ pub(super) fn parse(text: &str) -> Result<Vec<Line>, String> {
     let mut section = String::new();
     let mut lines = Vec::new();
     for (i, raw) in text.lines().enumerate() {
-        let t = raw.split([';', '#']).next().unwrap_or("").trim();
+        // Without its comment, whose signs a value in quotes may hold, as in `settings.ini`.
+        let t = match raw.split_once('=') {
+            Some((k, v)) if !k.contains([';', '#']) => raw[..file::split_value(v).1.map_or(raw.len(), |at| k.len() + 1 + at)].trim(),
+            _ => raw.split([';', '#']).next().unwrap_or("").trim(),
+        };
         if t.is_empty() {
             continue;
         }
@@ -172,7 +183,7 @@ pub(super) fn parse(text: &str) -> Result<Vec<Line>, String> {
             return Err("invalid section or too many settings".into());
         }
         if let Some((k, v)) = t.split_once('=') {
-            lines.push(Line { number: i + 1, section: section.clone(), key: k.trim().to_ascii_lowercase(), value: v.trim().to_owned() });
+            lines.push(Line { number: i + 1, section: section.clone(), key: k.trim().to_ascii_lowercase(), value: file::split_value(v).0.to_owned() });
         }
     }
     let format = header_name.ok_or("missing preset header")?;
@@ -210,6 +221,8 @@ pub(super) struct Plan {
     /// A start option of `STARTS` (its index) and the index of its value.
     pub(super) starts: Vec<(usize, usize)>,
     pub(super) controls: ControlsImport,
+    /// The look for the picture, or that there is none.
+    pub(super) lut: Option<Option<String>>,
     /// Keys skipped and why.
     pub(super) skipped: Vec<(String, String)>,
     /// Keys the layer does not know (not a failure: a newer file's, say).
@@ -219,7 +232,7 @@ pub(super) struct Plan {
 impl Plan {
     /// How many values the plan sets.
     pub(super) fn count(&self) -> usize {
-        self.settings.len() + self.menu.len() + self.starts.len() + self.controls.count()
+        self.settings.len() + self.menu.len() + self.starts.len() + self.controls.count() + usize::from(self.lut.is_some())
     }
 }
 
@@ -266,6 +279,15 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
         }
         let bad = |plan: &mut Plan| not_a_value(plan, &name, &l.value);
         match l.section.as_str() {
+            SETTINGS_SECTION if l.key == LUT_KEY => {
+                if crate::cube::is_none(&l.value) {
+                    plan.lut = Some(None);
+                } else if crate::cube::can_be(&l.value) {
+                    plan.lut = Some(Some(l.value.clone()));
+                } else {
+                    bad(&mut plan);
+                }
+            }
             SETTINGS_SECTION => match SETTINGS.iter().position(|d| d.key == larp_game::settings::renamed_key(&l.key).unwrap_or(&l.key)) {
                 None => plan.ignored.push(name),
                 Some(i) => match parse_choice(&SETTINGS[i], &l.value) {
@@ -398,6 +420,11 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
             restart = true;
         }
         menu::change(s, i, pick);
+        applied += 1;
+    }
+    if let Some(lut) = plan.lut.take() {
+        menu::choose_lut(s, lut);
+        menu::settle(s);
         applied += 1;
     }
     for set in std::mem::take(&mut plan.menu) {
@@ -811,6 +838,23 @@ mod tests {
         }
     }
 
+    /// A look's name may hold what begins a comment; it is in quotes then, as in `settings.ini`.
+    #[test]
+    fn a_luts_name_round_trips_and_a_path_is_never_imported() {
+        for name in ["04-Forest-45", "my; own #1", "a=b", "warm ; \"cold\""] {
+            let file = render(&[entry(SETTINGS_SECTION, LUT_KEY, name), entry(SETTINGS_SECTION, "gamma", "default")]);
+            let plan = plan(&parse(&file).unwrap());
+            assert_eq!((plan.lut.clone(), plan.settings.len(), plan.count()), (Some(Some(name.to_owned())), 1, 2), "{name}");
+        }
+        let of = |value: &str| plan(&parse(&format!("[legend-settings]\nversion = 1\n[settings]\ncolor_lut = {value}\n")).unwrap());
+        assert_eq!(of("default").lut, Some(None));
+        assert_eq!(of("my own ; a comment").lut, Some(Some("my own".to_owned())));
+        for path in ["C:\\looks\\x.cube", "\\\\server\\x.cube", "../x", "a/b", "\"C:\\x.cube\" ; mine"] {
+            let plan = of(path);
+            assert_eq!((plan.lut, plan.skipped.len()), (None, 1), "{path}");
+        }
+    }
+
     #[test]
     fn an_export_with_an_old_key_still_imports() {
         let text = "[larp-settings]\nversion = 1\n[settings]\ntex_lod_scale_global = 0.75\n";
@@ -900,6 +944,7 @@ mod tests {
                 .iter()
                 .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
                 .collect(),
+            lut: None,
             menu: Default::default(),
             manager: None,
             live: false,
@@ -932,6 +977,7 @@ mod tests {
                 .iter()
                 .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
                 .collect(),
+            lut: None,
             menu: Default::default(),
             manager: None,
             live: true,

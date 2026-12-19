@@ -398,6 +398,7 @@ const RUNTIME_SUBDIRS: &[&str] = &[
     "fsr",
     "streamline",
     "shader-replace",
+    "luts",
     "docs",
     "assets",
 ];

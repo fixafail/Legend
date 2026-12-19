@@ -179,6 +179,22 @@ if ($srcHash -ne $tmpHash) {
 }
 Move-Item -LiteralPath $tmpExe -Destination $destExe -Force
 
+# The looks for F10's "Color & LUT" tab. One's own .cube files in the folder stay.
+$lutSource = if ($FromPrebuilt -ne "") { Join-Path $prebuilt "luts" } else { Join-Path $RepoRoot "luts" }
+$lutCount = 0
+if (Test-Path -LiteralPath $lutSource -PathType Container) {
+    $lutTarget = Join-Path $TargetDir "luts"
+    New-Item -ItemType Directory -Path $lutTarget -Force | Out-Null
+    foreach ($look in Get-ChildItem -LiteralPath $lutSource -Filter "*.cube" -File) {
+        $copy = Join-Path $lutTarget $look.Name
+        Copy-Item -LiteralPath $look.FullName -Destination $copy -Force
+        if ((Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $look.FullName -Algorithm SHA256).Hash) {
+            Fail "SHA-256 verification failed for luts/$($look.Name)"
+        }
+        $lutCount++
+    }
+}
+
 $licenseSrc = Join-Path $RepoRoot "LICENSE"
 if (Test-Path -LiteralPath $licenseSrc -PathType Leaf) {
     Copy-Item -LiteralPath $licenseSrc -Destination (Join-Path $TargetDir "LICENSE") -Force
@@ -222,6 +238,7 @@ Subject:        $subject
 Source:         $sourceLabel
 Legend-FAC.exe: $srcHash
 shader-replace: $shaderCount files (SHA-256 verified)
+luts:           $lutCount files (SHA-256 verified)
 Preserved:      data\, cache\, controls.ini, legend-launcher.json, logs\
 "@
 Set-Content -LiteralPath (Join-Path $TargetDir "BUILD_CANDIDATE.txt") -Value $manifestText -Encoding UTF8
@@ -231,6 +248,7 @@ Write-Host "Candidate updated cleanly: $TargetDir" -ForegroundColor Green
 Write-Host "  Commit:         $shortCommit ($branch)"
 Write-Host "  Legend-FAC.exe: $srcHash"
 Write-Host "  shader-replace: $shaderCount verified files"
+Write-Host "  luts:           $lutCount verified files"
 if ($missingRuntime.Count -gt 0) {
     Write-Warning ("Missing runtime entries in target: " + ($missingRuntime -join ", "))
 }

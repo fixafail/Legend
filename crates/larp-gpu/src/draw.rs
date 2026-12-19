@@ -4999,6 +4999,26 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if crate::lut::wanted() && crate::lut::making() {
+            let stored = self.stored_volume(p);
+            crate::lut::after(list, self, stored);
+        }
+    }
+
+    /// The host copy of the first texture with three dimensions that the compute pipeline `p`,
+    /// just run, could write through its tables (for [`crate::lut`]).
+    fn stored_volume<'a>(&self, p: &HostPipeline) -> Option<&'a ID3D12Resource> {
+        let mut stored = p.stages.first()?.plan.table_used.iter().filter(|u| u.kind == ResourceType::Uav);
+        stored.find_map(|u| {
+            let Some(&Root::Table(table)) = self.compute.get(usize::from(u.slot)) else { return None };
+            let View::Unordered(texture, ..) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)? else {
+                return None;
+            };
+            let texture = crate::resource::host_resource(texture as This)?;
+            // SAFETY: a live resource.
+            let what = unsafe { texture.GetDesc() }.Dimension;
+            (what == D3D12_RESOURCE_DIMENSION_TEXTURE3D).then_some(texture)
+        })
     }
 
     /// Direct constants (`crate::direct`), after the bind of compute

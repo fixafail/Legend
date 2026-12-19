@@ -91,11 +91,12 @@ pub enum Knob {
     DepthOfField,
     FilmGrain,
     Vignette,
+    LutStrength,
 }
 
 impl Knob {
     /// All of them, each at its number's place.
-    pub const ALL: [Knob; 16] = [
+    pub const ALL: [Knob; 17] = [
         Knob::Exposure,
         Knob::Brightness,
         Knob::Contrast,
@@ -112,6 +113,7 @@ impl Knob {
         Knob::DepthOfField,
         Knob::FilmGrain,
         Knob::Vignette,
+        Knob::LutStrength,
     ];
     pub const COUNT: usize = Knob::ALL.len();
 }
@@ -277,6 +279,7 @@ const STEPS: [Choice; 201] = [
 const BOTH_WAYS: &[Choice] = &STEPS;
 const HALF_WAYS: &[Choice] = STEPS.split_at(50).1.split_at(101).0;
 const LESS: &[Choice] = STEPS.split_at(101).0;
+const MORE: &[Choice] = STEPS.split_at(100).1;
 /// What the title shows by itself can be left out, nothing more.
 const LEFT_OUT: &[Choice] = &[c("off", 1.0)];
 
@@ -349,6 +352,10 @@ pub const RENAMED_KEYS: &[(&str, &str)] = &[
     ("vehicle_max_texture_quality", "vehicle_texture_limit"),
     ("weapon_max_texture_quality", "weapon_texture_limit"),
 ];
+
+/// The settings file's key of the look chosen for the picture (a `.cube` file), by its name in
+/// the folder of looks or its path; no option of [`SETTINGS`], for its values are files.
+pub const LUT_KEY: &str = "color_lut";
 
 /// The current key of a renamed option's old key; none for any other key.
 pub fn renamed_key(key: &str) -> Option<&'static str> {
@@ -673,6 +680,7 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     // The title's own colours and lens effects, worked out before its HUD (`larp_hle::picture`).
+    colour("color_lut_strength", Knob::LutStrength, "LUT strength", "How much of the look chosen (color_lut) is laid over the picture, in percent: 0 is the title's own picture.", MORE),
     colour("color_exposure", Knob::Exposure, "Scene exposure", "Light of the scene before the title's own film curve: 50 steps are one stop (EV).", BOTH_WAYS),
     colour("color_brightness", Knob::Brightness, "Brightness", "Lifts or lowers the dark end of the picture.", BOTH_WAYS),
     colour("color_contrast", Knob::Contrast, "Contrast", "Contrast around middle grey.", HALF_WAYS),

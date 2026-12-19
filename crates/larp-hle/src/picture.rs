@@ -8,8 +8,9 @@
 
 //! The controls of the title's picture behind the tab "Color & LUT": its own
 //! colour grading, exposure and lens effects, changed where the title hands
-//! their numbers on, before its film curve and long before its HUD. No shader
-//! is touched, so none is compiled anew.
+//! their numbers on, before its film curve and long before its HUD, and a look
+//! (`.cube`, `crate::cube`) over the film curve's result (`larp_gpu::lut`). No
+//! shader of the title's is touched, so none is compiled anew.
 //!
 //! Every control rests at 0, the title's own. While all do, each hook reads
 //! one number and returns: the title gets exactly what it made itself. A
@@ -24,6 +25,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::settings::Knob;
+use larp_gpu::lut::Holds;
 use larp_loader::callhook::{self, Regs};
 
 /// The calls in the title's update of its render packet (`0x14162ddb0`, once a frame),
@@ -32,6 +34,12 @@ use larp_loader::callhook::{self, Regs};
 const WEATHER_CALL: (usize, usize) = (0x0162_FCA6, 0x025D_4230);
 const GRADE_CALL: (usize, usize) = (0x0163_004B, 0x01F8_E190);
 const PACKET_CALL: (usize, usize) = (0x0163_04A1, 0x00CA_40B0);
+
+/// The call that makes the title's tone table (`0x14101c9e0`, for each picture) and the one right
+/// behind it. Its second argument's block says, at `TABLE_FOR`, for which screen the table is.
+const TABLE_CALL: (usize, usize) = (0x017B_DA73, 0x0101_C9E0);
+const TABLE_DONE: (usize, usize) = (0x017B_DA78, 0x04EC_8B40);
+const TABLE_FOR: usize = 0x12C;
 
 /// The render packets, their size, and which of them is being filled.
 const PACKETS: usize = 0x0918_8CD0;
@@ -60,6 +68,7 @@ const WEATHER: u32 = 1 << 2;
 const NO_FLARES: u32 = 1 << 3;
 const NO_LOCAL: u32 = 1 << 4;
 const NO_DOF: u32 = 1 << 5;
+const LOOK: u32 = 1 << 6;
 /// The title's value of such a switch is kept here and is to be given back.
 const FLARES_KEPT: u32 = 1 << 8;
 const LOCAL_KEPT: u32 = 1 << 9;
@@ -70,6 +79,8 @@ static VALUES: [AtomicI32; Knob::COUNT] = [const { AtomicI32::new(0) }; Knob::CO
 static WORK: AtomicU32 = AtomicU32::new(0);
 /// The title's own picture is shown for a comparison, whatever the controls say.
 static COMPARING: AtomicBool = AtomicBool::new(false);
+/// There is a look to lay over the picture.
+static LOOK_CHOSEN: AtomicBool = AtomicBool::new(false);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 /// The bits of `WORK` whose hook is in place.
 static PLACED: AtomicU32 = AtomicU32::new(0);
@@ -94,6 +105,12 @@ pub fn compare(on: bool) {
     refresh();
 }
 
+/// Whether there is a look whose strength counts.
+pub(crate) fn look_chosen(there: bool) {
+    LOOK_CHOSEN.store(there, Ordering::Relaxed);
+    refresh();
+}
+
 /// What the control does and which hook does it.
 fn bit(knob: Knob) -> u32 {
     match knob {
@@ -110,6 +127,7 @@ fn bit(knob: Knob) -> u32 {
         Knob::LocalExposure => NO_LOCAL,
         Knob::LensFlares => NO_FLARES,
         Knob::DepthOfField => NO_DOF,
+        Knob::LutStrength => LOOK,
     }
 }
 
@@ -121,6 +139,8 @@ fn refresh() {
     };
     // (What is kept is given back by the hook that kept it.)
     let _ = WORK.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |work| Some(work & KEPT | wanted));
+    let look = wanted & LOOK != 0 && LOOK_CHOSEN.load(Ordering::Relaxed);
+    larp_gpu::lut::strength(if look { part(value(Knob::LutStrength)) } else { 0.0 });
 }
 
 /// Whether the title runs without the control's hook: another build, or other bytes there.
@@ -151,6 +171,11 @@ fn zone_ev(steps: i32) -> f32 {
     0.6 * steps as f32 / 100.0
 }
 
+/// How much of the look is laid over the picture.
+fn part(steps: i32) -> f32 {
+    steps as f32 / 100.0
+}
+
 fn kelvin(steps: i32) -> f32 {
     30.0 * steps as f32
 }
@@ -168,6 +193,7 @@ pub fn meaning(knob: Knob, steps: i32) -> Option<String> {
         Knob::Contrast | Knob::Saturation | Knob::Bloom | Knob::WeatherLook => format!("{} %", 100 + steps),
         Knob::Temperature => format!("{} K", NEUTRAL_KELVIN + kelvin(steps)),
         Knob::Tint => format!("{:+.2}", tint(steps)),
+        Knob::LutStrength => format!("{steps} %"),
         Knob::LocalExposure | Knob::LensFlares | Knob::DepthOfField | Knob::FilmGrain | Knob::Vignette => return None,
     })
 }
@@ -411,6 +437,36 @@ unsafe extern "C" fn before_camera_frame(regs: *mut Regs) {
     }
 }
 
+/// What the tone table about to be made holds, by the block the title makes it from; none for
+/// a kind of screen no look is made for (the title then keeps its own picture).
+fn table_for(mode: u32) -> Option<Holds> {
+    match mode {
+        // Rec.709 with gamma 2.4, and linear light in Rec.709 for HDR10: the two it uses here.
+        0 => Some(Holds::Screen),
+        4 => Some(Holds::Light),
+        _ => None,
+    }
+}
+
+/// Before the title makes its tone table (`rdx`: the block it is made from).
+unsafe extern "C" fn before_table(regs: *mut Regs) {
+    if !larp_gpu::lut::wanted() {
+        return;
+    }
+    // SAFETY: the thunk's registers; the title's block, which the call reads further than that.
+    let mode = unsafe { (((*regs).rdx as usize + TABLE_FOR) as *const u32).read_unaligned() };
+    if let Some(holds) = table_for(mode) {
+        larp_gpu::lut::next_is_the_table(holds);
+    }
+}
+
+/// After it, before the title's next call.
+unsafe extern "C" fn after_table(_regs: *mut Regs) {
+    if larp_gpu::lut::wanted() {
+        larp_gpu::lut::table_done();
+    }
+}
+
 /// Puts the hooks in, each only if the title's bytes there are the ones known; without one its
 /// controls do nothing and say so.
 ///
@@ -436,6 +492,9 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     place(WEATHER, "the weather's look", call(WEATHER_CALL, before_weather));
     place(GRADE, "the colour grading", call(GRADE_CALL, before_grade));
     place(PACKET | NO_FLARES | NO_LOCAL, "the render packet", call(PACKET_CALL, before_packet));
+    // (Both or none: the second says where the first ends.)
+    let table = call(TABLE_DONE, after_table).and_then(|()| call(TABLE_CALL, before_table));
+    place(LOOK, "the tone table", table);
     // (The benchmark's hook is at the same place and then calls `camera_frame` itself.)
     let camera = if crate::benchflight::frame_hooked() {
         Ok(())
@@ -445,8 +504,8 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     };
     place(NO_DOF, "the camera's frame", camera);
     println!(
-        "picture        colour, exposure and lens controls ready ({} of 4 places), at the title's own until changed (F10)",
-        [WEATHER, GRADE, PACKET, NO_DOF].iter().filter(|&&b| PLACED.load(Ordering::Relaxed) & b != 0).count()
+        "picture        colour, exposure and lens controls ready ({} of 5 places), at the title's own until changed (F10)",
+        [WEATHER, GRADE, PACKET, NO_DOF, LOOK].iter().filter(|&&b| PLACED.load(Ordering::Relaxed) & b != 0).count()
     );
 }
 
@@ -492,7 +551,7 @@ mod tests {
 
     #[test]
     fn each_control_has_a_hook_and_the_default_has_no_work() {
-        let all = GRADE | PACKET | WEATHER | NO_FLARES | NO_LOCAL | NO_DOF;
+        let all = GRADE | PACKET | WEATHER | NO_FLARES | NO_LOCAL | NO_DOF | LOOK;
         assert_eq!(Knob::ALL.iter().fold(0, |b, &k| b | bit(k)), all);
         assert_eq!(all & KEPT, 0);
         for k in Knob::ALL {
@@ -640,13 +699,18 @@ mod tests {
             file.read_exact(&mut bytes).unwrap();
             bytes
         };
-        for (site, target) in [WEATHER_CALL, GRADE_CALL, PACKET_CALL] {
+        for (site, target) in [WEATHER_CALL, GRADE_CALL, PACKET_CALL, TABLE_CALL, TABLE_DONE] {
             assert!(callhook::is_call_to(&read(site, 5), site, target), "{site:#x}");
         }
         assert_eq!(read(0x00F5_1CB0, 9), [0x56, 0x57, 0x48, 0x81, 0xEC, 0xF8, 0, 0, 0]);
         // Where each target begins, and the sizes the grading call copies.
         assert_eq!(read(WEATHER_CALL.1, 8), [0xC5, 0xFA, 0x10, 0x05, 0xA0, 0x2C, 0x9F, 0x03]);
         assert_eq!(read(PACKET_CALL.1, 8), [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54]);
+        // Returns at once while the title's film curve is off, else goes on right behind.
+        assert_eq!(read(TABLE_CALL.1, 13), [0x80, 0x3D, 0x61, 0x91, 0xB7, 0x06, 0x01, 0x0F, 0x84, 0x03, 0, 0, 0]);
+        // The two kinds of screen it has a block for here (60 bytes each): gamma 2.4 and linear.
+        let mut mode = |block: usize| u32::from_le_bytes(read(0x062F_ECC0 + 0x3C * block + 0x24, 4).try_into().unwrap());
+        assert_eq!([mode(0), mode(2)].map(table_for), [Some(Holds::Screen), Some(Holds::Light)]);
         let grade = read(GRADE_CALL.1, 0xE0);
         assert_eq!(grade[..7], [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20]);
         let copies = |size: u32| grade.windows(6).filter(|w| w[..2] == [0x41, 0xB8] && w[2..] == size.to_le_bytes()).count();

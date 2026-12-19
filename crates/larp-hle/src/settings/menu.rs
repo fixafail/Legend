@@ -523,6 +523,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         } else {
             s.menu.open = true;
             super::set_menu_open(true);
+            crate::cube::list_again();
             s.menu.swallow = None;
             show(s);
         }
@@ -921,19 +922,39 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
 /// has each value at once, the file is written once they rest ([`settle`]).
 pub(super) fn slide(s: &mut State, o: usize, to: Pick) {
     if give(s, o, to).is_some() {
-        let (at, changed) = s.menu.unsaved.get_or_insert_with(|| (Instant::now(), Vec::new()));
-        *at = Instant::now();
+        let changed = unsaved(s);
         if !changed.contains(&o) {
             changed.push(o);
         }
     }
 }
 
+/// The look chosen (`crate::cube`) becomes `to`, at once as well.
+pub(super) fn choose_lut(s: &mut State, to: Option<String>) {
+    // (The same again after its file failed: it may be there now.)
+    if s.lut != to || to.is_some() && crate::cube::failed().is_some() {
+        crate::cube::choose(to.as_deref());
+        s.file.set(super::LUT_KEY, to.as_deref().unwrap_or(crate::cube::NONE), larp_game::settings::Page::Picture);
+        s.lut = to;
+        unsaved(s);
+    }
+}
+
+/// The options changed since the file was written, which waits a moment longer.
+fn unsaved(s: &mut State) -> &mut Vec<usize> {
+    let (at, changed) = s.menu.unsaved.get_or_insert_with(|| (Instant::now(), Vec::new()));
+    *at = Instant::now();
+    changed
+}
+
 /// Writes what [`slide`] changed, if anything.
 pub(super) fn settle(s: &mut State) {
     if let Some((_, changed)) = s.menu.unsaved.take() {
         let saved = write(s);
-        let values: Vec<String> = changed.iter().map(|&o| format!("{} {}", s.opts[o].def.key, s.opts[o].text(s.opts[o].wanted))).collect();
+        let mut values: Vec<String> = changed.iter().map(|&o| format!("{} {}", s.opts[o].def.key, s.opts[o].text(s.opts[o].wanted))).collect();
+        if let Some(lut) = &s.lut {
+            values.push(format!("{} {lut}", super::LUT_KEY));
+        }
         println!("settings       menu: {}; {saved}", values.join(", "));
     }
 }
@@ -1594,6 +1615,7 @@ mod dialog_cap_tests {
             path: std::path::PathBuf::new(),
             file: super::super::file::File::parse(""),
             opts: vec![],
+            lut: None,
             menu,
             manager: None,
             live: false,

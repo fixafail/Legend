@@ -7,7 +7,7 @@
 // please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
 
 //! Folders and files inside the settings menu: where a look of one's own is
-//! saved to and loaded from. A folder is read once when it is opened, by a
+//! saved to and loaded from, and where a `.cube` file is picked. A folder is read once when it is opened, by a
 //! thread of its own, so neither the title nor the menu waits for a disk;
 //! closed, nothing of this is there.
 
@@ -19,6 +19,8 @@ use std::sync::{Arc, OnceLock};
 pub(super) enum Purpose {
     SaveLook,
     LoadLook,
+    /// A `.cube` file laid over the picture.
+    PickLut,
 }
 
 impl Purpose {
@@ -26,6 +28,7 @@ impl Purpose {
     fn ending(self) -> &'static str {
         match self {
             Purpose::SaveLook | Purpose::LoadLook => "ini",
+            Purpose::PickLut => "cube",
         }
     }
 }

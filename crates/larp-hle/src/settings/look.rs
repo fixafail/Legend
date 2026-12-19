@@ -13,7 +13,7 @@ mod painter;
 
 use std::path::Path;
 
-use larp_game::settings::{Kind, Page, Target, When};
+use larp_game::settings::{Kind, Knob, Page, Target, When};
 
 use crate::modules::gameinput::mouse;
 
@@ -68,6 +68,8 @@ pub(super) enum Item {
     Export,
     /// Reads such a file, chosen in a dialog, and applies it.
     Import,
+    /// The look from a `.cube` file laid over the picture (`crate::cube`).
+    Lut,
     /// The colours of one's own saved to a file, and loaded from one.
     SaveLook,
     LoadLook,
@@ -138,7 +140,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         COLOURS,
         &[
-            ("look.section.looks", &["*compare", "*save_look", "*load_look"]),
+            ("look.section.looks", &["*lut", "color_lut_strength", "*compare", "*save_look", "*load_look"]),
             (
                 "look.section.light",
                 &[
@@ -243,6 +245,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                                 return Some(Item::Import);
                             }
                             match k {
+                                "*lut" => return Some(Item::Lut),
                                 "*compare" => return Some(Item::Compare),
                                 "*save_look" => return Some(Item::SaveLook),
                                 "*load_look" => return Some(Item::LoadLook),
@@ -311,6 +314,11 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
         Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
+        // (The last one opens the folders.)
+        Item::Lut => {
+            let (looks, now) = luts(s);
+            Some((looks.len() + 1, now))
+        }
         _ => None,
     }
 }
@@ -348,6 +356,10 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
+        Item::Lut => match luts(s).0.into_iter().nth(to) {
+            Some(look) => pick_lut(s, look),
+            None => browse(s, browse::Purpose::PickLut),
+        },
         Item::Compare => compare(s, to != 0),
         Item::Restart | Item::Quit | Item::Export | Item::Import | Item::SaveLook | Item::LoadLook => {}
     }
@@ -378,6 +390,7 @@ fn shown(opt: &super::Opt, zero: usize) -> String {
     match opt.def.target {
         _ if at == zero => "0".to_owned(),
         Target::Sharpening => format!("{:.0}", value * 100.0),
+        Target::Colour(Knob::LutStrength) => format!("{value}"),
         Target::Exposure => format!("{value:+}"),
         Target::Field { .. } => format!("{:+}", at as i64 - zero as i64),
         _ => format!("{value:+}"),
@@ -450,6 +463,52 @@ fn compare(s: &mut State, on: bool) {
     }
 }
 
+// ---------------------------------------------------- a look from a .cube file
+
+/// The looks the row goes through, none first, and which it is at: those in the folder, and the
+/// one chosen if it is another.
+fn luts(s: &State) -> (Vec<Option<String>>, usize) {
+    let mut looks = vec![None];
+    looks.extend(crate::cube::listed().iter().cloned().map(Some));
+    let same = |a: &Option<String>| matches!((a, &s.lut), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b));
+    let now = match looks.iter().position(same) {
+        Some(at) => at,
+        None if s.lut.is_some() => {
+            looks.push(s.lut.clone());
+            looks.len() - 1
+        }
+        None => 0,
+    };
+    (looks, now)
+}
+
+fn lut_name(look: Option<&str>) -> String {
+    look.map_or_else(|| t("menu.choice.off").to_owned(), crate::cube::name_of)
+}
+
+/// Why the look chosen does not show, if so.
+fn lut_trouble() -> Option<String> {
+    if crate::picture::missing(Knob::LutStrength) {
+        return Some(t("status.picture.missing").to_owned());
+    }
+    let why = crate::cube::failed().or_else(|| larp_gpu::lut::given_up().map(str::to_owned))?;
+    Some(larp_core::i18n::format("look.lut.failed", &[&why]))
+}
+
+/// Takes a look. Its strength is full if it was 0, so that it is seen, and 0 again without one.
+fn pick_lut(s: &mut State, look: Option<String>) {
+    compare(s, false);
+    let there = look.is_some();
+    menu::choose_lut(s, look);
+    if let Some(o) = s.opts.iter().position(|o| o.def.target == Target::Colour(Knob::LutStrength)) {
+        match s.opts[o].wanted {
+            None if there => menu::slide(s, o, Some(s.opts[o].def.choices.len() - 1)),
+            Some(_) if !there => menu::slide(s, o, None),
+            _ => {}
+        }
+    }
+}
+
 // ------------------------------------------------------------------ looks
 
 /// Where looks of one's own are kept: beside the settings file.
@@ -458,13 +517,22 @@ fn looks_folder(s: &State) -> std::path::PathBuf {
 }
 
 fn browse(s: &mut State, purpose: browse::Purpose) {
-    let folder = looks_folder(s);
+    let folder = match (purpose, &s.lut) {
+        (browse::Purpose::PickLut, Some(own)) if crate::cube::is_elsewhere(own) => Path::new(own).parent().unwrap_or(Path::new("")).to_owned(),
+        (browse::Purpose::PickLut, _) => super::share::absolute_clean(crate::cube::folder()),
+        _ => looks_folder(s),
+    };
     s.menu.look.browser = Some(browse::Browser::open(purpose, folder));
 }
 
-/// Whether a folder being read has come in since.
+/// Whether a folder or a look being read has come in since.
 pub(super) fn news(s: &mut State) -> bool {
-    s.menu.look.browser.as_mut().is_some_and(browse::Browser::arrived)
+    let looks = crate::cube::news();
+    if looks {
+        // (The list chosen from may be another one now.)
+        s.menu.look.choosing = None;
+    }
+    s.menu.look.browser.as_mut().is_some_and(browse::Browser::arrived) || looks
 }
 
 /// Whether the keyboard writes a name.
@@ -482,12 +550,12 @@ pub(super) fn type_into(s: &mut State, keys: &[u8]) -> bool {
 
 /// The picture's options as they are, written to `file`.
 fn save_look(s: &State, file: &Path) -> Result<(), String> {
-    let entries: Vec<_> = colours(s)
+    let entries: Vec<_> = super::share::look_entry(s)
         .into_iter()
-        .map(|o| {
+        .chain(colours(s).into_iter()        .map(|o| {
             let opt = &s.opts[o];
             super::share::entry("settings", opt.def.key, opt.wanted.map_or("default", |i| opt.def.choices[i].text))
-        })
+        }))
         .collect();
     // Only a file like it is written over: another program's `.ini` is no look.
     if file.exists() {
@@ -500,7 +568,8 @@ fn save_look(s: &State, file: &Path) -> Result<(), String> {
 /// Takes the picture's options from `file`; one it does not name goes back to the game's own.
 fn load_look(s: &mut State, file: &Path) -> Result<(), String> {
     let bytes = super::presets::read(file).map_err(|e| e.to_string())?;
-    let plan = super::share::plan(&super::share::parse(&super::presets::decode(Some(&bytes)))?);
+    let lines = super::share::parse(&super::presets::decode(Some(&bytes)))?;
+    let plan = super::share::plan(&lines);
     let options = colours(s);
     if !plan.settings.iter().any(|(o, _)| options.contains(o)) {
         return Err(t("look.browse.no_look").to_owned());
@@ -511,6 +580,9 @@ fn load_look(s: &mut State, file: &Path) -> Result<(), String> {
             menu::slide(s, o, to);
         }
     }
+    // (Read by itself: a look of one's own may name a file elsewhere on this PC, an import never does.)
+    let lut = lines.iter().rev().find(|l| l.section == "settings" && l.key == super::LUT_KEY).map(|l| l.value.clone());
+    menu::choose_lut(s, lut.filter(|l| crate::cube::can_be(l)));
     menu::settle(s);
     Ok(())
 }
@@ -546,6 +618,10 @@ fn act_in_browser(s: &mut State, act: u32) {
             let (done, key) = match purpose {
                 browse::Purpose::SaveLook => (save_look(s, &file), "look.browse.saved"),
                 browse::Purpose::LoadLook => (load_look(s, &file), "look.browse.loaded"),
+                browse::Purpose::PickLut => {
+                    let picked = crate::cube::value_of(&file).map(|look| pick_lut(s, Some(look)));
+                    (picked.ok_or_else(|| file.display().to_string()), "look.lut.picked")
+                }
             };
             println!("settings       look: {} {}", file.display(), done.as_ref().map_or_else(|e| format!("not taken ({e})"), |()| key.rsplit('.').next().unwrap_or("").to_owned()));
             s.menu.note = Some(match done {
@@ -583,6 +659,9 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 {
                     menu::slide(s, o, None);
                 }
+            }
+            if list.contains(&Item::Lut) {
+                menu::choose_lut(s, None);
             }
             menu::settle(s);
             s.menu.look.ask_reset = false;
@@ -645,6 +724,14 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(Item::LoadLook) => {
                 if act & CONFIRM != 0 {
                     browse(s, browse::Purpose::LoadLook);
+                }
+            }
+            Some(Item::Lut) => {
+                let (looks, now) = luts(s);
+                let n = looks.len();
+                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                if to != now {
+                    pick_lut(s, looks[to].clone());
                 }
             }
             Some(Item::Compare) => {
@@ -944,6 +1031,17 @@ fn view(s: &mut State) -> View {
                     Line::row(t("look.menu_style.label"), style_words[classic].clone(), (Some(classic), 2), LIVE)
                 }
                 Item::Export => Line::row(t("look.share.export.label"), t("look.share.export.value").to_owned(), (None, 1), None),
+                Item::Lut => {
+                    let (looks, now) = luts(s);
+                    Line::Row {
+                        label: t("look.lut.label").to_owned(),
+                        value: lut_name(looks[now].as_deref()),
+                        control: Control::Choice { at: Some(now), of: looks.len() },
+                        dim: s.lut.is_some() && lut_trouble().is_some(),
+                        pending: false,
+                        badge: LIVE,
+                    }
+                }
                 Item::SaveLook => Line::row(t("look.save_look.label"), t("look.save_look.value").to_owned(), (None, 1), None),
                 Item::LoadLook => Line::row(t("look.load_look.label"), t("look.load_look.value").to_owned(), (None, 1), None),
                 Item::Compare => {
@@ -1079,6 +1177,14 @@ fn view(s: &mut State) -> View {
             Vec::new(),
             vec![t("look.share.effect").to_owned()],
         ),
+        Some(Item::Lut) => {
+            let (looks, now) = luts(s);
+            let mut options: Vec<_> = looks.iter().enumerate().map(|(i, look)| (lut_name(look.as_deref()), i == now)).collect();
+            options.push((t("look.lut.other").to_owned(), false));
+            let mut notes: Vec<_> = lut_trouble().into_iter().collect();
+            notes.push(format!("\t{}", super::share::absolute_clean(crate::cube::folder()).display()));
+            (t("look.lut.label").to_owned(), t("look.lut.about").to_owned(), options, notes)
+        }
         Some(Item::SaveLook) => (
             t("look.save_look.label").to_owned(),
             t("look.save_look.about").to_owned(),
@@ -1346,6 +1452,7 @@ fn folder_help(b: &browse::Browser) -> (String, String, Vec<String>) {
     let (title, text) = match b.purpose {
         Purpose::SaveLook => ("look.save_look.label", "look.browse.help_save"),
         Purpose::LoadLook => ("look.load_look.label", "look.browse.help_load"),
+        Purpose::PickLut => ("look.lut.label", "look.lut.help_pick"),
     };
     let mut notes = Vec::new();
     if let Some(name) = &b.sure {
@@ -1356,8 +1463,8 @@ fn folder_help(b: &browse::Browser) -> (String, String, Vec<String>) {
         notes.push(format!("\t{}", t("look.browse.reading")));
     } else if let Some(e) = &b.failed {
         notes.push(larp_core::i18n::format("look.browse.failed", &[e]));
-    } else if b.purpose == Purpose::LoadLook && b.folder.is_some() && !b.entries.iter().any(|e| matches!(e, Entry::File(_))) {
-        notes.push(format!("\t{}", t("look.browse.empty")));
+    } else if b.purpose != Purpose::SaveLook && b.folder.is_some() && !b.entries.iter().any(|e| matches!(e, Entry::File(_))) {
+        notes.push(format!("\t{}", t(if b.purpose == Purpose::PickLut { "look.lut.none" } else { "look.browse.empty" })));
     }
     (t(title).to_owned(), t(text).to_owned(), notes)
 }
@@ -1393,6 +1500,7 @@ fn unused(s: &State, opt: &super::Opt) -> bool {
     match opt.def.key {
         "scaling_mode" => upscaler_on(s),
         "upscaler_mode" => !upscaler_on(s),
+        "color_lut_strength" => s.lut.is_none(),
         _ => false,
     }
 }
@@ -1481,6 +1589,7 @@ mod tests {
                 .iter()
                 .map(|def| Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
                 .collect(),
+            lut: None,
             menu: Default::default(),
             manager: None,
             live: false,
@@ -1625,7 +1734,7 @@ mod tests {
             let last = opt.def.choices.len() - 1;
             assert!(zero == 0 || zero == last || zero * 2 == last, "{}: {zero} of {last}", opt.def.key);
         }
-        assert_eq!(found, 14, "eleven of the picture, gamma, exposure, sharpening");
+        assert_eq!(found, 15, "twelve of the picture, gamma, exposure, sharpening");
         // The game's own gamma is not always 15: where it is, is 0.
         let mut gamma = fresh().opts.into_iter().find(|o| o.def.key == "gamma").unwrap();
         gamma.title = Some(17.0);
@@ -1758,7 +1867,8 @@ mod tests {
         let row = |s: &State, item: Item| rows(&tabs(s)[tab]).iter().position(|i| *i == item).unwrap();
         let wait = |s: &mut State| {
             let began = std::time::Instant::now();
-            while !news(s) {
+            while s.menu.look.browser.as_ref().is_some_and(browse::Browser::is_reading) {
+                news(s);
                 assert!(began.elapsed().as_secs() < 10);
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
@@ -1786,6 +1896,101 @@ mod tests {
         act_on(&mut s, BACK);
         assert!(s.menu.look.browser.is_none());
         assert_eq!(s.menu.look.row[tab], row(&s, Item::LoadLook));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The looks from `.cube` files: gone through, taken from the list and from a folder elsewhere,
+    /// kept, saved, exported, and gone with everything else.
+    #[test]
+    fn a_lut_is_picked_and_kept() {
+        let _held = super::super::test_globals();
+        crate::cube::these_are_listed(&["04-Forest-45", "05-Desert-40", "my; own #1"]);
+        let (mut s, dir, strength) = colour_tab("lut", "color_lut_strength");
+        let tab = s.menu.look.tab;
+        assert_eq!(rows(&tabs(&s)[tab])[0], Item::Lut, "at the top");
+        s.menu.look.row[tab] = 0;
+        let now = |s: &mut State| {
+            let shown = view(s);
+            let Line::Row { value, control: Control::Slider { zero: 0.0, .. }, dim, .. } = &shown.lines[shown.picked + 1] else { panic!("the strength") };
+            (picked(&shown).0, value.clone(), *dim)
+        };
+        let is = |name: &str, strength: &str, dim: bool| (name.to_owned(), strength.to_owned(), dim);
+        assert_eq!(now(&mut s), is(t("menu.choice.off"), "0", true));
+        // One is taken at full strength; its strength then stays from one to the next.
+        act_on(&mut s, RIGHT);
+        assert_eq!(now(&mut s), is("Forest", "100", false));
+        s.opts[strength].wanted = Some(40);
+        act_on(&mut s, RIGHT);
+        assert_eq!(now(&mut s), is("Desert", "40", false));
+        act_on(&mut s, RIGHT);
+        menu::settle(&mut s);
+        let kept = || super::super::layer_value_in(&std::fs::read_to_string(dir.join("settings.ini")).unwrap(), "color_lut");
+        assert_eq!(kept().as_deref(), Some("my; own #1"));
+        // Round the end is none, which is 0, the game's own.
+        act_on(&mut s, RIGHT);
+        assert_eq!(now(&mut s), is(t("menu.choice.off"), "0", true));
+        assert_eq!((s.lut.as_deref(), s.opts[strength].wanted), (None, None));
+        act_on(&mut s, LEFT);
+        assert_eq!(now(&mut s), is("my; own #1", "100", false));
+        // Its name goes into a look and into the export, whatever is in it.
+        let file = dir.join("looks").join("Film.ini");
+        save_look(&s, &file).unwrap();
+        act_on(&mut s, RESET);
+        assert_eq!(now(&mut s), is(t("menu.choice.off"), "0", true));
+        load_look(&mut s, &file).unwrap();
+        assert_eq!(now(&mut s), is("my; own #1", "100", false));
+        let exported = |s: &State| super::super::share::plan(&super::super::share::parse(&super::super::share::render(&super::super::share::snapshot(s))).unwrap());
+        assert_eq!(exported(&s).lut, Some(Some("my; own #1".to_owned())));
+        // Enter lists them, the last line is the way to the folders.
+        act_on(&mut s, CONFIRM);
+        assert_eq!((s.menu.look.choosing, view(&mut s).options.len()), (Some(3), 5));
+        act_on(&mut s, UP);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(now(&mut s).0, "Desert");
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, DOWN);
+        act_on(&mut s, DOWN);
+        act_on(&mut s, CONFIRM);
+        let b = s.menu.look.browser.as_mut().expect("the folders");
+        assert_eq!((b.purpose, b.folder.as_deref().and_then(Path::file_name)), (browse::Purpose::PickLut, Some("luts".as_ref())));
+        // One from elsewhere is kept by its path, stays in the row and in a look, not in an export.
+        std::fs::create_dir_all(dir.join("more")).unwrap();
+        let elsewhere = dir.join("more").join("Night Drive.cube");
+        std::fs::write(&elsewhere, "LUT_3D_SIZE 2\n").unwrap();
+        s.menu.look.browser = Some(browse::Browser::open(browse::Purpose::PickLut, dir.join("more")));
+        let began = std::time::Instant::now();
+        while s.menu.look.browser.as_ref().unwrap().is_reading() {
+            assert!(began.elapsed().as_secs() < 10);
+            news(&mut s);
+        }
+        act_on(&mut s, CONFIRM);
+        assert!(s.menu.look.browser.is_none() && s.menu.note.is_some());
+        assert_eq!(s.lut.as_deref(), elsewhere.to_str());
+        assert_eq!(view(&mut s).options.len(), 6);
+        save_look(&s, &file).unwrap();
+        assert_eq!(exported(&s).lut, None);
+        // (Its eight entries are missing: that is said, and the picture is the game's.)
+        let began = std::time::Instant::now();
+        while crate::cube::failed().is_none() {
+            assert!(began.elapsed().as_secs() < 10);
+        }
+        assert!(view(&mut s).notes[0].contains("0 entries of 8"));
+        assert!(!larp_gpu::lut::wanted());
+        // The whole tab back to the game's own, then the look again, then a look without one.
+        act_on(&mut s, RESET_ALL);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(now(&mut s), is(t("menu.choice.off"), "0", true));
+        assert_eq!(kept().as_deref(), Some("default"));
+        load_look(&mut s, &file).unwrap();
+        assert_eq!(s.lut.as_deref(), elsewhere.to_str());
+        let without: String = std::fs::read_to_string(&file).unwrap().lines().filter(|l| !l.starts_with("color_lut =")).map(|l| format!("{l}\n")).collect();
+        std::fs::write(&file, without.replace("default", "0")).unwrap();
+        load_look(&mut s, &file).unwrap();
+        assert_eq!(s.lut, None);
+        // Nothing of a file of someone else's reaches for a network.
+        std::fs::write(&file, "[legend-settings]\nversion = 1\n[settings]\ncolor_tint = 3\ncolor_lut = \\\\server\\x\\y.cube\n").unwrap();
+        load_look(&mut s, &file).unwrap();
+        assert_eq!(s.lut, None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1872,7 +2077,7 @@ mod tests {
         for (key, at) in [("color_exposure", 115), ("gamma", 13), ("color_contrast", 62), ("color_shadows", 70), ("color_highlights", 135), ("color_saturation", 118), ("color_temperature", 122), ("fx_bloom", 55), ("upscaler_sharpening", 3), ("fx_film_grain", 0)] {
             state.opts.iter_mut().find(|o| o.def.key == key).expect("an option").wanted = Some(at);
         }
-        for (name, row) in [("farbe-eigen", 6), ("farbe-unten", 18)] {
+        for (name, row) in [("farbe-eigen", 8), ("farbe-unten", 20)] {
             state.menu.look.row = vec![row; 12];
             write(name, &view(&mut state));
         }
@@ -1886,6 +2091,23 @@ mod tests {
             }
             write(name, &view(&mut state));
         }
+        state.menu.look.browser = None;
+        crate::cube::these_are_listed(&crate::cube::OURS.map(|o| o.0));
+        state.lut = Some(crate::cube::OURS[1].0.to_owned());
+        state.opts.iter_mut().find(|o| o.def.key == "color_lut_strength").expect("an option").wanted = Some(100);
+        state.menu.look.row = vec![0; 12];
+        let mut shown = view(&mut state);
+        shown.notes = vec!["\tD:\\Legend-FAC\\luts".to_owned()];
+        write("lut", &shown);
+        shown.pad = true;
+        write("lut-pad", &shown);
+        shown.choosing = Some(2);
+        write("lut-auswahl", &shown);
+        state.menu.look.browser = Some(browse::Browser::open(browse::Purpose::PickLut, Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).expect("the tree").join("luts")));
+        while !news(&mut state) {
+            std::thread::yield_now();
+        }
+        write("lut-ordner", &view(&mut state));
         state.menu.look.browser = None;
         std::fs::remove_dir_all(own).expect("removed");
         state.menu.look.tab = 0;

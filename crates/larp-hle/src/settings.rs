@@ -31,7 +31,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
+use larp_game::settings::{BLOCK_SIZE, Kind, LUT_KEY, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, STYLE, TOGGLE, UP, from_pad,
@@ -154,6 +154,8 @@ struct State {
     path: PathBuf,
     file: file::File,
     opts: Vec<Opt>,
+    /// The look chosen, as the file keeps it ([`LUT_KEY`]).
+    lut: Option<String>,
     menu: menu::Menu,
     /// The title's settings manager as the hooks found it, and whether its
     /// update is hooked (changes at once).
@@ -765,9 +767,14 @@ pub fn load(path: PathBuf) {
             path.display()
         );
     }
+    let mut lut = None;
     for e in file.entries() {
         // Read by `larp run` before the title starts.
         if LAYER_KEYS.contains(&e.key) {
+            continue;
+        }
+        if e.key == LUT_KEY {
+            lut = (!crate::cube::is_none(e.value)).then(|| e.value.to_owned());
             continue;
         }
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
@@ -796,6 +803,9 @@ pub fn load(path: PathBuf) {
         if o.def.target != Target::Language || o.written().is_some() {
             ours(o.def.target, o.written());
         }
+    }
+    if lut.is_some() {
+        crate::cube::choose(lut.as_deref());
     }
     let set: Vec<String> = opts
         .iter()
@@ -845,6 +855,7 @@ pub fn load(path: PathBuf) {
         path,
         file,
         opts,
+        lut,
         menu: menu::Menu::default(),
         manager: None,
         live: false,
@@ -1533,6 +1544,7 @@ mod tests {
             path: PathBuf::new(),
             file: file::File::parse(""),
             opts,
+            lut: None,
             menu: menu::Menu::default(),
             manager,
             live: manager.is_some(),
@@ -1725,6 +1737,7 @@ mod tests {
                     title: None,
                     env: None,
                 }],
+                lut: None,
                 menu: menu::Menu::default(),
                 manager: None,
                 live: false,
