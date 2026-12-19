@@ -13,27 +13,29 @@
 Legend is built around one simple rule: **clean compatibility, steady frame pacing, and real engine fixes without ever cutting graphics, dropping shaders, or sneaking in visual shortcuts.**
 
 ### 1. Steady Frame Pacing, Streaming Resilience & Low Overhead
-Open-world driving and flying stay smooth even when GPU-bound with full hardware ray tracing:
-- **Eliminated 28–31 ms streaming buffer hitches:** Background `larp-mip-zero` priming cuts measured `28.7–31.1 ms` synchronous render-thread mip-buffer bursts down to `0.027 ms` within the existing 96 MiB cap.
+Open-world driving and city traversal stay smooth even when GPU-bound with full hardware ray tracing:
+- **Faster & lighter in `v0.4.0`:** Checksummed dirty-page buffer uploads (skipping unchanged pages), AVX2 texture unpacking, `libdeflate` decompression, and post-startup shader-code unloading deliver **`+6.8%` higher city FPS**, **`+9.7%` higher 11.5-minute endurance FPS**, **`350-700 MB` less RAM**, and **`3-5 s` faster startup** with zero visual compromises.
+- **Eliminated 28-31 ms streaming buffer hitches:** Background `larp-mip-zero` priming cuts measured `28.7-31.1 ms` synchronous render-thread mip-buffer bursts down to `0.027 ms` within the existing 96 MiB cap.
 - **Dedicated Async Compute & low-stutter upload pipeline:** Lock-striped copy-queue batching, early DMA overlap, E-core worker quarantine, off-thread texture pre-creation, and streaming-pause synchronization keep frame pacing steady.
-- **Long-session stability & HDD safety:** Memory-leak fixes and self-healing OOM pool recovery for 30+ minute sessions, plus automatic DirectStorage cache protection on seek-bound HDDs and a custom SSD Cache Folder Picker.
+- **Long-session stability & HDD safety:** Memory-leak fixes and self-healing OOM pool recovery for long sessions, plus automatic DirectStorage cache protection on seek-bound HDDs and a custom SSD Cache Folder Picker.
 
-### 2. Unstripped Graphics — Zero Draw Drops, Zero DXIL Validator Errors
+### 2. Unstripped Graphics - Zero Draw Drops, Zero DXIL Validator Errors
 Performance and stability in Legend **never** come from turning off in-game denoisers, hiding Series S downgrades inside Series X presets, or dropping draw calls. Instead, Legend fixes real rendering and compiler bugs at the root:
-- **Zero DXIL validator errors (`152 → 0` across the full game corpus):** Fixed DXIL signature declaration order (`78 → 0`), unread packed water-shader input interpolation (`3 → 0`), and added an in-game **native mesh-shader output linker** (`71 → 0`, `241/241` Wave32 & Wave64 valid, `312/312` D3D12 debug-layer pipelines with `0` new errors; `25,765/25,765` offline validated modules).
+- **Lighting, water & GI Ultra fixes (`v0.4.0`):** Eliminated white lighting patches on affected NVIDIA cards (confirmed on RTX 3060 Ti across 332 translation/replacement sites), fixed GI Ultra light probes (`2,370 -> 0` out-of-cell probes at 1440p), split oversized 4K/GI Ultra lighting dispatches over D3D12's 65,535-group limit, eliminated thin red night-water edges on 8 GB cards (`102-150 -> 0` red pixels/frame), and fixed flickering right-edge water dots at 1440p without upscaler.
+- **Zero DXIL validator errors (`152 -> 0` across the full game corpus):** Fixed DXIL signature declaration order (`78 -> 0`), unread packed water-shader input interpolation (`3 -> 0`), and added an in-game **native mesh-shader output linker** (`71 -> 0`, `241/241` Wave32 & Wave64 valid, `312/312` D3D12 debug-layer pipelines with `0` new errors; `25,765/25,765` offline validated modules).
 - **Windows AMD RDNA 2 / 3 / 4 crash fixes (`amdxc64.dll`):** Descriptor-heap scalarization (`LARP_HEAP_FIRST_LANE`), RDNA 2 non-uniform compute protection (`LARP_HEAP_NONUNIFORM`), native Wave64 fixes (`2,682/2,682` compute shaders validated offline), and sparse geometry tile-after-copy ordering (`LARP_TILES_AFTER_COPIES`).
 - **Clean shadows (no blocky road shadows):** Fixed a signed/unsigned bitfield bug affecting the game's tiled shadow shaders.
 - **Full hair rendering on 8 GB GPUs (`80/80` pipelines):** Fixed a host buffer-binding rejection that previously dropped up to half of all hair-strand compute pipelines on 8 GB cards.
-- **Correct 3D clouds & volumetric fog:** Fixed the 3D volume texture mip layout against AMD's reference address library (2.38 million corrupted bytes → `0`).
-- **Sharper roads, signs and distant textures:** Legend restores the title's secondary mip bias (`MipLODBiasSecondary`, word 12 of `CreateSamplerX`) for DLSS, FSR and Series S TAA2U — selecting finer texture detail without adding a sharpening filter (`Cache: NONE`).
-- **Crisper texture filtering & reflections:** Fixed `ANISO_POINT` sampler blurring (8 real title samplers) and preserved explicit cube-map LOD clamps across **29 pixel shaders (248 sites)** — verified bit-for-bit on real GPU hardware.
+- **Correct 3D clouds & volumetric fog:** Fixed the 3D volume texture mip layout against AMD's reference address library (2.38 million corrupted bytes -> `0`).
+- **Sharper roads, signs and distant textures:** Legend restores the title's secondary mip bias (`MipLODBiasSecondary`, word 12 of `CreateSamplerX`) for DLSS, FSR and Series S TAA2U - selecting finer texture detail without adding a sharpening filter (`Cache: NONE`).
+- **Crisper texture filtering & reflections:** Fixed `ANISO_POINT` sampler blurring (8 real title samplers) and preserved explicit cube-map LOD clamps across **29 pixel shaders (248 sites)** - verified bit-for-bit on real GPU hardware.
 - **Intact 16-bit surface & lighting data:** Fixed 16-bit packed typed buffer loads across all channel widths.
-- **Complete ray-traced shadow & reflection fidelity (`v0.3.3`):** Eliminates vehicle/depth-edge dark shadow tiles (`8,302 → 0` missing mappings across `1,185,571` live night checks) via an extended 64-lights/tile local shadow classifier, fixes Wave64→Wave32 register-retry synchronization, lamp shadow atlas bit packing, foliage sun-shadow cutout alpha tests, and GI Ultra full-resolution reflections & NaN safety.
+- **Complete ray-traced shadow & reflection fidelity (`v0.3.3`):** Eliminates vehicle/depth-edge dark shadow tiles (`8,302 -> 0` missing mappings across `1,185,571` live night checks) via an extended 64-lights/tile local shadow classifier, fixes Wave64->Wave32 register-retry synchronization, lamp shadow atlas bit packing, foliage sun-shadow cutout alpha tests, and GI Ultra full-resolution reflections & NaN safety.
 
 ### 3. Built & Tested for Both 8 GB and 16+ GB GPUs
 Legend is designed and tested for both **8 GB VRAM / 16 GB RAM** systems (Series S profile) and **16+ GB VRAM / 32 GB RAM** systems (Series X profile), with dedicated live 8 GB hardware verification on major platform updates:
-- **Sharper nearby textures on 8 GB cards (verified in `v0.3.0`):** In the completed Series S comparisons on RTX 3060 Ti (8 GB / 16 GB RAM), time at maximum VRAM pressure fell from `63–78%` to `0.00%`, and the close-range detail band stayed active for `100%` of both runs.
-- **Auto-protected hardware presets:** Automatically configures safe, crash-free defaults for your detected GPU, VRAM, RAM, and monitor — plus an optional **experimental 1440p override** for 8 GB cards.
+- **Verified 8 GB endurance & visuals (`v0.4.0`):** On an RTX 3060 Ti (8 GB VRAM, i7-7700K, 16 GB RAM), an 11.5-minute 19.0 km endurance run completed with `0` crashes, `0` in-play shader compiles, peak VRAM `6,148 / 7,250 MB`, **`500-790 MB` more free system RAM**, `0/24` red night-water edge artifacts (`102-150 -> 0`), and fully resolved white lighting patches.
+- **Five clear auto-protected presets:** **Legend Series X Pro**, **Legend Series X**, **Legend Series S**, **Legend Boost**, and **Legend Max FPS** - automatically matching your detected GPU, VRAM, RAM, and monitor (plus Windows 11 HAGS detection and an optional experimental 1440p override for 8 GB cards).
 
 ### 4. Tear-Free by Default, Modern Display Features & Built-In HUD
 - **Tear-Free presentation out of the box** (with an explicit **Allow Tearing (Low Latency · VRR)** toggle for G-SYNC / FreeSync users; Frame Generation launches automatically preserve tearing as required).
@@ -46,10 +48,10 @@ Legend is designed and tested for both **8 GB VRAM / 16 GB RAM** systems (Series
 - **Foreign & Risky `settings.ini` Guard:** Automatically detects leftover foreign keys from other setups and risky `[untested]` VRAM/texture overrides on `≤ 8 GB` cards (strictly read-only), with safe 1-click cleanup backed by a byte-verified backup.
 - **Byte-for-byte verified Auto-Backup:** Before anything is overwritten, Legend creates a timestamped backup under `data\backups\` and verifies **every single file byte-for-byte**. Your original game folder is strictly read-only, and Legend's built-in updater never touches your saves.
 
-### 6. One Portable Executable — Zero Setup Hassle
-- **Single binary (`Legend-FAC.exe`):** Combines the native C64/Amiga-inspired launcher, lossless `settings.ini` editor, SHA-256-verified GitHub auto-updater, and the game runtime — no Electron, no WebView2, no background bloat.
+### 6. One Portable Executable - Zero Setup Hassle
+- **Single binary (`Legend-FAC.exe`):** Combines the native C64/Amiga-inspired launcher (with monitor-VSync-locked C64 prestart intro), lossless `settings.ini` editor, SHA-256-verified GitHub auto-updater, and the game runtime - no Electron, no WebView2, no background bloat.
 - **Smart Multi-GPU Selection & Pre-Flight Check:** Always picks your real high-performance discrete GPU (never accidentally falling back to an iGPU or virtual display) and clearly reports missing GPU capabilities instead of closing silently.
-- **1-Click NVIDIA 2 GB Shader Heap Setup:** Prevents `0x887A0005` Device Removed crashes on NVIDIA GPUs without manual registry or profile editing.
+- **Verified NVIDIA 2 GB Shader Heap Setup:** Checks before every start that the 2 GB shader heap repair is truly active, preventing `0x887A0005` Device Removed crashes on NVIDIA GPUs without manual profile editing.
 
 ---
 
@@ -72,20 +74,34 @@ Legend is designed and tested for both **8 GB VRAM / 16 GB RAM** systems (Series
 
 ---
 
-## Verified Measurements (`v0.3.x`)
+## Verified Measurements (`v0.4.0`)
 
-Measured on the deterministic 60-second Vice City flight (`tools/bench/routes/vice_city_player_60s.flight` + `vice_city_camera.pad`, warm shader cache, 10 s warmup, 0 errors and 0 dropped draws):
+> **16 GB Test System:** NVIDIA GeForce RTX 4080 16 GB · Intel Core i9-12900K · 32 GB RAM · NVIDIA 621.47 · `series-x` · `2560x1440` Borderless · DLSS Quality (1712x960 internal) · Full Textures · RT Local Shadows High · Frame Generation Off · Reflex On · Warm Shader Cache.
 
-> **16 GB Test System:** NVIDIA GeForce RTX 4080 16 GB · Intel Core i9-12900K · 32 GB RAM · NVIDIA 596.49 · `series-x` · `2560×1440` Borderless · DLSS Quality · Full Hardware Ray Tracing (DXR Tier 1.2) · Frame Generation Off · Reflex On.
+### 1. 11.5-Minute Street-Level Endurance Traverse (`685 s` · `19.0 km` · `5 m` height · `100 km/h`)
+Measured across an automated 19.0 km open-world city & road traverse (`~4,324` draws/frame avg, `0` errors, `0` stalls, `0` dropped draws, single 685 s pass per build):
 
-| Release / Verification Run | Flights | Avg FPS | 1% Low | 0.1% Low | Worst / P95 | Errors / Drops / Misses | Notes |
+| Build | Frames | Avg FPS | 1% Low | 0.1% Low | P50 | P95 | P99 | Worst Frame | Errors / Drops |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`v0.3.3` baseline (`4198693`)** | 36,396 | 53.13 FPS | 32.34 FPS | 28.80 FPS | 18.54 ms | 26.80 ms | 29.32 ms | 57.34 ms | `0 / 0` |
+| **`v0.4.0-rc4` (`89a1762`)** | 38,624 | 56.39 FPS | 34.50 FPS | 31.75 FPS | 17.27 ms | 25.66 ms | 27.93 ms | 51.24 ms | `0 / 0` |
+| **`v0.4.0` (`p12` / release)** | **39,932** | **58.30 FPS** (`+9.7%`) | **34.67 FPS** (`+7.2%`) | **30.13 FPS** (`+4.6%`) | **16.61 ms** | **24.88 ms** | **27.25 ms** | **49.45 ms** (`-7.89 ms`) | **`0 / 0`** |
+
+### 2. Dense City Route (4 Mirrored Runs Each, `1440p` · DLSS Quality · Series X)
+Measured in mirrored order on the same dense Vice City route (`0` overlap between `v0.3.3` and `v0.4.0` runs, `0` errors / `0` dropped draws):
+
+| Release | Runs | Avg FPS | 1% Low | 0.1% Low | P95 | P99 | Notes |
 |---|---:|---:|---:|---:|---:|---:|---|
-| **`v0.3.1` final RC (`82e0179`)** | 1× 60 s | **37.47 FPS** | **31.02 FPS** | **29.88 FPS** | `34.61 ms` worst · `1.10 ms` ΔP95 | `0 / 0 / 0` | Mip read-buffer priming (`28.7–31.1 ms → 0.027 ms`) |
-| **`v0.3.2` (`cce8ac1` / FX03 RC)** | 4× 60 s | **37.02 FPS** | **26.41 FPS** | **18.82 FPS** | `30.73 ms` P95 · `0.0000 m` drift | `0 / 0 / 0` | `152 → 0` DXIL validator errors, streaming-pause sync, `settings.ini` guard |
+| **`v0.3.3` baseline (`4198693`)** | 4x | 37.60 FPS | 28.27 FPS | 23.37 FPS | 30.61 ms | 32.97 ms | Stock `v0.3.3` baseline |
+| **`v0.4.0` (`p11`/`p12`)** | 4x | **40.14 FPS** (`+6.8%`) | **30.02 FPS** (`+6.2%`) | **26.16 FPS** (`+11.9%`) | **28.69 ms** | **30.96 ms** | `350-700 MB` less RAM, `3-5 s` faster start |
+| **`v0.4.0` release (new HUD + Color/LUT)** | mirrored pairs | **40.41 FPS** (all 0) / **40.36 FPS** (LUT + all sliders) | - | - | - | - | `0` measurable FPS cost vs. pre-HUD `p12` (`39.86-40.39 FPS`), `2,475/2,475` tests passed |
 
-*Honest note on run variance: Open-world traffic, pedestrian, and streaming simulation still introduce natural run-to-run variance across flights. `v0.3.2` focuses on complete DXIL shader compliance (`152 → 0`), streaming-pause synchronization, and `settings.ini` safety rather than promised FPS gains over `v0.3.1`.*
+### 3. Live 8 GB Hardware Verification (`v0.4.0`)
+> **8 GB Test System:** NVIDIA GeForce RTX 3060 Ti 8 GB · Intel Core i7-7700K (4C/8T) · 16 GB RAM · NVIDIA 610.88 · `1920x1080` · DLSS Quality.
 
-**8 GB live verification (`v0.3.0` · RTX 3060 Ti, 16 GB RAM, Series S, 1080p):** In two completed 1080p comparison runs per version during the `v0.3.0` sign-off, Legend created `80/80` hair pipelines (`v0.2.1` created `40/80`) and reduced dropped draws per frame from `9–15` to `0`. Time at VRAM pressure stage 4 fell from `63–78%` to `0.00%`. The close-range texture band stayed active for `100%` of each run (up from `10–36%`), peak process RAM fell by ~500 MiB, and both scored runs recorded `0` errors, panics, crashes, or drops. *(Live 8 GB and native AMD/Intel hardware testing for `v0.3.1`/`v0.3.2` relies on offline Wave32/Wave64 corpus validation, D3D12 debug-layer pipeline checks, and unit tests.)*
+- **11.5-minute endurance traverse (`685 s`, `19.0 km`):** Completed with `0` crashes, `0` in-play shader compiles, peak VRAM `6,148 / 7,250 MB`, and **`500 to 790 MB` more free system RAM** from minute 4 onward (`1,457 MB` vs. `668 MB` free in minute 11), with no memory leak compared to `rc4`.
+- **Visual fixes verified live on 8 GB:** White lighting patches fully resolved (`332` sites fixed across translation & replacements) and thin red night-water edge artifacts eliminated (`102-150 -> 0` red pixels across `24/24` captures).
+- **Honest scope note:** Where an old 4-core CPU is the bottleneck (`i7-7700K`), average FPS stayed unchanged while free system RAM improved significantly. The new `F9`/`F10` HUD and Color/LUT controls were verified live on the RTX 4080; AMD and Intel GPUs were checked offline via Microsoft's DXIL validator (`25,765/25,765` modules, `0` errors).
 
 ---
 
