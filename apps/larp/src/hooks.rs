@@ -5,6 +5,8 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use crate::onewriter::{Claim, OneWriter};
+
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
@@ -1708,27 +1710,25 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 
 /// The two functions that bind a global block's shared table, as they
 /// were; where the title's byte per block is and how many blocks there are;
-/// the lock one thread holds while a block's table is rewritten; first
-/// binds that took the lock, and those of them that found another thread
-/// holding it.
+/// which thread rewrites which block's table; first binds that rewrote one,
+/// and those that found another thread rewriting the same.
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static GLOBAL_TABLE_WRITERS: OneWriter<GLOBAL_TABLES_MOST> = OneWriter::new();
 static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-thread_local! {
-    /// This thread is inside a bind that holds the lock (a block's setter
-    /// may bind another block).
-    static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
+/// More than the title has blocks (62); the last slot is no block's.
+const GLOBAL_TABLES_MOST: usize = 64;
 
 /// In place of `desc_global_table_bind_gfx_q(context, block)` and
 /// `desc_global_table_bind_compute_q(context, block)`: the function, with
-/// one thread at a time in it while the block's byte says its table is not
-/// written this frame. The first thread rewrites the table and sets the
-/// byte; the others wait, find the byte set and bind the address alone, so
-/// no thread rewrites a table that another already records draws from
-/// (`larp_game::hooks::GlobalTables`). A bind that finds the byte set
-/// takes no lock: the byte is set after the last entry is written.
+/// one thread at a time in it per block while the block's byte says its
+/// table is not written this frame. The first thread rewrites the table and
+/// sets the byte; the others wait, find the byte set and bind the address
+/// alone, so no thread rewrites a table that another already records draws
+/// from (`larp_game::hooks::GlobalTables`). A bind that finds the byte set
+/// asks for nothing: the byte is set after the last entry is written.
+/// Threads that rewrite the tables of different blocks go on side by side,
+/// as on the console ([`crate::onewriter`]).
 ///
 /// The title takes no lock here: two threads that find the byte clear both
 /// rewrite the table, and a rewrite first writes the entry of the render
@@ -1742,32 +1742,30 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
-        // SAFETY: the title's array of a byte per block, in its image.
-        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+    let written = || {
+        index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+            // SAFETY: the title's array of a byte per block, in its image.
+            && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0
+    };
+    if written() {
         return original(context, block);
     }
-    let held = match GLOBAL_TABLE_LOCK.try_lock() {
-        Ok(held) => held,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
-            if waited.is_power_of_two() {
-                tracing::debug!(
-                    "global tables: a frame's first bind found another thread in one {waited} times so far, of {} \
-                     first binds",
-                    GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
-                );
-            }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    let slot = index.min(GLOBAL_TABLES_MOST - 1);
+    let claim = GLOBAL_TABLE_WRITERS.claim(slot, crate::onewriter::this_thread(), written, || {
+        let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
+        if waited.is_power_of_two() {
+            tracing::debug!(
+                "global tables: a frame's first bind found another thread in the same one {waited} times so far, of \
+                 {} first binds",
+                GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
+            );
         }
-    };
-    GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    GLOBAL_TABLE_INSIDE.set(true);
+    });
     let result = original(context, block);
-    GLOBAL_TABLE_INSIDE.set(false);
-    drop(held);
+    if claim == Claim::Mine {
+        GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        GLOBAL_TABLE_WRITERS.done(slot);
+    }
     result
 }
 

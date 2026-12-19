@@ -17,6 +17,7 @@ mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+mod onewriter;
 mod pieces;
 mod prewarm;
 mod precompile;
