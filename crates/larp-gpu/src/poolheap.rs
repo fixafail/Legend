@@ -45,6 +45,13 @@
 //! buffers. A member made after the layout, or whose description is not
 //! the one laid out, gets memory of its own as before (counted).
 //!
+//! One kind of target overlaps nothing ([`half_packed_target`]): what the
+//! water's traced reflections show depends on what lies over their target
+//! in the heap, which is not what lies there on the console: red edges on
+//! water at night (RTX 3060 Ti, 8 GB). In memory of its own they are gone.
+//! Such a member is moved out once everything is packed ([`apart`]), so
+//! every other member stays where it was.
+//!
 //! A placed resource holds its heap (private data), so a layout whose
 //! reservation the title freed is dropped here and its heap goes with the
 //! last resource in it.
@@ -451,6 +458,33 @@ fn shoreline_split(a: &One, b: &One, common: u64) -> bool {
     shoreline_pair(a, b) && (common != a.bytes || common != b.bytes || a.size != b.size)
 }
 
+/// Whether `one` is a packed float target (R11G11B10F, written as a target
+/// and unordered) of half the size of another one among `ones`: what the
+/// title traces its reflections and light into at half the render size, and
+/// the steps of its bloom. The water's is the one whose memory is seen: the
+/// title takes it into use with the discard flag, the resolves of the rays
+/// and 09a73f5bcb3ee2e8 write it, 9a33a94e28209a2f reads it. Moving it alone
+/// took the red away, moving other targets did not. The title says nothing
+/// here that tells it from the others, which come to 6 to 18 MiB together.
+fn half_packed_target(one: &One, ones: &[One]) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS as UAV,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
+    let target = |d: &D3D12_RESOURCE_DESC| {
+        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && d.Format == DXGI_FORMAT_R11G11B10_FLOAT
+            && d.Flags == (UAV | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+            && d.MipLevels == 1
+            && d.DepthOrArraySize == 1
+    };
+    let d = &one.desc;
+    target(d)
+        && ones.iter().any(|o| {
+            target(&o.desc) && o.desc.Width == 2 * d.Width && u64::from(o.desc.Height) == 2 * u64::from(d.Height)
+        })
+}
+
 type Interval = (u64, u64, usize);
 
 fn heap_size(there: &[Interval], ones: &[One]) -> (u64, u64) {
@@ -548,6 +582,34 @@ fn pack(
     }
 }
 
+/// Moves each of `alone` that overlaps another member in `packing` to the
+/// lowest offset of its heap where it overlaps none (a gap, or behind the
+/// last), and leaves every other member where it was packed: how many moved.
+fn apart(ones: &[One], alone: &[usize], packing: &mut Packing) -> usize {
+    let mut moved = 0;
+    for &i in alone {
+        let one = &ones[i];
+        let there = &mut packing.placed[one.heap];
+        let free = |there: &[Interval], at: u64| {
+            there.iter().all(|&(from, to, j)| j == i || to <= at || from >= at + one.size)
+        };
+        if free(there, packing.offsets[i]) {
+            continue;
+        }
+        let at = std::iter::once(0)
+            .chain(there.iter().filter(|p| p.2 != i).map(|p| p.1.next_multiple_of(one.alignment)))
+            .filter(|&at| free(there, at))
+            .min()
+            .expect("the aligned end of the last interval is free");
+        for p in there.iter_mut().filter(|p| p.2 == i) {
+            *p = (at, at + one.size, i);
+        }
+        packing.offsets[i] = at;
+        moved += 1;
+    }
+    moved
+}
+
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
@@ -626,7 +688,17 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     } else {
         Some(pack(&ones, &shares, &[], heaps_n, Rules::default()).total(&ones))
     };
-    let Packing { placed, offsets, split, rejected } = pack(&ones, &shares, &common, heaps_n, rules);
+    let mut packing = pack(&ones, &shares, &common, heaps_n, rules);
+    let alone: Vec<usize> = (0..ones.len()).filter(|&i| half_packed_target(&ones[i], &ones)).collect();
+    let shared = packing.total(&ones);
+    let moved = apart(&ones, &alone, &mut packing);
+    tracing::info!(
+        alone = alone.len(),
+        moved,
+        more_bytes = packing.total(&ones) - shared,
+        "alias pool: the half-size packed float targets overlap nothing"
+    );
+    let Packing { placed, offsets, split, rejected } = packing;
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
     } else {
@@ -872,6 +944,55 @@ mod tests {
         let reduced = pack(&ones, &shares, &common, 1, cap);
         assert_eq!(reduced.rejected, 1);
         assert_eq!(reduced.offsets, [2 * p, 0]);
+    }
+
+    /// The half-size packed float targets come out of what they were packed over; nothing else
+    /// moves, and one that overlaps nothing stays.
+    #[test]
+    fn half_packed_targets_overlap_nothing_and_the_rest_stays() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT};
+        let p = PAGE as u64;
+        let both = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let target = |n: usize, width: u64, height: u32, size: u64| {
+            let mut one = placed_member(n * PAGE, size, size);
+            one.desc.Width = width;
+            one.desc.Height = height;
+            one.desc.Format = DXGI_FORMAT_R11G11B10_FLOAT;
+            one.desc.Flags = both;
+            one
+        };
+        let full = target(0, 1712, 960, 4 * p);
+        let half = target(1, 856, 480, p);
+        let other = target(2, 854, 480, p);
+        let mut wide = target(3, 856, 480, p);
+        wide.desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        let mut read = target(4, 856, 480, p);
+        read.desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let second = target(5, 856, 480, p);
+        let ones = [full, half, other, wide, read, second];
+        let is: Vec<bool> = ones.iter().map(|o| half_packed_target(o, &ones)).collect();
+        assert_eq!(is, [false, true, false, false, false, true]);
+        assert!(!half_packed_target(&ones[1], &ones[1..]), "half of nothing");
+
+        // All share one page: all are packed at 0, over the full one.
+        let shares = vec![vec![true; ones.len()]; ones.len()];
+        let mut packing = pack(&ones, &shares, &[], 1, Rules::default());
+        assert_eq!(packing.offsets, [0; 6]);
+        assert_eq!(apart(&ones, &[1, 5], &mut packing), 2);
+        assert_eq!(packing.offsets, [0, 4 * p, 0, 0, 0, 5 * p]);
+        assert_eq!(packing.total(&ones), 6 * p);
+        assert_eq!(apart(&ones, &[1, 5], &mut packing), 0, "they overlap nothing now");
+
+        // A gap is taken before the heap grows, at the member's own alignment.
+        let mut packing = Packing {
+            offsets: vec![0, 2 * p, 6 * p, 2 * p, 2 * p, 8 * p],
+            placed: vec![vec![(0, 4 * p, 0), (2 * p, 3 * p, 1), (6 * p, 7 * p, 2), (2 * p, 3 * p, 3), (2 * p, 3 * p, 4), (8 * p, 9 * p, 5)]],
+            split: 0,
+            rejected: 0,
+        };
+        assert_eq!(apart(&ones, &[1, 5], &mut packing), 1);
+        assert_eq!(packing.offsets, [0, 4 * p, 6 * p, 2 * p, 2 * p, 8 * p]);
+        assert_eq!(packing.total(&ones), 9 * p);
     }
 
     #[test]
