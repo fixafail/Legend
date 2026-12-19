@@ -290,7 +290,7 @@
         "setting.fur_display_quality.label": "Kürk kalitesi",
         "setting.gamma.about": "Görüntü gaması, varsayılan 15 değerinde 2,4 (gamma x 0,0533 + 1,6).",
         "setting.gamma.label": "Gama",
-        "setting.global_illumination_quality.about": "Küresel aydınlatma kalitesi.",
+        "setting.global_illumination_quality.about": "Küresel aydınlatma kalitesi. Düşük seviyede geceleri lambaların yakınında titrer.",
         "setting.global_illumination_quality.label": "Küresel aydınlatma",
         "setting.graphics_quality_preset.about": "Oyunun grafik ön ayar numarası; okuyucu bulunamadı.",
         "setting.graphics_quality_preset.label": "Grafik ön ayarı",

@@ -293,7 +293,7 @@
         "setting.fur_display_quality.label": "Qualité fourrure",
         "setting.gamma.about": "Gamma de l'image, 2,4 à la valeur par défaut 15 (gamma x 0,0533 + 1,6).",
         "setting.gamma.label": "Gamma",
-        "setting.global_illumination_quality.about": "Qualité de l'illumination globale.",
+        "setting.global_illumination_quality.about": "Qualité de l'illumination globale. Au niveau bas, elle scintille la nuit près des lampes.",
         "setting.global_illumination_quality.label": "Illumination globale",
         "setting.graphics_quality_preset.about": "Numéro de préréglage graphique du titre ; aucun lecteur trouvé.",
         "setting.graphics_quality_preset.label": "Préréglage graphique",

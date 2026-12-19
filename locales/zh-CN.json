@@ -293,7 +293,7 @@
         "setting.fur_display_quality.label": "毛发显示品质",
         "setting.gamma.about": "画面伽马值，游戏默认 15 对应 2.4（gamma x 0.0533 + 1.6）。",
         "setting.gamma.label": "伽马值",
-        "setting.global_illumination_quality.about": "全局光照品质。",
+        "setting.global_illumination_quality.about": "全局光照品质。低档在夜间灯光附近会闪烁。",
         "setting.global_illumination_quality.label": "全局光照品质",
         "setting.graphics_quality_preset.about": "游戏画质预设编号，未发现读取方。",
         "setting.graphics_quality_preset.label": "画质预设",

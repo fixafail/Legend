@@ -291,7 +291,7 @@
         "setting.fur_display_quality.label": "Calidad del pelaje",
         "setting.gamma.about": "La gamma de la imagen, 2,4 con el valor por defecto del juego de 15 (gamma x 0,0533 + 1,6).",
         "setting.gamma.label": "Gamma",
-        "setting.global_illumination_quality.about": "Calidad de la iluminación global.",
+        "setting.global_illumination_quality.about": "Calidad de la iluminación global. En bajo parpadea cerca de las lámparas de noche.",
         "setting.global_illumination_quality.label": "Calidad de iluminación global",
         "setting.graphics_quality_preset.about": "Número del preajuste gráfico del juego; no se encontró quién lo lee.",
         "setting.graphics_quality_preset.label": "Preajuste de calidad gráfica",

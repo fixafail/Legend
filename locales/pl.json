@@ -289,7 +289,7 @@
         "setting.fur_display_quality.label": "Jakość futra",
         "setting.gamma.about": "Gamma obrazu: 2,4 przy domyślnej wartości gry 15 (gamma x 0,0533 + 1,6).",
         "setting.gamma.label": "Gamma",
-        "setting.global_illumination_quality.about": "Jakość oświetlenia globalnego.",
+        "setting.global_illumination_quality.about": "Jakość oświetlenia globalnego. Na niskim poziomie migocze nocą w pobliżu lamp.",
         "setting.global_illumination_quality.label": "Oświetlenie globalne",
         "setting.graphics_quality_preset.about": "Numer presetu graficznego gry; nie znaleziono miejsca, w którym jest odczytywany.",
         "setting.graphics_quality_preset.label": "Preset graficzny",

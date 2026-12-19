@@ -290,7 +290,7 @@
         "setting.fur_display_quality.label": "Qualità del pelo",
         "setting.gamma.about": "Il gamma dell'immagine, 2,4 al valore predefinito del gioco di 15 (gamma x 0,0533 + 1,6).",
         "setting.gamma.label": "Gamma",
-        "setting.global_illumination_quality.about": "Qualità dell'illuminazione globale.",
+        "setting.global_illumination_quality.about": "Qualità dell'illuminazione globale. Al livello basso sfarfalla di notte vicino ai lampioni.",
         "setting.global_illumination_quality.label": "Qualità dell'illuminazione globale",
         "setting.graphics_quality_preset.about": "Il numero del preset grafico del gioco; non è stato trovato nessun lettore.",
         "setting.graphics_quality_preset.label": "Preset qualità grafica",

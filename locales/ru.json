@@ -287,7 +287,7 @@
     "setting.fur_display_quality.label": "Качество меха",
     "setting.gamma.about": "Гамма изображения: 2.4 при стандартном значении игры 15 (гамма x 0.0533 + 1.6).",
     "setting.gamma.label": "Гамма",
-    "setting.global_illumination_quality.about": "Качество глобального освещения (GI).",
+    "setting.global_illumination_quality.about": "Качество глобального освещения (GI). На низком уровне ночью мерцает возле фонарей.",
     "setting.global_illumination_quality.label": "Глобальное освещение",
     "setting.graphics_quality_preset.about": "Номер графического пресета игры; чтение этой опции в игре не найдено.",
     "setting.graphics_quality_preset.label": "Пресет графики",

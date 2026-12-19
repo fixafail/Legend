@@ -515,11 +515,13 @@ fn inline_comment(line: &str) -> Option<&str> {
 /// The title's own quality levels that `Legend Max FPS` sets to `low`, besides
 /// [`GraphicsSettings::rt_local_shadows`]. Only levels of effects. Nothing here leaves out
 /// objects or draws, limits streaming, or is a switch known to draw wrong.
-/// Measured on an RTX 4080 (city, 1440p, Series S at performance scale): 17.8 ms on the card
-/// against 18.5 at the title's defaults, and no new message of the D3D12 debug layer.
+/// The indirect light is not among them: `global_illumination_quality = low` alone makes the
+/// light near lamps flicker at night, and neither console uses that level by default.
+/// Measured on an RTX 4080 (city, 1440p, Series S at performance scale), then still with the
+/// indirect light at `low`: 17.8 ms on the card against 18.5 at the title's defaults, and no new
+/// message of the D3D12 debug layer. Leaving the indirect light alone cost no measurable time.
 pub const ENGINE_LOWEST_KEYS: &[&str] = &[
     "directional_shadow_quality",
-    "global_illumination_quality",
     "lighting_quality",
     "local_shadow_quality",
     "mirror_quality",
@@ -1788,6 +1790,8 @@ mod tests {
                 let setting = larp_game::settings::SETTINGS.iter().find(|s| s.key == *key).expect(key);
                 assert!(setting.choices.iter().any(|c| c.text == "low" && c.value == 0.0), "{key}");
             }
+            // At `low` the indirect light flickers near lamps: it keeps the console's level.
+            assert!(ini.get("global_illumination_quality").is_none());
             assert!(!audit_settings_ini(&ini, &hw).needs_attention());
             assert_eq!(audit_settings_ini(&ini, &hw).untested_overrides, ["tree_quality"]);
 

@@ -483,7 +483,7 @@ pub const fn preset_benefits(preset: HardwarePreset, lang: UiLang) -> PresetBene
         (HardwarePreset::MaxFps, UiLang::En) => PresetBenefits {
             tagline: "The most frames per second, picture second.",
             points: [
-                "Everything the game itself offers for speed is turned to the fast side.",
+                "The game's own effects are set to the fast side. Only its indirect light is not: it would flicker.",
                 "Streets, traffic and people stay complete. Shadows, light and water look simpler.",
                 "Choose another preset and the effects return to the game's defaults.",
             ],
@@ -491,7 +491,7 @@ pub const fn preset_benefits(preset: HardwarePreset, lang: UiLang) -> PresetBene
         (HardwarePreset::MaxFps, UiLang::De) => PresetBenefits {
             tagline: "So viele Bilder pro Sekunde wie möglich, die Optik kommt danach.",
             points: [
-                "Alles, was das Spiel selbst für mehr Tempo anbietet, steht auf der schnellen Seite.",
+                "Die Effekte des Spiels stehen auf der schnellen Seite. Nur das indirekte Licht nicht, es würde flackern.",
                 "Straßen, Verkehr und Passanten bleiben vollständig. Schatten, Licht und Wasser werden schlichter.",
                 "Mit einem anderen Preset stehen die Effekte wieder auf den Standardwerten des Spiels.",
             ],
@@ -499,7 +499,7 @@ pub const fn preset_benefits(preset: HardwarePreset, lang: UiLang) -> PresetBene
         (HardwarePreset::MaxFps, UiLang::Es) => PresetBenefits {
             tagline: "El máximo de imágenes por segundo, la imagen va después.",
             points: [
-                "Todo lo que el propio juego ofrece para ganar velocidad queda en el lado rápido.",
+                "Los efectos del propio juego quedan en el lado rápido. Solo la luz indirecta no: parpadearía.",
                 "Calles, tráfico y peatones siguen completos. Sombras, luz y agua se ven más sencillas.",
                 "Al elegir otro preajuste, los efectos vuelven a los valores del juego.",
             ],
@@ -507,7 +507,7 @@ pub const fn preset_benefits(preset: HardwarePreset, lang: UiLang) -> PresetBene
         (HardwarePreset::MaxFps, UiLang::Fr) => PresetBenefits {
             tagline: "Le plus d'images par seconde, le rendu passe ensuite.",
             points: [
-                "Tout ce que le jeu propose pour gagner en vitesse est réglé du côté rapide.",
+                "Les effets du jeu sont réglés du côté rapide. Seule la lumière indirecte ne l'est pas : elle scintillerait.",
                 "Rues, circulation et passants restent complets. Ombres, lumière et eau sont plus simples.",
                 "Avec un autre préréglage, les effets reviennent aux valeurs du jeu.",
             ],
@@ -515,7 +515,7 @@ pub const fn preset_benefits(preset: HardwarePreset, lang: UiLang) -> PresetBene
         (HardwarePreset::MaxFps, UiLang::Pt) => PresetBenefits {
             tagline: "O máximo de quadros por segundo, a imagem vem depois.",
             points: [
-                "Tudo o que o próprio jogo oferece para ganhar velocidade fica no lado rápido.",
+                "Os efeitos do próprio jogo ficam no lado rápido. Só a luz indireta não: ela piscaria.",
                 "Ruas, trânsito e pedestres continuam completos. Sombras, luz e água ficam mais simples.",
                 "Ao escolher outra predefinição, os efeitos voltam aos valores do jogo.",
             ],
@@ -523,7 +523,7 @@ pub const fn preset_benefits(preset: HardwarePreset, lang: UiLang) -> PresetBene
         (HardwarePreset::MaxFps, UiLang::Pl) => PresetBenefits {
             tagline: "Jak najwięcej klatek na sekundę, obraz na drugim miejscu.",
             points: [
-                "Wszystko, co gra sama oferuje dla szybkości, jest ustawione na szybką stronę.",
+                "Efekty samej gry są ustawione na szybką stronę. Wyjątkiem jest światło pośrednie, bo by migotało.",
                 "Ulice, ruch i przechodnie pozostają w komplecie. Cienie, światło i woda są prostsze.",
                 "Po wybraniu innego ustawienia efekty wracają do wartości domyślnych gry.",
             ],

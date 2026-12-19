@@ -290,7 +290,7 @@
         "setting.fur_display_quality.label": "Fur display quality",
         "setting.gamma.about": "The picture's gamma, 2.4 at the title's default of 15 (gamma x 0.0533 + 1.6).",
         "setting.gamma.label": "Gamma",
-        "setting.global_illumination_quality.about": "Quality of the global illumination.",
+        "setting.global_illumination_quality.about": "Quality of the global illumination. Low flickers near lamps at night.",
         "setting.global_illumination_quality.label": "Global illumination quality",
         "setting.graphics_quality_preset.about": "The title's graphics preset number; no reader of it was found.",
         "setting.graphics_quality_preset.label": "Graphics quality preset",

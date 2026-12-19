@@ -293,7 +293,7 @@
         "setting.fur_display_quality.label": "Fellqualität",
         "setting.gamma.about": "Bildgamma, 2,4 beim Titelstandard 15 (gamma x 0,0533 + 1,6).",
         "setting.gamma.label": "Gamma",
-        "setting.global_illumination_quality.about": "Qualität der globalen Beleuchtung.",
+        "setting.global_illumination_quality.about": "Qualität der globalen Beleuchtung. Niedrig flackert nachts in der Nähe von Lampen.",
         "setting.global_illumination_quality.label": "Globale Beleuchtung",
         "setting.graphics_quality_preset.about": "Grafik-Preset-Nummer des Titels; kein Leser gefunden.",
         "setting.graphics_quality_preset.label": "Grafik-Preset",

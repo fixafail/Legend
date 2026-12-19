@@ -289,7 +289,7 @@
         "setting.fur_display_quality.label": "Qualidade de pelagem",
         "setting.gamma.about": "O gama da imagem, 2,4 no padrão 15 do jogo (gama x 0,0533 + 1,6).",
         "setting.gamma.label": "Gama",
-        "setting.global_illumination_quality.about": "Qualidade da iluminação global.",
+        "setting.global_illumination_quality.about": "Qualidade da iluminação global. No nível baixo, pisca à noite perto das lâmpadas.",
         "setting.global_illumination_quality.label": "Qualidade da iluminação global",
         "setting.graphics_quality_preset.about": "O número da predefinição gráfica do jogo; não foi encontrado nenhum código que leia esse valor.",
         "setting.graphics_quality_preset.label": "Predefinição gráfica",

@@ -585,7 +585,7 @@ pub const SETTINGS: &[Setting] = &[
     untested(
         "global_illumination_quality",
         "Global illumination quality",
-        "Quality of the global illumination.",
+        "Quality of the global illumination. Low flickers near lamps at night.",
         0x4a8,
         Kind::I32,
         QUALITY,
