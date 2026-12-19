@@ -39,6 +39,7 @@ pub mod q3_guard;
 pub mod rainrange;
 pub mod runtime;
 pub mod mapmouse;
+pub mod picture;
 pub mod settings;
 pub mod spatial_fallback;
 pub mod vehicle;

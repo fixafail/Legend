@@ -1,6 +1,6 @@
 //! Ported from Darner (crates/darner-loader/src/callhook.rs, GPL-3.0, TrustNo1,
 //! git.gtahub.st/trustno1/Darner, release v2026.12.04.01) for the native mouse camera
-//! (`larp_hle::mousehook`). Unchanged but for this note.
+//! (`larp_hle::mousehook`). Changed by Legend[FAC]: [`float_argument`].
 //!
 //! Small hooks in the title's code: a `call rel32` redirected to a thunk
 //! (call-site redirect), or a function entry turned into a jump to one
@@ -42,6 +42,18 @@ pub struct Regs {
     pub rax: u64,
     pub flags: u64,
     pub ret: u64,
+}
+
+/// Where the thunk keeps a float argument (its place in the list, 0 to 3) of the call
+/// being made: what a [`Before`] routine writes there is what the function gets.
+///
+/// # Safety
+/// `regs` is what a thunk gave the routine that is running.
+pub unsafe fn float_argument(regs: *mut Regs, place: usize) -> *mut f32 {
+    debug_assert!(place < 4);
+    // `before_thunk`: xmmN at rsp + 0x20 + 0x10 * N, the registers at rsp + 0x88.
+    // SAFETY: in the thunk's own frame below `regs`, for the four places there are.
+    unsafe { regs.cast::<u8>().sub(0x88 - 0x20 - 0x10 * place.min(3)).cast() }
 }
 
 /// Called before the hooked code, with the saved registers.
@@ -312,6 +324,38 @@ mod tests {
         assert_eq!((seen[0].rcx, seen[0].rdx, seen[0].r8, seen[0].r9), (1, 2, 3, 4));
         assert_eq!(seen[0].ret as usize, site + 5);
         assert_eq!((seen[1].rcx, seen[1].r9), (5, 8));
+    }
+
+    extern "C" fn floats(a: u64, b: f32, c: f32, d: f32) -> u64 {
+        a * 1000 + (b * 100.0 + c * 10.0 + d) as u64
+    }
+
+    unsafe extern "C" fn halve_the_second(regs: *mut Regs) {
+        // SAFETY: the thunk's saved registers.
+        unsafe {
+            let b = float_argument(regs, 1);
+            b.write(b.read() / 2.0);
+            assert_eq!((float_argument(regs, 2).read(), float_argument(regs, 3).read()), (3.0, 4.0));
+        }
+    }
+
+    #[test]
+    fn a_routine_changes_a_float_argument() {
+        let t = floats as *const () as usize;
+        let probe = crate::tls::near(t, 0).unwrap() as usize;
+        let mut code = vec![0x48, 0x83, 0xEC, 0x28, 0xE8, 0, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0xC3];
+        code[5..9].copy_from_slice(&rel32(probe + 9, t).unwrap());
+        // SAFETY: our fresh page.
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), probe as *mut u8, code.len()) };
+        let mut old = 0;
+        // SAFETY: our page, not running.
+        unsafe {
+            VirtualProtect(probe as _, 4096, PAGE_EXECUTE_READ, &mut old);
+            redirect_call(probe + 4, t, halve_the_second).unwrap();
+        }
+        // SAFETY: our executable page with that Win64 routine.
+        let f: extern "C" fn(u64, f32, f32, f32) -> u64 = unsafe { std::mem::transmute(probe) };
+        assert_eq!(f(1, 4.0, 3.0, 4.0), 1234);
     }
 
     #[test]

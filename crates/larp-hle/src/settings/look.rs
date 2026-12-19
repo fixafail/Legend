@@ -7,10 +7,13 @@
 //! (`larp_gpu::overlay`). M switches to the classic panel; if the picture
 //! cannot be painted the classic panel is shown instead.
 
+mod browse;
 mod draw;
 mod painter;
 
-use larp_game::settings::{Page, When};
+use std::path::Path;
+
+use larp_game::settings::{Kind, Page, Target, When};
 
 use crate::modules::gameinput::mouse;
 
@@ -30,16 +33,22 @@ pub(super) struct Place {
     /// Choosing a value of the row from its list (Enter opened it): the
     /// value the cursor is on.
     choosing: Option<usize>,
+    /// How often the direction held has repeated: a long slider goes faster.
+    pub(super) run: u32,
+    /// The folder a look is saved to or loaded from, while that is open.
+    browser: Option<browse::Browser>,
+    /// The game's own picture is shown, to compare.
+    comparing: bool,
     /// The last input came from a pad: its buttons are shown at the foot.
     pub(super) pad: bool,
 }
 
-impl Place {
-    /// Nothing asked and nothing being chosen any more: the menu closes or changes its style.
-    pub(super) fn leave(&mut self) {
-        self.choosing = None;
-        self.ask_reset = false;
-    }
+/// Nothing asked and nothing being chosen any more: the menu closes or changes its style.
+pub(super) fn leave(s: &mut State) {
+    s.menu.look.choosing = None;
+    s.menu.look.ask_reset = false;
+    s.menu.look.browser = None;
+    compare(s, false);
 }
 
 /// A row of a tab: an option (an index into the state's) or the menu's style.
@@ -59,6 +68,11 @@ pub(super) enum Item {
     Export,
     /// Reads such a file, chosen in a dialog, and applies it.
     Import,
+    /// The colours of one's own saved to a file, and loaded from one.
+    SaveLook,
+    LoadLook,
+    /// The game's own picture for a moment.
+    Compare,
     /// Starts the game again (two presses).
     Restart,
     /// Ends the game (two presses).
@@ -122,6 +136,28 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         ],
     ),
     (
+        COLOURS,
+        &[
+            ("look.section.looks", &["*compare", "*save_look", "*load_look"]),
+            (
+                "look.section.light",
+                &[
+                    "color_exposure",
+                    "gamma",
+                    "color_brightness",
+                    "color_contrast",
+                    "color_shadows",
+                    "color_midtones",
+                    "color_highlights",
+                    "color_local_exposure",
+                ],
+            ),
+            ("look.section.colour", &["color_saturation", "color_temperature", "color_tint", "color_weather_look"]),
+            ("look.section.sharp", &["upscaler_sharpening"]),
+            ("look.section.lens", &["fx_bloom", "fx_lens_flares", "fx_depth_of_field", "fx_film_grain", "fx_vignette"]),
+        ],
+    ),
+    (
         "look.tab.frames",
         &[
             ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
@@ -131,6 +167,19 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         ],
     ),
 ];
+
+/// The tab whose options change the game's picture: at the side only, and what a look is.
+const COLOURS: &str = "look.tab.colour";
+
+/// The options a look is made of.
+fn colours(s: &State) -> Vec<usize> {
+    LAYOUT
+        .iter()
+        .filter(|tab| tab.0 == COLOURS)
+        .flat_map(|tab| tab.1.iter().flat_map(|section| section.1))
+        .filter_map(|key| s.opts.iter().position(|o| o.def.key == *key))
+        .collect()
+}
 
 /// The untested options' tabs, by their keys.
 const UNTESTED_TABS: [&str; 4] = ["look.tab.quality", "look.tab.shadows", "look.tab.textures", "look.tab.water"];
@@ -193,6 +242,12 @@ fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*import" {
                                 return Some(Item::Import);
                             }
+                            match k {
+                                "*compare" => return Some(Item::Compare),
+                                "*save_look" => return Some(Item::SaveLook),
+                                "*load_look" => return Some(Item::LoadLook),
+                                _ => {}
+                            }
                             if k == "*keyboard_driving" {
                                 return Some(Item::KeyboardDriving);
                             }
@@ -241,12 +296,11 @@ fn t(key: &str) -> &str {
     larp_core::i18n::text(key)
 }
 
-/// The new look's share of a press: `act`, the actions pressed or repeating.
 /// How many values a row has and the index of the one it has, in the order
 /// the help lists them; none for a row whose value is not chosen here.
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
-        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
+        Item::Opt(o) if s.opts[o].env.is_none() && zero(&s.opts[o]).is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
         Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
         Item::Heap => {
@@ -294,7 +348,214 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart | Item::Quit | Item::Export | Item::Import => {}
+        Item::Compare => compare(s, to != 0),
+        Item::Restart | Item::Quit | Item::Export | Item::Import | Item::SaveLook | Item::LoadLook => {}
+    }
+}
+
+/// Where the game's own value is among an option's choices, if the option is a slider: it
+/// shows as 0 there.
+fn zero(opt: &super::Opt) -> Option<usize> {
+    let own = match opt.def.target {
+        Target::Colour(_) if opt.def.choices.len() == 1 => return None,
+        Target::Colour(_) | Target::Exposure | Target::Sharpening => 0.0,
+        // (Its block says which it is once the game has applied it; 15 is gamma 2.4.)
+        Target::Field { at: 0x490, kind: Kind::U32 } => opt.title.unwrap_or(15.0),
+        _ => return None,
+    };
+    opt.def.choices.iter().position(|c| (c.value - own).abs() < 1e-4)
+}
+
+/// A slider's place: the index of the choice it is at.
+fn at(opt: &super::Opt, zero: usize) -> usize {
+    opt.wanted.unwrap_or(zero)
+}
+
+/// What a slider shows: 0 for the game's own, else how far to which side.
+fn shown(opt: &super::Opt, zero: usize) -> String {
+    let at = at(opt, zero);
+    let value = opt.def.choices[at].value;
+    match opt.def.target {
+        _ if at == zero => "0".to_owned(),
+        Target::Sharpening => format!("{:.0}", value * 100.0),
+        Target::Exposure => format!("{value:+}"),
+        Target::Field { .. } => format!("{:+}", at as i64 - zero as i64),
+        _ => format!("{value:+}"),
+    }
+}
+
+/// What a slider's value is in the game's own measure.
+fn meaning(opt: &super::Opt, zero: usize) -> Option<String> {
+    let value = opt.def.choices[at(opt, zero)].value;
+    match opt.def.target {
+        Target::Colour(knob) => crate::picture::meaning(knob, value as i32),
+        Target::Exposure => Some(format!("{value:+.2} EV")),
+        Target::Field { .. } => Some(format!("{:.2}", value * 0.0533 + 1.6)),
+        _ => None,
+    }
+}
+
+/// The slider `o` one press further; a long one takes larger steps the longer it is held.
+fn push(s: &mut State, o: usize, back: bool) {
+    let Some(zero) = zero(&s.opts[o]) else { return };
+    let last = s.opts[o].def.choices.len() - 1;
+    let step = match s.menu.look.run {
+        run if last < LONG || run < 8 => 1,
+        run if run < 24 => 2,
+        _ => 5,
+    };
+    let now = at(&s.opts[o], zero);
+    let mut to = if back { now.saturating_sub(step) } else { (now + step).min(last) };
+    // Held, it stops for nothing but the game's own value, which is easy to miss.
+    if (now < zero && to > zero) || (now > zero && to < zero) {
+        to = zero;
+    }
+    menu::slide(s, o, (to != zero).then_some(to));
+}
+
+/// A slider of more steps than this is a long one.
+const LONG: usize = 60;
+
+/// Whether the row picked is a long slider (the menu then repeats a held direction faster).
+pub(super) fn on_long_slider(s: &State) -> bool {
+    let place = &s.menu.look;
+    if place.browser.is_some() || place.ask_reset {
+        return false;
+    }
+    let tabs = tabs(s);
+    let Some(tab) = tabs.get(place.tab) else { return false };
+    let row = place.row.get(place.tab).copied().unwrap_or(0);
+    matches!(rows(tab).get(row), Some(&Item::Opt(o)) if zero(&s.opts[o]).is_some() && s.opts[o].def.choices.len() > LONG)
+}
+
+/// Shows the game's own picture (`on`), or the one set; nothing set is lost.
+fn compare(s: &mut State, on: bool) {
+    if std::mem::replace(&mut s.menu.look.comparing, on) == on {
+        return;
+    }
+    crate::picture::compare(on);
+    for o in colours(s) {
+        let opt = &mut s.opts[o];
+        // (Gamma goes through the title's settings, sharpening is the layer's; the rest is done.)
+        if opt.env.is_some() || opt.wanted.is_none() || matches!(opt.def.target, Target::Colour(_)) {
+            continue;
+        }
+        let to = if on { None } else { opt.wanted };
+        if opt.def.target.in_block() {
+            opt.queued = Some(to);
+            super::QUEUED.store(true, std::sync::atomic::Ordering::Release);
+        } else {
+            super::ours(opt.def.target, to.map(|i| opt.def.choices[i].value));
+        }
+    }
+}
+
+// ------------------------------------------------------------------ looks
+
+/// Where looks of one's own are kept: beside the settings file.
+fn looks_folder(s: &State) -> std::path::PathBuf {
+    super::share::absolute_clean(&s.path.with_file_name("looks"))
+}
+
+fn browse(s: &mut State, purpose: browse::Purpose) {
+    let folder = looks_folder(s);
+    s.menu.look.browser = Some(browse::Browser::open(purpose, folder));
+}
+
+/// Whether a folder being read has come in since.
+pub(super) fn news(s: &mut State) -> bool {
+    s.menu.look.browser.as_mut().is_some_and(browse::Browser::arrived)
+}
+
+/// Whether the keyboard writes a name.
+pub(super) fn typing(s: &State) -> bool {
+    s.menu.look.browser.as_ref().is_some_and(|b| b.typing)
+}
+
+/// The keys down now, for a name being written; whether it changed.
+pub(super) fn type_into(s: &mut State, keys: &[u8]) -> bool {
+    match &mut s.menu.look.browser {
+        Some(b) if b.typing => b.keys(keys),
+        _ => false,
+    }
+}
+
+/// The picture's options as they are, written to `file`.
+fn save_look(s: &State, file: &Path) -> Result<(), String> {
+    let entries: Vec<_> = colours(s)
+        .into_iter()
+        .map(|o| {
+            let opt = &s.opts[o];
+            super::share::entry("settings", opt.def.key, opt.wanted.map_or("default", |i| opt.def.choices[i].text))
+        })
+        .collect();
+    // Only a file like it is written over: another program's `.ini` is no look.
+    if file.exists() {
+        let there = super::presets::read(file).map_err(|e| e.to_string())?;
+        super::share::parse(&super::presets::decode(Some(&there)))?;
+    }
+    super::presets::replace(file, super::share::render(&entries).as_bytes()).map_err(|e| e.to_string())
+}
+
+/// Takes the picture's options from `file`; one it does not name goes back to the game's own.
+fn load_look(s: &mut State, file: &Path) -> Result<(), String> {
+    let bytes = super::presets::read(file).map_err(|e| e.to_string())?;
+    let plan = super::share::plan(&super::share::parse(&super::presets::decode(Some(&bytes)))?);
+    let options = colours(s);
+    if !plan.settings.iter().any(|(o, _)| options.contains(o)) {
+        return Err(t("look.browse.no_look").to_owned());
+    }
+    for o in options {
+        if s.opts[o].env.is_none() {
+            let to = plan.settings.iter().find(|(i, _)| *i == o).and_then(|(_, pick)| *pick);
+            menu::slide(s, o, to);
+        }
+    }
+    menu::settle(s);
+    Ok(())
+}
+
+/// A press while the browser is open.
+fn act_in_browser(s: &mut State, act: u32) {
+    let Some(b) = &mut s.menu.look.browser else { return };
+    let mut asked = browse::Asked::Nothing;
+    if act & UP != 0 {
+        b.step(false);
+    } else if act & DOWN != 0 {
+        b.step(true);
+    } else if act & LEFT != 0 {
+        b.up();
+    } else if act & (CONFIRM | RIGHT) != 0 {
+        // (Right goes into a folder, and takes nothing.)
+        let folder = matches!(b.entries.get(b.at), Some(browse::Entry::Folder(_)));
+        if act & CONFIRM != 0 || folder {
+            asked = b.enter();
+        }
+    } else if act & BACK != 0 {
+        asked = browse::Asked::Close;
+    }
+    let purpose = b.purpose;
+    if b.typing {
+        b.held(&s.menu.last_vks);
+    }
+    match asked {
+        browse::Asked::Nothing => {}
+        browse::Asked::Close => s.menu.look.browser = None,
+        browse::Asked::Take(file) => {
+            let name = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let (done, key) = match purpose {
+                browse::Purpose::SaveLook => (save_look(s, &file), "look.browse.saved"),
+                browse::Purpose::LoadLook => (load_look(s, &file), "look.browse.loaded"),
+            };
+            println!("settings       look: {} {}", file.display(), done.as_ref().map_or_else(|e| format!("not taken ({e})"), |()| key.rsplit('.').next().unwrap_or("").to_owned()));
+            s.menu.note = Some(match done {
+                Ok(()) => {
+                    s.menu.look.browser = None;
+                    larp_core::i18n::format(key, &[&name])
+                }
+                Err(e) => larp_core::i18n::format("look.browse.failed", &[&e]),
+            });
+        }
     }
 }
 
@@ -309,6 +570,10 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
     let asked = s.menu.note.take();
     let armed = asked.as_deref() == Some(t("look.restart.again"));
+    if s.menu.look.browser.is_some() {
+        act_in_browser(s, act);
+        return;
+    }
     // Reset the tab? Yes or no, nothing else.
     if s.menu.look.ask_reset {
         if act & CONFIRM != 0 {
@@ -316,9 +581,10 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 if let Item::Opt(o) = *item
                     && s.opts[o].env.is_none()
                 {
-                    menu::change(s, o, None);
+                    menu::slide(s, o, None);
                 }
             }
+            menu::settle(s);
             s.menu.look.ask_reset = false;
         } else if act & BACK != 0 {
             s.menu.look.ask_reset = false;
@@ -371,7 +637,22 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     s.menu.note = Some(super::share::start_import(s));
                 }
             }
+            Some(Item::SaveLook) => {
+                if act & CONFIRM != 0 {
+                    browse(s, browse::Purpose::SaveLook);
+                }
+            }
+            Some(Item::LoadLook) => {
+                if act & CONFIRM != 0 {
+                    browse(s, browse::Purpose::LoadLook);
+                }
+            }
+            Some(Item::Compare) => {
+                let to = act & RESET == 0 && !s.menu.look.comparing;
+                compare(s, to);
+            }
             Some(Item::Restart) => {
+                menu::settle(s);
                 if act & CONFIRM != 0 {
                     if !armed {
                         s.menu.note = Some(t("look.restart.again").to_owned());
@@ -381,6 +662,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 }
             }
             Some(Item::Quit) => {
+                menu::settle(s);
                 if act & CONFIRM != 0 {
                     super::extra::quit_pressed(s, asked.as_deref());
                 }
@@ -455,8 +737,18 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             }
             Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
                 Some(var) => s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var])),
+                None if zero(&s.opts[o]).is_some() => {
+                    // What is changed is to be seen.
+                    compare(s, false);
+                    if act & RESET != 0 {
+                        menu::slide(s, o, None);
+                    } else if act & (LEFT | RIGHT) != 0 {
+                        push(s, o, back);
+                    }
+                }
                 None if act & RESET != 0 => menu::change(s, o, None),
                 None => {
+                    compare(s, false);
                     let count = s.opts[o].def.choices.len() + 1;
                     let now = menu::index(s.opts[o].wanted);
                     let next = if back { (now + count - 1) % count } else { (now + 1) % count };
@@ -495,7 +787,6 @@ enum Control {
     Choice { at: Option<usize>, of: usize },
     /// Somewhere along a track, both as shares of it; `zero` is where the
     /// game's own value is.
-    #[expect(dead_code, reason = "for the tab of the picture's colours")]
     Slider { at: f32, zero: f32 },
 }
 
@@ -573,7 +864,7 @@ struct Words {
     live: String,
     restart: String,
     options: String,
-    buttons: [(String, char); 5],
+    buttons: Vec<(String, char)>,
     reset_title: String,
     reset_text: String,
     yes: String,
@@ -653,6 +944,19 @@ fn view(s: &mut State) -> View {
                     Line::row(t("look.menu_style.label"), style_words[classic].clone(), (Some(classic), 2), LIVE)
                 }
                 Item::Export => Line::row(t("look.share.export.label"), t("look.share.export.value").to_owned(), (None, 1), None),
+                Item::SaveLook => Line::row(t("look.save_look.label"), t("look.save_look.value").to_owned(), (None, 1), None),
+                Item::LoadLook => Line::row(t("look.load_look.label"), t("look.load_look.value").to_owned(), (None, 1), None),
+                Item::Compare => {
+                    let on = s.menu.look.comparing;
+                    Line::Row {
+                        label: t("look.compare.label").to_owned(),
+                        value: t(if on { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
+                        control: Control::Switch(on),
+                        dim: false,
+                        pending: false,
+                        badge: LIVE,
+                    }
+                }
                 Item::Import => Line::row(t("look.share.import.label"), t("look.share.import.value").to_owned(), (None, 1), None),
                 Item::Restart => Line::row(t("look.restart.label"), t("look.restart.value").to_owned(), (None, 1), None),
                 Item::Quit => Line::row(t("look.quit.label"), t("look.quit.value").to_owned(), (None, 1), None),
@@ -736,14 +1040,25 @@ fn view(s: &mut State) -> View {
                         },
                         None => {
                             let texts: Vec<&str> = opt.def.choices.iter().map(|c| c.text).collect();
+                            let slider = zero(opt);
                             let control = match opt.wanted {
                                 Some(i) if texts == ["off", "on"] => Control::Switch(i == 1),
+                                // What the game shows by itself, or left out.
+                                pick if texts == ["off"] => Control::Switch(pick.is_none()),
+                                _ if slider.is_some() => {
+                                    let (zero, last) = (slider.unwrap_or(0), (texts.len() - 1).max(1) as f32);
+                                    Control::Slider { at: self::at(opt, zero) as f32 / last, zero: zero as f32 / last }
+                                }
                                 _ => Control::Choice { at: Some(menu::index(opt.wanted)), of: texts.len() + 1 },
                             };
                             let when = opt.when(s.live);
                             let pending = opt.wanted != opt.running && matches!(when, When::Start(_));
                             pending_any |= pending;
-                            let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
+                            let value = match (slider, opt.wanted) {
+                                (Some(zero), _) => shown(opt, zero),
+                                (None, None) if texts == ["off"] => t("menu.choice.original").to_owned(),
+                                _ => with_size(s, opt, opt.wanted, opt.display_text(opt.wanted)),
+                            };
                             Line::Row { label, value, control, dim: unused(s, opt), pending, badge: Some(Badge::of(when)) }
                         }
                     }
@@ -751,7 +1066,7 @@ fn view(s: &mut State) -> View {
             });
         }
     }
-    let (help_title, help_text, options, mut notes) = match list.get(at) {
+    let (mut help_title, mut help_text, mut options, mut notes) = match list.get(at) {
         Some(Item::Style) => (
             t("look.menu_style.label").to_owned(),
             t("look.menu_style.about").to_owned(),
@@ -763,6 +1078,24 @@ fn view(s: &mut State) -> View {
             larp_core::i18n::format("look.share.export.about", &[&super::share::FILE_NAME]),
             Vec::new(),
             vec![t("look.share.effect").to_owned()],
+        ),
+        Some(Item::SaveLook) => (
+            t("look.save_look.label").to_owned(),
+            t("look.save_look.about").to_owned(),
+            Vec::new(),
+            vec![format!("\t{}", looks_folder(s).display())],
+        ),
+        Some(Item::LoadLook) => (
+            t("look.load_look.label").to_owned(),
+            t("look.load_look.about").to_owned(),
+            Vec::new(),
+            vec![format!("\t{}", looks_folder(s).display())],
+        ),
+        Some(Item::Compare) => (
+            t("look.compare.label").to_owned(),
+            t("look.compare.about").to_owned(),
+            Vec::new(),
+            Vec::new(),
         ),
         Some(Item::Import) => (
             t("look.share.import.label").to_owned(),
@@ -864,9 +1197,19 @@ fn view(s: &mut State) -> View {
                 Some(d) if !d.is_empty() => format!("{whose}: {d}"),
                 _ => whose.to_owned(),
             };
-            let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
-            options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
+            let slider = zero(opt);
+            // (A slider's values are not listed: the row shows where it is.)
+            let mut options = match slider {
+                Some(_) => Vec::new(),
+                None => vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())],
+            };
+            if slider.is_none() {
+                options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
+            }
             let mut notes = Vec::new();
+            if let Some(meant) = slider.and_then(|zero| meaning(opt, zero)) {
+                notes.push(larp_core::i18n::format("look.slider.now", &[&meant]));
+            }
             if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
                 let (w, h) = output_size(s);
                 notes.push(larp_core::i18n::format("look.res.output", &[&format!("{w} × {h}")]));
@@ -884,13 +1227,17 @@ fn view(s: &mut State) -> View {
                     } else {
                         super::ours_status(opt.def.target)
                     };
-                    // A line after a tab: plain help under the pink note, in white.
-                    notes.push(format!("{}\t{running}", super::file::when_localized(when)));
+                    // A line after a tab: plain help under the pink note, in white. (A slider acts as
+                    // it moves; its pill says so.)
+                    let acts = if slider.is_some() && soon { String::new() } else { super::file::when_localized(when) };
+                    notes.push(format!("{acts}\t{running}"));
                 }
             }
-            if opt.env.is_none() {
-                // What the first value, the default, is.
-                let key = if opt.def.target.layer_default().is_some() { "look.default.layer" } else { "look.default.title" };
+            if opt.env.is_none() && (slider.is_some() || !matches!(opt.def.target, Target::Colour(_))) {
+                // What the first value, the default, is. (Of what the game shows by itself it says so.)
+                let key = if slider.is_some() {
+                    "look.slider.zero"
+                } else if opt.def.target.layer_default().is_some() { "look.default.layer" } else { "look.default.title" };
                 notes.push(format!("	{}", t(key)));
             }
             if s.manager.is_none() && opt.def.target.in_block() {
@@ -909,13 +1256,27 @@ fn view(s: &mut State) -> View {
         None => None,
     };
     s.menu.look.scroll.resize(tabs.len(), 0.0);
-    let compact = false;
-    let layout = ListLayout::new(draw::Frame::of(compact), &lines, picked, s.menu.look.scroll[tab]);
+    let compact = tabs[tab].name == COLOURS;
+    let frame = draw::Frame::of(compact);
+    let mut keys = vec!['Y', 'X', 'T', 'A', 'B'];
+    let layout = if let Some(b) = &mut s.menu.look.browser {
+        (lines, picked) = folder_lines(b);
+        (help_title, help_text, notes) = folder_help(b);
+        options = Vec::new();
+        keys = vec!['A', 'B'];
+        let layout = ListLayout::new(frame, &lines, picked, b.scroll);
+        b.scroll = layout.scroll;
+        layout
+    } else {
+        ListLayout::new(frame, &lines, picked, s.menu.look.scroll[tab])
+    };
     let badge = match lines.get(picked) {
         Some(Line::Row { badge, .. }) => *badge,
         _ => None,
     };
-    s.menu.look.scroll[tab] = layout.scroll;
+    if s.menu.look.browser.is_none() {
+        s.menu.look.scroll[tab] = layout.scroll;
+    }
     View {
         compact,
         title: t("menu.title").to_owned(),
@@ -939,19 +1300,66 @@ fn view(s: &mut State) -> View {
             live: t("look.badge.live").to_owned(),
             restart: t("look.badge.restart").to_owned(),
             options: t("look.options").to_uppercase(),
-            buttons: [
-                (t("look.foot.reset_all").to_owned(), 'Y'),
-                (t("look.foot.reset_default").to_owned(), 'X'),
-                (t("look.foot.switch_tab").to_owned(), 'T'),
-                (t("look.foot.select").to_owned(), 'A'),
-                (t("look.foot.back").to_owned(), 'B'),
-            ],
+            buttons: keys
+                .into_iter()
+                .map(|key| {
+                    let word = match key {
+                        'Y' => "look.foot.reset_all",
+                        'X' => "look.foot.reset_default",
+                        'T' => "look.foot.switch_tab",
+                        'A' => "look.foot.select",
+                        _ => "look.foot.back",
+                    };
+                    (t(word).to_owned(), key)
+                })
+                .collect(),
             reset_title: t("look.reset.title").to_owned(),
             reset_text: t("look.reset.text").to_owned(),
             yes: t("look.reset.yes").to_owned(),
             no: t("look.reset.no").to_owned(),
         },
     }
+}
+
+/// The browser's folder as the list shows it, and the line picked.
+fn folder_lines(b: &browse::Browser) -> (Vec<Line>, usize) {
+    use browse::Entry;
+    let title = match &b.folder {
+        Some(folder) => super::share::shorten_tail(&folder.to_string_lossy(), 72),
+        None => t("look.browse.drives").to_owned(),
+    };
+    let row = |label: &str, value: String| Line::row(label, value, (None, 1), None);
+    let mut lines = vec![Line::Heading(title)];
+    lines.extend(b.entries.iter().map(|e| match e {
+        Entry::Save => row(t("look.browse.save_as"), b.name.clone()),
+        Entry::Name => row(t("look.browse.name"), if b.typing { format!("{}_", b.name) } else { String::new() }),
+        Entry::Up => row("..", t("look.browse.up").to_owned()),
+        Entry::Folder(name) => row(name, t("look.browse.folder").to_owned()),
+        Entry::File(name) => row(Path::new(name).file_stem().map_or(name.as_str().into(), |n| n.to_string_lossy()).as_ref(), String::new()),
+    }));
+    (lines, b.at + 1)
+}
+
+/// What is said beside it.
+fn folder_help(b: &browse::Browser) -> (String, String, Vec<String>) {
+    use browse::{Entry, Purpose};
+    let (title, text) = match b.purpose {
+        Purpose::SaveLook => ("look.save_look.label", "look.browse.help_save"),
+        Purpose::LoadLook => ("look.load_look.label", "look.browse.help_load"),
+    };
+    let mut notes = Vec::new();
+    if let Some(name) = &b.sure {
+        notes.push(larp_core::i18n::format("look.browse.again", &[name]));
+    } else if b.typing {
+        notes.push(t("look.browse.typing").to_owned());
+    } else if b.is_reading() {
+        notes.push(format!("\t{}", t("look.browse.reading")));
+    } else if let Some(e) = &b.failed {
+        notes.push(larp_core::i18n::format("look.browse.failed", &[e]));
+    } else if b.purpose == Purpose::LoadLook && b.folder.is_some() && !b.entries.iter().any(|e| matches!(e, Entry::File(_))) {
+        notes.push(format!("\t{}", t("look.browse.empty")));
+    }
+    (t(title).to_owned(), t(text).to_owned(), notes)
 }
 
 fn opt_of<'a>(s: &'a State, key: &str) -> Option<&'a super::Opt> {
@@ -1166,7 +1574,9 @@ mod tests {
                 match *item {
                     Item::Opt(o) => assert_eq!(pill, Some(Badge::of(state.opts[o].when(true)))),
                     Item::Console | Item::Heap => assert_eq!(pill, Some(Badge::Restart)),
-                    Item::Export | Item::Import | Item::Restart | Item::Quit => assert_eq!(pill, None),
+                    Item::Export | Item::Import | Item::SaveLook | Item::LoadLook | Item::Restart | Item::Quit => {
+                        assert_eq!(pill, None);
+                    }
                     Item::Start(i) if super::super::extra::STARTS[i].key == "perf_overlay" => {
                         assert_eq!(pill, Some(Badge::Restart), "the panel a start begins with");
                     }
@@ -1175,6 +1585,254 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A menu of its own folder, with the cursor on the option `key` in the tab of the colours.
+    fn colour_tab(name: &str, key: &str) -> (State, std::path::PathBuf, usize) {
+        let dir = std::env::temp_dir().join(format!("legend-look-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = State { path: dir.join("settings.ini"), ..fresh() };
+        let o = state.opts.iter().position(|o| o.def.key == key).unwrap();
+        let tabs = tabs(&state);
+        state.menu.look.tab = tabs.iter().position(|t| t.name == COLOURS).unwrap();
+        state.menu.look.row = vec![0; tabs.len()];
+        state.menu.look.row[state.menu.look.tab] = rows(&tabs[state.menu.look.tab]).iter().position(|i| *i == Item::Opt(o)).unwrap();
+        (state, dir, o)
+    }
+
+    fn picked(shown: &View) -> (String, Control) {
+        match &shown.lines[shown.picked] {
+            Line::Row { value, control, .. } => (value.clone(), *control),
+            Line::Heading(_) => panic!("a heading is picked"),
+        }
+    }
+
+    /// Every slider of the menu is at 0 at first, the game's own, and 0 is in the middle unless
+    /// there is nothing on one side of it.
+    #[test]
+    fn zero_is_the_games_own_on_every_slider() {
+        let state = fresh();
+        let mut found = 0;
+        for opt in &state.opts {
+            let Some(zero) = zero(opt) else {
+                let a_switch = opt.def.choices.len() == 1;
+                assert!(!matches!(opt.def.target, Target::Colour(_)) || a_switch, "{}", opt.def.key);
+                continue;
+            };
+            found += 1;
+            assert_eq!((shown(opt, zero).as_str(), at(opt, zero)), ("0", zero), "{}", opt.def.key);
+            let last = opt.def.choices.len() - 1;
+            assert!(zero == 0 || zero == last || zero * 2 == last, "{}: {zero} of {last}", opt.def.key);
+        }
+        assert_eq!(found, 14, "eleven of the picture, gamma, exposure, sharpening");
+        // The game's own gamma is not always 15: where it is, is 0.
+        let mut gamma = fresh().opts.into_iter().find(|o| o.def.key == "gamma").unwrap();
+        gamma.title = Some(17.0);
+        assert_eq!(zero(&gamma), Some(17));
+        gamma.wanted = Some(15);
+        assert_eq!(shown(&gamma, 17), "-2");
+    }
+
+    #[test]
+    fn a_slider_moves_faster_when_held_and_stops_at_zero_and_at_its_ends() {
+        let (mut s, dir, o) = colour_tab("slider", "color_saturation");
+        let value = |s: &State| s.opts[o].wanted.map_or(0, |i| s.opts[o].def.choices[i].value as i32);
+        assert_eq!(picked(&view(&mut s)), ("0".into(), Control::Slider { at: 0.5, zero: 0.5 }));
+        act_on(&mut s, RIGHT);
+        assert_eq!(value(&s), 1);
+        assert_eq!(picked(&view(&mut s)).0, "+1");
+        assert!(!s.path.exists(), "written when it rests");
+        // Held.
+        for run in 1..200 {
+            s.menu.look.run = run;
+            act_on(&mut s, LEFT);
+            if run == 1 {
+                assert_eq!((value(&s), s.opts[o].wanted), (0, None), "the game's own again");
+            }
+        }
+        assert_eq!(value(&s), -100);
+        assert_eq!(picked(&view(&mut s)), ("-100".into(), Control::Slider { at: 0.0, zero: 0.5 }));
+        // From -100 in steps of 5 and then across 0 it stops there.
+        let mut passed = Vec::new();
+        for _ in 0..60 {
+            act_on(&mut s, RIGHT);
+            passed.push(value(&s));
+        }
+        assert!(passed.contains(&0) && passed.ends_with(&[100, 100]), "{passed:?}");
+        menu::settle(&mut s);
+        assert!(std::fs::read_to_string(&s.path).unwrap().contains("color_saturation = 100"));
+        // Enter does nothing on it, X goes back to the game's own.
+        act_on(&mut s, CONFIRM);
+        assert_eq!((value(&s), s.menu.look.choosing), (100, None));
+        act_on(&mut s, RESET);
+        assert_eq!(s.opts[o].wanted, None);
+        assert!(on_long_slider(&s));
+        menu::close(&mut s);
+        assert!(std::fs::read_to_string(&s.path).unwrap().contains("color_saturation = default"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What the whole tab shows is set back by one question, sharpening and gamma with it.
+    #[test]
+    fn the_tab_goes_back_to_the_games_own_at_once() {
+        let (mut s, dir, _) = colour_tab("reset", "color_tint");
+        for o in colours(&s) {
+            s.opts[o].wanted = Some(0);
+        }
+        assert_eq!(colours(&s).len(), larp_game::settings::Knob::COUNT + 2);
+        act_on(&mut s, RESET_ALL);
+        assert!(view(&mut s).ask_reset);
+        act_on(&mut s, CONFIRM);
+        assert!(s.opts.iter().all(|o| o.wanted.is_none()));
+        assert!(s.path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_look_is_saved_and_loaded() {
+        let (mut s, dir, o) = colour_tab("looks", "fx_bloom");
+        let sharp = s.opts.iter().position(|o| o.def.key == "upscaler_sharpening").unwrap();
+        let grain = s.opts.iter().position(|o| o.def.key == "fx_film_grain").unwrap();
+        s.opts[o].wanted = Some(30);
+        s.opts[sharp].wanted = Some(4);
+        s.opts[grain].wanted = Some(0);
+        let file = dir.join("looks").join("Night.ini");
+        save_look(&s, &file).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("fx_bloom = -70") && text.contains("upscaler_sharpening = 0.4"), "{text}");
+        assert!(!text.contains("resolution") && !text.contains("C:"), "only the picture's: {text}");
+        // Another picture, then the look again: what it does not name is the game's own.
+        let tint = s.opts.iter().position(|o| o.def.key == "color_tint").unwrap();
+        s.opts[o].wanted = Some(150);
+        s.opts[tint].wanted = Some(3);
+        std::fs::write(&file, text.replace("color_tint = default\n", "")).unwrap();
+        load_look(&mut s, &file).unwrap();
+        assert_eq!([o, sharp, grain, tint].map(|o| s.opts[o].wanted), [Some(30), Some(4), Some(0), None]);
+        // It is a settings file: the menu's import takes it as well.
+        let plan = super::super::share::plan(&super::super::share::parse(&text).unwrap());
+        assert!(plan.skipped.is_empty() && plan.ignored.is_empty());
+        assert_eq!(plan.count(), colours(&s).len());
+        // No look is taken from another kind of file, nor another program's file written over.
+        let other = dir.join("desktop.ini");
+        for text in ["[.ShellClassInfo]\nIcon=1\n", "[legend-settings]\nversion = 1\n[settings]\nresolution = default\n"] {
+            std::fs::write(&other, text).unwrap();
+            assert!(load_look(&mut s, &other).is_err());
+            assert_eq!(s.opts[o].wanted, Some(30), "nothing changed");
+        }
+        std::fs::write(&other, "[.ShellClassInfo]\nIcon=1\n").unwrap();
+        assert!(save_look(&s, &other).is_err());
+        assert!(std::fs::read_to_string(&other).unwrap().starts_with("[.Shell"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The comparison takes nothing away: every value is the one set once it ends, and it ends
+    /// when the menu closes or a value changes.
+    #[test]
+    fn the_comparison_keeps_what_is_set() {
+        let (mut s, dir, o) = colour_tab("compare", "gamma");
+        s.live = true;
+        s.opts[o].wanted = Some(20);
+        compare(&mut s, true);
+        assert!(s.menu.look.comparing);
+        assert_eq!((s.opts[o].wanted, s.opts[o].queued), (Some(20), Some(None)));
+        assert_eq!(picked(&view(&mut s)).0, "+5");
+        compare(&mut s, false);
+        assert_eq!(s.opts[o].queued, Some(Some(20)));
+        compare(&mut s, true);
+        act_on(&mut s, RIGHT);
+        assert!(!s.menu.look.comparing);
+        assert_eq!((s.opts[o].wanted, s.opts[o].queued), (Some(21), Some(Some(21))));
+        compare(&mut s, true);
+        menu::close(&mut s);
+        assert!(!s.menu.look.comparing);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Through the rows and keys: a look saved in the browser and loaded from it.
+    #[test]
+    fn the_browser_saves_and_loads_from_the_tab() {
+        let (mut s, dir, o) = colour_tab("browser", "color_contrast");
+        let tab = s.menu.look.tab;
+        s.opts[o].wanted = Some(80);
+        let row = |s: &State, item: Item| rows(&tabs(s)[tab]).iter().position(|i| *i == item).unwrap();
+        let wait = |s: &mut State| {
+            let began = std::time::Instant::now();
+            while !news(s) {
+                assert!(began.elapsed().as_secs() < 10);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        s.menu.look.row[tab] = row(&s, Item::SaveLook);
+        act_on(&mut s, CONFIRM);
+        // (Shown while the folder is still being read.)
+        assert!(draw::paint(&view(&mut s), 640, 360).is_some());
+        wait(&mut s);
+        let shown = view(&mut s);
+        assert_eq!(picked(&shown).0, "Look 1");
+        assert_eq!(shown.words.buttons.len(), 2);
+        act_on(&mut s, CONFIRM);
+        assert!(s.menu.look.browser.is_none() && dir.join("looks").join("Look 1.ini").is_file());
+        assert!(s.menu.note.is_some());
+        s.opts[o].wanted = None;
+        s.menu.look.row[tab] = row(&s, Item::LoadLook);
+        act_on(&mut s, CONFIRM);
+        wait(&mut s);
+        assert_eq!(view(&mut s).picked, 2, "on the look, under the way up");
+        act_on(&mut s, CONFIRM);
+        assert_eq!((s.opts[o].wanted, s.menu.look.browser.is_none()), (Some(80), true));
+        // Back leaves it, and the tab is as it was.
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, BACK);
+        assert!(s.menu.look.browser.is_none());
+        assert_eq!(s.menu.look.row[tab], row(&s, Item::LoadLook));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// While a look's name is written, its letters are no commands: M does not change the
+    /// style, F resets nothing, Q and E turn no tab, and the title gets none of them.
+    #[test]
+    fn letters_of_a_name_are_no_commands() {
+        use super::super::{input_with_state, state};
+        let _held = super::super::test_globals();
+        let (mut s, dir, _) = colour_tab("typing", "color_tint");
+        let tab = s.menu.look.tab;
+        s.menu.look.row[tab] = rows(&tabs(&s)[tab]).iter().position(|i| *i == Item::SaveLook).unwrap();
+        *state() = Some(s);
+        let press = |action: u32, vk: u8| {
+            assert!(input_with_state(action, 0, &[vk]), "the title gets nothing");
+            assert!(input_with_state(0, 0, &[]));
+        };
+        press(menu::TOGGLE, 0x79);
+        press(CONFIRM, 0x0D);
+        let began = std::time::Instant::now();
+        while state().as_ref().unwrap().menu.look.browser.as_ref().unwrap().is_reading() {
+            assert!(began.elapsed().as_secs() < 10);
+            assert!(input_with_state(0, 0, &[]));
+        }
+        press(DOWN, 0x28);
+        press(CONFIRM, 0x0D);
+        for _ in 0.."Look 1".len() {
+            press(0, 0x08);
+        }
+        for (action, letter) in [(menu::STYLE, b'M'), (RESET_ALL, b'F'), (PREV_PAGE, b'Q'), (NEXT_PAGE, b'E'), (RESET, b' ')] {
+            press(action, letter);
+        }
+        press(0, b'7');
+        press(CONFIRM, 0x0D);
+        {
+            let guard = state();
+            let s = guard.as_ref().unwrap();
+            let b = s.menu.look.browser.as_ref().unwrap();
+            assert_eq!((b.name.as_str(), b.typing), ("mfqe 7", false));
+            assert!(!menu::classic(s) && s.menu.look.tab == tab && !s.menu.look.ask_reset);
+        }
+        // The next Enter saves it under that name.
+        press(CONFIRM, 0x0D);
+        assert!(dir.join("looks").join("mfqe 7.ini").is_file());
+        input_with_state(menu::TOGGLE, 0, &[0x79]);
+        *state() = None;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Pictures of the menu for the eye, as `name-width-height-left-top.rgba` (straight alpha) in
@@ -1197,12 +1855,39 @@ mod tests {
                 std::fs::write(into.join(name), pixels.as_flattened()).expect("written");
             }
         };
-        let names = ["anzeige", "steuerung", "hud", "speicher", "hochskalierung", "bilder"];
+        let names = ["anzeige", "steuerung", "hud", "speicher", "hochskalierung", "farbe", "bilder"];
         for (tab, name) in names.iter().enumerate() {
             state.menu.look.tab = tab;
             state.menu.look.row = vec![3; 12];
             write(name, &view(&mut state));
         }
+        // The colours as someone has set them, its sliders further down, and the looks.
+        let own = std::env::temp_dir().join(format!("legend-pictures-{}", std::process::id()));
+        std::fs::create_dir_all(own.join("looks")).expect("a folder");
+        for look in ["Beach day", "Neon nights", "Noir"] {
+            std::fs::write(own.join("looks").join(format!("{look}.ini")), "").expect("written");
+        }
+        state.path = own.join("settings.ini");
+        state.menu.look.tab = 5;
+        for (key, at) in [("color_exposure", 115), ("gamma", 13), ("color_contrast", 62), ("color_shadows", 70), ("color_highlights", 135), ("color_saturation", 118), ("color_temperature", 122), ("fx_bloom", 55), ("upscaler_sharpening", 3), ("fx_film_grain", 0)] {
+            state.opts.iter_mut().find(|o| o.def.key == key).expect("an option").wanted = Some(at);
+        }
+        for (name, row) in [("farbe-eigen", 6), ("farbe-unten", 18)] {
+            state.menu.look.row = vec![row; 12];
+            write(name, &view(&mut state));
+        }
+        let mut shown = view(&mut state);
+        shown.pad = true;
+        write("farbe-pad", &shown);
+        for (name, purpose) in [("look-speichern", browse::Purpose::SaveLook), ("look-laden", browse::Purpose::LoadLook)] {
+            browse(&mut state, purpose);
+            while !news(&mut state) {
+                std::thread::yield_now();
+            }
+            write(name, &view(&mut state));
+        }
+        state.menu.look.browser = None;
+        std::fs::remove_dir_all(own).expect("removed");
         state.menu.look.tab = 0;
         let mut shown = view(&mut state);
         shown.pad = true;
@@ -1215,7 +1900,7 @@ mod tests {
         write("anzeige-auswahl", &shown);
         shown.ask_reset = true;
         write("anzeige-frage", &shown);
-        state.menu.look.tab = 8;
+        state.menu.look.tab = tabs(&state).iter().position(|t| t.name == UNTESTED_TABS[1]).unwrap();
         write("ungetestet", &view(&mut state));
     }
 }

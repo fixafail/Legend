@@ -1255,7 +1255,19 @@ unsafe fn apply_clock_and_weather_locks(base: usize) {
     }
 }
 
-unsafe fn disable_depth_of_field(base: usize, frame: *mut u8) {
+/// The mode of the title's depth of field, once its manager is there.
+///
+/// # Safety
+/// `base` is the title image of build [`FRAME_BUILD`].
+pub(crate) unsafe fn depth_of_field_mode(base: usize) -> Option<*mut i32> {
+    // SAFETY: the caller's image.
+    let manager = unsafe { ((base + DOF_MGR_PTR) as *const usize).read_unaligned() };
+    ptr_ok(manager).then_some((manager + DOF_MGR_MODE_OFF) as *mut i32)
+}
+
+/// # Safety
+/// `base` is the title image of build [`FRAME_BUILD`] and `frame` the camera frame it commits.
+pub(crate) unsafe fn disable_depth_of_field(base: usize, frame: *mut u8) {
     // SAFETY: the shared hook is gated on the full image hash and the entry prologue.
     let manager = unsafe { ((base + DOF_MGR_PTR) as *const usize).read_unaligned() };
     unsafe { neutralize_dof(manager, frame) };
@@ -1716,6 +1728,9 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
         let force_dof_off = FORCE_DOF_OFF.load(Ordering::Relaxed);
         if force_dof_off {
             unsafe { disable_depth_of_field(base, frame_ptr) };
+        } else {
+            // SAFETY: as above.
+            unsafe { crate::picture::camera_frame(base, frame_ptr) };
         }
         let Some(engine_lock) = ENGINE.get() else {
             return;
@@ -2144,7 +2159,7 @@ pub(crate) fn waiting_for_world() -> bool {
     WAITING_FOR_WORLD.load(Ordering::Relaxed)
 }
 
-const FRAME_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+pub(crate) const FRAME_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 fn disable_dof_requested(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true")
@@ -2404,14 +2419,34 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     unsafe { install_frame_hook(base) };
 }
 
+/// Whether the hook of [`install`] is in place.
+static FRAME_HOOKED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn frame_hooked() -> bool {
+    FRAME_HOOKED.load(Ordering::Relaxed)
+}
+
+/// Has `before` called with the camera frame (`rcx`) at each commit of it.
+///
+/// # Safety
+/// `base` is the mapped title image, no title thread runs yet and [`frame_hooked`] is false.
+pub(crate) unsafe fn hook_camera_frame(base: usize, before: callhook::Before) -> Result<(), String> {
+    // SAFETY: the caller's promise; the prologue is compared first.
+    unsafe { callhook::hook_entry(base + COMMIT_RENDERED_FRAME, &COMMIT_PROLOGUE, before) }.map_err(|e| e.to_string())
+}
+
 unsafe fn install_frame_hook(base: usize) {
-    match unsafe { callhook::hook_entry(base + COMMIT_RENDERED_FRAME, &COMMIT_PROLOGUE, on_commit_frame) } {
-        Ok(()) => tracing::info!(
-            at = format_args!("{:#x}", PREFERRED + COMMIT_RENDERED_FRAME),
-            disable_dof = FORCE_DOF_OFF.load(Ordering::Relaxed),
-            benchmark = ENGINE.get().is_some(),
-            "camera: CommitRenderedFrame hook installed"
-        ),
+    // SAFETY: the caller's promise.
+    match unsafe { hook_camera_frame(base, on_commit_frame) } {
+        Ok(()) => {
+            FRAME_HOOKED.store(true, Ordering::Relaxed);
+            tracing::info!(
+                at = format_args!("{:#x}", PREFERRED + COMMIT_RENDERED_FRAME),
+                disable_dof = FORCE_DOF_OFF.load(Ordering::Relaxed),
+                benchmark = ENGINE.get().is_some(),
+                "camera: CommitRenderedFrame hook installed"
+            );
+        }
         Err(e) => {
             BASE.store(0, Ordering::Release);
             WAITING_FOR_WORLD.store(false, Ordering::Release);

@@ -312,6 +312,9 @@ pub fn run(
     // Scripted flythrough benchmark / scout camera hook (opt-in via LARP_BENCH_FLIGHT / LARP_BENCH_SCOUT).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::benchflight::install(&hash, image.base()) };
+    // The picture's colours and lens effects (F10 "Color & LUT"), all at the title's own until changed.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::picture::install(&hash, image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

@@ -34,7 +34,7 @@ pub struct Report {
     pub backup: Option<PathBuf>,
 }
 
-fn read(path: &Path) -> io::Result<Vec<u8>> {
+pub(super) fn read(path: &Path) -> io::Result<Vec<u8>> {
     let f = fs::File::open(path)?;
     if !f.metadata()?.is_file() {
         return Err(io::Error::other("expected regular file"));
@@ -55,7 +55,7 @@ fn optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
-fn decode(data: Option<&[u8]>) -> String {
+pub(super) fn decode(data: Option<&[u8]>) -> String {
     mouse::decode_controls(data.unwrap_or_default())
         .trim_start_matches('\u{feff}')
         .to_owned()
@@ -187,7 +187,7 @@ fn safe_target(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     safe_target(path)?;
     if bytes.len() as u64 > share::MAX_BYTES {
         return Err(io::Error::other("result too large"));

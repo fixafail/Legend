@@ -64,6 +64,56 @@ pub enum Target {
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
+    /// One of the picture's controls the title works out before its HUD is
+    /// drawn (`larp_hle::picture`): 0 the title's own, a number of steps to
+    /// either side of it; for a switch 1, which is off.
+    Colour(Knob),
+}
+
+/// A control of the title's colours and lens effects (Legend[FAC]'s tab
+/// "Color & LUT"). Each rests at 0, the title's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum Knob {
+    Exposure,
+    Brightness,
+    Contrast,
+    Shadows,
+    Midtones,
+    Highlights,
+    LocalExposure,
+    Saturation,
+    Temperature,
+    Tint,
+    WeatherLook,
+    Bloom,
+    LensFlares,
+    DepthOfField,
+    FilmGrain,
+    Vignette,
+}
+
+impl Knob {
+    /// All of them, each at its number's place.
+    pub const ALL: [Knob; 16] = [
+        Knob::Exposure,
+        Knob::Brightness,
+        Knob::Contrast,
+        Knob::Shadows,
+        Knob::Midtones,
+        Knob::Highlights,
+        Knob::LocalExposure,
+        Knob::Saturation,
+        Knob::Temperature,
+        Knob::Tint,
+        Knob::WeatherLook,
+        Knob::Bloom,
+        Knob::LensFlares,
+        Knob::DepthOfField,
+        Knob::FilmGrain,
+        Knob::Vignette,
+    ];
+    pub const COUNT: usize = Knob::ALL.len();
 }
 
 impl Target {
@@ -86,6 +136,7 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::Colour(_) => Some("original"),
         }
     }
 
@@ -106,7 +157,8 @@ impl Target {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
-            | Target::Language => false,
+            | Target::Language
+            | Target::Colour(_) => false,
         }
     }
 }
@@ -186,6 +238,50 @@ pub struct Setting {
 
 const fn c(text: &'static str, value: f64) -> Choice {
     Choice { text, value }
+}
+
+/// Whole steps from -100 to 100, 0 in the middle: the controls of the picture.
+const STEPS: [Choice; 201] = [
+    c("-100", -100.0), c("-99", -99.0), c("-98", -98.0), c("-97", -97.0), c("-96", -96.0), c("-95", -95.0),
+    c("-94", -94.0), c("-93", -93.0), c("-92", -92.0), c("-91", -91.0), c("-90", -90.0), c("-89", -89.0),
+    c("-88", -88.0), c("-87", -87.0), c("-86", -86.0), c("-85", -85.0), c("-84", -84.0), c("-83", -83.0),
+    c("-82", -82.0), c("-81", -81.0), c("-80", -80.0), c("-79", -79.0), c("-78", -78.0), c("-77", -77.0),
+    c("-76", -76.0), c("-75", -75.0), c("-74", -74.0), c("-73", -73.0), c("-72", -72.0), c("-71", -71.0),
+    c("-70", -70.0), c("-69", -69.0), c("-68", -68.0), c("-67", -67.0), c("-66", -66.0), c("-65", -65.0),
+    c("-64", -64.0), c("-63", -63.0), c("-62", -62.0), c("-61", -61.0), c("-60", -60.0), c("-59", -59.0),
+    c("-58", -58.0), c("-57", -57.0), c("-56", -56.0), c("-55", -55.0), c("-54", -54.0), c("-53", -53.0),
+    c("-52", -52.0), c("-51", -51.0), c("-50", -50.0), c("-49", -49.0), c("-48", -48.0), c("-47", -47.0),
+    c("-46", -46.0), c("-45", -45.0), c("-44", -44.0), c("-43", -43.0), c("-42", -42.0), c("-41", -41.0),
+    c("-40", -40.0), c("-39", -39.0), c("-38", -38.0), c("-37", -37.0), c("-36", -36.0), c("-35", -35.0),
+    c("-34", -34.0), c("-33", -33.0), c("-32", -32.0), c("-31", -31.0), c("-30", -30.0), c("-29", -29.0),
+    c("-28", -28.0), c("-27", -27.0), c("-26", -26.0), c("-25", -25.0), c("-24", -24.0), c("-23", -23.0),
+    c("-22", -22.0), c("-21", -21.0), c("-20", -20.0), c("-19", -19.0), c("-18", -18.0), c("-17", -17.0),
+    c("-16", -16.0), c("-15", -15.0), c("-14", -14.0), c("-13", -13.0), c("-12", -12.0), c("-11", -11.0),
+    c("-10", -10.0), c("-9", -9.0), c("-8", -8.0), c("-7", -7.0), c("-6", -6.0), c("-5", -5.0), c("-4", -4.0),
+    c("-3", -3.0), c("-2", -2.0), c("-1", -1.0), c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0),
+    c("5", 5.0), c("6", 6.0), c("7", 7.0), c("8", 8.0), c("9", 9.0), c("10", 10.0), c("11", 11.0), c("12", 12.0),
+    c("13", 13.0), c("14", 14.0), c("15", 15.0), c("16", 16.0), c("17", 17.0), c("18", 18.0), c("19", 19.0),
+    c("20", 20.0), c("21", 21.0), c("22", 22.0), c("23", 23.0), c("24", 24.0), c("25", 25.0), c("26", 26.0),
+    c("27", 27.0), c("28", 28.0), c("29", 29.0), c("30", 30.0), c("31", 31.0), c("32", 32.0), c("33", 33.0),
+    c("34", 34.0), c("35", 35.0), c("36", 36.0), c("37", 37.0), c("38", 38.0), c("39", 39.0), c("40", 40.0),
+    c("41", 41.0), c("42", 42.0), c("43", 43.0), c("44", 44.0), c("45", 45.0), c("46", 46.0), c("47", 47.0),
+    c("48", 48.0), c("49", 49.0), c("50", 50.0), c("51", 51.0), c("52", 52.0), c("53", 53.0), c("54", 54.0),
+    c("55", 55.0), c("56", 56.0), c("57", 57.0), c("58", 58.0), c("59", 59.0), c("60", 60.0), c("61", 61.0),
+    c("62", 62.0), c("63", 63.0), c("64", 64.0), c("65", 65.0), c("66", 66.0), c("67", 67.0), c("68", 68.0),
+    c("69", 69.0), c("70", 70.0), c("71", 71.0), c("72", 72.0), c("73", 73.0), c("74", 74.0), c("75", 75.0),
+    c("76", 76.0), c("77", 77.0), c("78", 78.0), c("79", 79.0), c("80", 80.0), c("81", 81.0), c("82", 82.0),
+    c("83", 83.0), c("84", 84.0), c("85", 85.0), c("86", 86.0), c("87", 87.0), c("88", 88.0), c("89", 89.0),
+    c("90", 90.0), c("91", 91.0), c("92", 92.0), c("93", 93.0), c("94", 94.0), c("95", 95.0), c("96", 96.0),
+    c("97", 97.0), c("98", 98.0), c("99", 99.0), c("100", 100.0),
+];
+const BOTH_WAYS: &[Choice] = &STEPS;
+const HALF_WAYS: &[Choice] = STEPS.split_at(50).1.split_at(101).0;
+const LESS: &[Choice] = STEPS.split_at(101).0;
+/// What the title shows by itself can be left out, nothing more.
+const LEFT_OUT: &[Choice] = &[c("off", 1.0)];
+
+const fn colour(key: &'static str, knob: Knob, label: &'static str, about: &'static str, choices: &'static [Choice]) -> Setting {
+    Setting { key, page: Page::Picture, label, about, target: Target::Colour(knob), choices, when: When::Now, env: None }
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
@@ -576,6 +672,23 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Reset,
         env: None,
     },
+    // The title's own colours and lens effects, worked out before its HUD (`larp_hle::picture`).
+    colour("color_exposure", Knob::Exposure, "Scene exposure", "Light of the scene before the title's own film curve: 50 steps are one stop (EV).", BOTH_WAYS),
+    colour("color_brightness", Knob::Brightness, "Brightness", "Lifts or lowers the dark end of the picture.", BOTH_WAYS),
+    colour("color_contrast", Knob::Contrast, "Contrast", "Contrast around middle grey.", HALF_WAYS),
+    colour("color_shadows", Knob::Shadows, "Shadows", "Brightens or darkens the dark parts only.", BOTH_WAYS),
+    colour("color_midtones", Knob::Midtones, "Midtones", "Brightens or darkens the middle tones only.", BOTH_WAYS),
+    colour("color_highlights", Knob::Highlights, "Highlights", "Brightens or darkens the bright parts only.", BOTH_WAYS),
+    colour("color_local_exposure", Knob::LocalExposure, "Local exposure", "The title evens out bright and dark areas of one picture; off leaves that out.", LEFT_OUT),
+    colour("color_saturation", Knob::Saturation, "Saturation", "How strong the colours are; -100 is black and white.", BOTH_WAYS),
+    colour("color_temperature", Knob::Temperature, "Temperature", "Cooler to the left, warmer to the right: 30 kelvin a step.", BOTH_WAYS),
+    colour("color_tint", Knob::Tint, "Tint", "Towards green on the left, towards magenta on the right.", BOTH_WAYS),
+    colour("color_weather_look", Knob::WeatherLook, "Weather and place look", "How much of the colour look the title gives each weather and place is used; -100 is none of it.", LESS),
+    colour("fx_bloom", Knob::Bloom, "Bloom", "The glow around bright lights: -100 none, 100 twice the title's.", BOTH_WAYS),
+    colour("fx_lens_flares", Knob::LensFlares, "Lens flares", "Reflections of bright lights in the lens.", LEFT_OUT),
+    colour("fx_depth_of_field", Knob::DepthOfField, "Depth of field", "The blur in front of and behind what the camera looks at.", LEFT_OUT),
+    colour("fx_film_grain", Knob::FilmGrain, "Film grain", "The fine noise over the picture.", LEFT_OUT),
+    colour("fx_vignette", Knob::Vignette, "Vignette", "The darker corners of the picture.", LEFT_OUT),
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
     // Not When::Reset: the title's minimum GI probe spacing (`DAT_146b4dc88`)
@@ -742,5 +855,33 @@ mod renamed_tests {
             assert_eq!(s.title_only_choice(4.0), None, "{key}");
             assert_eq!(s.title_only_choice(5.0), None, "{key}");
         }
+    }
+}
+
+#[cfg(test)]
+mod colour_tests {
+    use super::{Page, SETTINGS, Target, When};
+
+    /// Every control of the picture rests at the title's own, its steps are whole numbers
+    /// without a gap, and it acts at once.
+    #[test]
+    fn every_control_of_the_picture_rests_at_the_titles_own() {
+        let mut seen = [false; super::Knob::COUNT];
+        for s in SETTINGS {
+            let Target::Colour(knob) = s.target else { continue };
+            assert!(!std::mem::replace(&mut seen[knob as usize], true), "{} twice", s.key);
+            assert_eq!((s.page, s.when, s.env), (Page::Picture, When::Now, None), "{}", s.key);
+            if s.choices.len() == 1 {
+                assert_eq!((s.choices[0].text, s.choices[0].value), ("off", 1.0), "{}", s.key);
+                continue;
+            }
+            assert!(s.choices.iter().any(|c| c.value == 0.0), "{}", s.key);
+            for c in s.choices {
+                assert_eq!(c.text.parse::<f64>().ok(), Some(c.value), "{}", s.key);
+            }
+            assert!(s.choices.windows(2).all(|w| w[1].value == w[0].value + 1.0), "{}", s.key);
+        }
+        assert_eq!(seen, [true; super::Knob::COUNT]);
+        assert!(super::Knob::ALL.iter().enumerate().all(|(i, &k)| k as usize == i));
     }
 }

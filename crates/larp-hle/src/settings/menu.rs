@@ -44,6 +44,10 @@ const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
+/// On a long slider, which also takes larger steps the longer it is held.
+const REPEAT_SLIDER: Duration = Duration::from_millis(35);
+/// The settings file is written when a slider has rested this long.
+const REST: Duration = Duration::from_millis(500);
 /// Upper bound on post-close / post-rebind input swallowing: long enough for
 /// a slow controller close chord (e.g. holding View+Menu for ~1 s so View does
 /// not leak into the title and open the map), yet short enough that a genuinely
@@ -170,11 +174,13 @@ pub(super) struct Menu {
     /// Digital gamepad button bitmask from the current poll (for targeted close swallow).
     last_pad_buttons: u32,
     /// Raw keyboard virtual keys from the current poll (for targeted close swallow).
-    last_vks: Vec<u8>,
+    pub(super) last_vks: Vec<u8>,
     /// The direction repeating and when it repeats next.
     repeat: Option<(u32, Instant)>,
     /// Closed, and the title ignores everything held at close until released (bounded by `SWALLOW_MAX`).
     swallow: Option<Swallow>,
+    /// The options changed by a slider since the file was written, and when the last was.
+    unsaved: Option<(Instant, Vec<usize>)>,
     /// A line for the next panel (a confirmation or refused change).
     pub(super) note: Option<String>,
     /// The menu's own file (style, console, see-through and the start
@@ -373,6 +379,9 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         return false;
     };
     let now = Instant::now();
+    if s.menu.unsaved.as_ref().is_some_and(|u| now >= u.0 + REST) {
+        settle(s);
+    }
     s.menu.last_pad_buttons = pad_buttons;
     s.menu.last_vks.clear();
     s.menu.last_vks.extend_from_slice(raw_vks);
@@ -488,6 +497,17 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
 
     let pressed = held & !s.menu.held;
     s.menu.held = held;
+    if s.menu.open {
+        // A folder was read, or a name is being written for a look.
+        let news = super::look::news(s);
+        let typed = pressed & TOGGLE == 0 && super::look::type_into(s, raw_vks);
+        if news || typed {
+            show(s);
+        }
+        if typed || super::look::typing(s) && pressed & TOGGLE == 0 {
+            return true;
+        }
+    }
     if pressed & FIRST_PERSON != 0
         && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
     {
@@ -525,17 +545,20 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     match s.menu.repeat {
         _ if pressed & DIRECTIONS != 0 => {
             let d = pressed & DIRECTIONS;
+            s.menu.look.run = 0;
             s.menu.repeat = Some((d & d.wrapping_neg(), now + REPEAT_AFTER));
         }
         Some((d, _)) if held & d == 0 => s.menu.repeat = None,
         Some((d, at)) if now >= at => {
             act |= d;
-            s.menu.repeat = Some((d, now + REPEAT_EVERY));
+            s.menu.look.run += 1;
+            let long = d & (LEFT | RIGHT) != 0 && !classic(s) && super::look::on_long_slider(s);
+            s.menu.repeat = Some((d, now + if long { REPEAT_SLIDER } else { REPEAT_EVERY }));
         }
         _ => {}
     }
     if act & STYLE != 0 && s.menu.edit.is_none() {
-        s.menu.look.leave();
+        super::look::leave(s);
         switch_style(s);
         show(s);
     } else if act != 0 {
@@ -549,7 +572,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
 
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
-    s.menu.look.leave();
+    super::look::leave(s);
+    settle(s);
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;
@@ -886,20 +910,55 @@ fn act_on_controls(s: &mut State, act: u32) {
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
 pub(super) fn change(s: &mut State, o: usize, to: Pick) {
+    let was = s.opts[o].text(s.opts[o].wanted);
+    let Some(when) = give(s, o, to) else { return };
+    let saved = write(s);
+    let opt = &s.opts[o];
+    println!("settings       menu: {} {} -> {}, {when}; {saved}", opt.def.key, was, opt.text(to));
+}
+
+/// The same for a slider on its way and for many options at once: the title
+/// has each value at once, the file is written once they rest ([`settle`]).
+pub(super) fn slide(s: &mut State, o: usize, to: Pick) {
+    if give(s, o, to).is_some() {
+        let (at, changed) = s.menu.unsaved.get_or_insert_with(|| (Instant::now(), Vec::new()));
+        *at = Instant::now();
+        if !changed.contains(&o) {
+            changed.push(o);
+        }
+    }
+}
+
+/// Writes what [`slide`] changed, if anything.
+pub(super) fn settle(s: &mut State) {
+    if let Some((_, changed)) = s.menu.unsaved.take() {
+        let saved = write(s);
+        let values: Vec<String> = changed.iter().map(|&o| format!("{} {}", s.opts[o].def.key, s.opts[o].text(s.opts[o].wanted))).collect();
+        println!("settings       menu: {}; {saved}", values.join(", "));
+    }
+}
+
+/// The settings file written as it stands; how that went, for the log.
+fn write(s: &State) -> String {
+    match save(&s.path, &s.file.text()) {
+        Ok(()) => format!("written to {}", s.path.display()),
+        Err(e) => format!("not written to {} ({e})", s.path.display()),
+    }
+}
+
+/// Option `o` becomes `to` in the file's text and in the title; when it acts,
+/// for the log, or none if it was that already.
+fn give(s: &mut State, o: usize, to: Pick) -> Option<String> {
     let opt = &mut s.opts[o];
     if opt.wanted == to {
-        return;
+        return None;
     }
-    let (was, def) = (opt.text(opt.wanted), opt.def);
+    let def = opt.def;
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
     s.file.set(def.key, text, def.page);
-    let saved = match save(&s.path, &s.file.text()) {
-        Ok(()) => format!("written to {}", s.path.display()),
-        Err(e) => format!("not written to {} ({e})", s.path.display()),
-    };
     let opt = &mut s.opts[o];
-    let when = match opt.when(s.live) {
+    Some(match opt.when(s.live) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
@@ -921,13 +980,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
             .to_owned()
         }
         When::Start(why) => format!("at the next start ({why})"),
-    };
-    println!(
-        "settings       menu: {} {} -> {}, {when}; {saved}",
-        def.key,
-        was,
-        opt.text(to)
-    );
+    })
 }
 
 /// Words / characters of `text` in lines of at most `width` display columns.
