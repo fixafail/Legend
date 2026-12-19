@@ -12,7 +12,7 @@
 //!   spawns `larp.exe` directly with 0 ms delay and exits the launcher immediately.
 //! - Cold cache (first-time shader/pipeline work): spawns `larp.exe` writing
 //!   directly to `logs/play.log`, closes the egui window, and opens the
-//!   lightweight Win32 GDI 50-Hz C64 prestart intro ONLY until the game window
+//!   lightweight Win32 GDI C64 prestart intro ONLY until the game window
 //!   appears (or `larp.exe` exits), then exits cleanly so 0 MB stays resident.
 
 use std::fs::{self, File};
@@ -411,7 +411,7 @@ pub fn show_error_dialog(title: &str, message: &str) {
 /// Runs the post-GUI launch handoff:
 /// - Warm cache: spawns `Legend-FAC.exe run ...` directly with 0 ms delay (no C64 intro),
 ///   briefly watches for an immediate crash/unsupported-GPU exit so errors are never silent.
-/// - Cold cache: opens the native Win32-GDI 50-Hz C64 Intro FIRST, pre-translates all
+/// - Cold cache: opens the native Win32-GDI C64 Intro FIRST, pre-translates all
 ///   RDNA 2 shaders into `LARP_CACHE_DIR/shaders` with live progress if needed, then
 ///   hands off straight into `Legend-FAC.exe run ...` and closes the intro the instant
 ///   the title window opens. Any non-cancelled failure shows a clear native error dialog.

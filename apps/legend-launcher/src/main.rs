@@ -16,7 +16,7 @@
 //!   loading `opengl32.dll` (delay-loaded) — 0 bytes GUI overhead in-game.
 //! - Double-click / GUI mode (no arguments): opens the Workbench launcher, closes the
 //!   GUI and OpenGL context completely on Launch, then spawns a fresh `Legend.exe run ...`
-//!   process (warm cache = 0 ms direct launch; cold cache = native Win32-GDI 50-Hz C64 intro).
+//!   process (warm cache = 0 ms direct launch; cold cache = native Win32-GDI C64 intro).
 
 /// Same mimalloc v3 global allocator as `apps/larp` so engine mode has identical
 /// per-thread heap behavior and performance.

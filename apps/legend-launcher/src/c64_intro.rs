@@ -6,8 +6,8 @@
 // Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
 // please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
 
-//! Authentic 50-Hz C64 prestart renderer and lightweight native Win32 GDI
-//! window (zero OpenGL / D3D12 context, zero artificial wait).
+//! C64 prestart renderer and lightweight native Win32 GDI window (zero OpenGL /
+//! D3D12 context, zero artificial wait), in step with the monitor's refresh.
 //!
 //! Clean-room Rust port of `c64_prestart_renderer.cpp` using embedded
 //! `assets/intro/image.png` (768x544) and `assets/intro/font.prg` (2050 bytes).
@@ -29,7 +29,7 @@ const INTRO_IMAGE_PNG: &[u8] = include_bytes!("../assets/intro/image.png");
 const INTRO_FONT_PRG: &[u8] = include_bytes!("../assets/intro/font.prg");
 const _: () = assert!(INTRO_FONT_PRG.len() == 2050);
 
-/// Six metallic shades cycling across the 50-Hz scroller (grayscale: BGRA == RGBA).
+/// Six metallic shades cycling across the scroller (grayscale: BGRA == RGBA).
 const METALLIC_COLORS: [u32; 6] = [
     0xFF4A_4A4A,
     0xFF7B_7B7B,
@@ -201,7 +201,7 @@ pub fn boot_progress_from_log_line(line: &str) -> Option<(&'static str, u32)> {
     None
 }
 
-/// CPU software renderer for the 768x544 50-Hz C64 prestart screen.
+/// CPU software renderer for the 768x544 C64 prestart screen.
 ///
 /// Pixels are stored as `0xAARRGGBB` (`[B, G, R, A]` in little-endian memory)
 /// for direct zero-copy blitting with Win32 `StretchDIBits`.
@@ -291,22 +291,22 @@ impl C64Renderer {
         self.fields = updated;
     }
 
-    /// Renders tick `tick50` (50 Hz PAL) with the centered top HUD line.
-    pub fn draw(&mut self, tick50: u64, hud: &str) {
-        self.draw_with_progress(tick50, hud, "", 0);
+    /// Renders tick `tick` (one picture, 4 pixels) with the centered top HUD line.
+    pub fn draw(&mut self, tick: u64, hud: &str) {
+        self.draw_with_progress(tick, hud, "", 0);
     }
 
-    /// Renders tick `tick50` (50 Hz PAL) with top HUD, optional prewarm status text,
+    /// Renders tick `tick` (one picture, 4 pixels) with top HUD, optional prewarm status text,
     /// and a crisp retro C64/Amiga copperbar progress bar (`progress_permille` in `1..=1000`).
     pub fn draw_with_progress(
         &mut self,
-        tick50: u64,
+        tick: u64,
         hud: &str,
         sub_hud: &str,
         progress_permille: u32,
     ) {
-        // At 200 pixels/s each 32px-wide character crosses the right edge in 8 PAL ticks.
-        let chars = tick50.div_ceil(8);
+        // At 4 pixels a tick each 32px-wide character crosses the right edge in 8 ticks.
+        let chars = tick.div_ceil(8);
         while self.emitted < chars {
             if self.cursor >= self.current.len() {
                 if self.fields.is_empty() {
@@ -328,7 +328,7 @@ impl C64Renderer {
 
         const LEFT: usize = (WIDTH - 640) / 2;
         const TOP: usize = 489;
-        let distance = tick50 * 4;
+        let distance = tick * 4;
 
         for y in 0..32 {
             let start = (TOP + y) * WIDTH + LEFT;
@@ -342,7 +342,7 @@ impl C64Renderer {
                 let pos = dx - 640;
                 let glyph = screen_code(self.visible[((pos / 32) as usize) % self.visible.len()]);
                 if (self.font[glyph][y / 4] & (0x8000u16 >> ((pos % 32) / 2))) != 0 {
-                    let shade = (((x as u64 / 16 + tick50) % 30) / 5) as usize;
+                    let shade = (((x as u64 / 16 + tick) % 30) / 5) as usize;
                     self.frame[start + x] = METALLIC_COLORS[shade];
                 }
             }
@@ -488,6 +488,75 @@ impl IntroHandle {
     }
 }
 
+/// Refreshes of the monitor for one picture of the intro, so that each stays up equally long:
+/// 50 to 75 pictures a second at the usual rates. 0 and 1 stand for a rate not known: 60.
+fn vsync_divisor(hz: u32) -> u32 {
+    let hz = if hz <= 1 { 60 } else { hz };
+    (hz.saturating_add(30) / 60).max(1)
+}
+
+/// A picture's time where the desktop gives no beat to wait for.
+const WITHOUT_VSYNC: Duration = Duration::from_millis(16);
+/// No monitor refreshes as fast as this: a shorter wait was none.
+const NO_WAIT: Duration = Duration::from_millis(1);
+/// So many of them one after the other, and the timer takes over.
+const TOO_EARLY: u32 = 8;
+
+/// Counts the desktop's pictures and says which of them the intro draws for.
+struct Raster {
+    divisor: u32,
+    since_drawn: u32,
+    last: Option<Instant>,
+    early: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Beat {
+    draw: bool,
+    /// The desktop did not hold us up: sleep, else the loop would take a whole core.
+    sleep: bool,
+}
+
+impl Raster {
+    fn new(hz: u32) -> Raster {
+        Raster { divisor: vsync_divisor(hz), since_drawn: 0, last: None, early: 0 }
+    }
+
+    /// The desktop's picture is out (`waited`), or there is none to wait for.
+    fn beat(&mut self, waited: bool, now: Instant) -> Beat {
+        let too_early = self.last.is_some_and(|last| now.duration_since(last) < NO_WAIT);
+        self.last = Some(now);
+        self.early = if too_early { self.early.saturating_add(1) } else { 0 };
+        let sleep = !waited || self.early >= TOO_EARLY;
+        self.since_drawn += 1;
+        let draw = sleep || self.since_drawn >= self.divisor;
+        if draw {
+            self.since_drawn = 0;
+        }
+        Beat { draw, sleep }
+    }
+
+    fn slept(&mut self, now: Instant) {
+        self.last = Some(now);
+    }
+}
+
+/// The monitor's refresh rate as Windows says it, 60 if it does not.
+#[cfg(windows)]
+fn monitor_hz() -> u32 {
+    use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    // SAFETY: a plain structure of numbers, its size set, filled by the call.
+    unsafe {
+        let mut mode: DEVMODEW = std::mem::zeroed();
+        mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        match EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) {
+            0 => 60,
+            _ if mode.dmDisplayFrequency <= 1 => 60,
+            _ => mode.dmDisplayFrequency,
+        }
+    }
+}
+
 /// Launches the preview C64 Intro window on its own lightweight thread.
 /// Clicking anywhere, pressing Esc/Space/Enter, or closing the window exits immediately.
 pub fn spawn_preview_window(active_flag: Arc<AtomicBool>) {
@@ -504,7 +573,7 @@ pub fn spawn_preview_window(active_flag: Arc<AtomicBool>) {
     });
 }
 
-/// Runs the native Win32 GDI 50-Hz C64 Intro window on the current thread until
+/// Runs the native Win32 GDI C64 Intro window on the current thread until
 /// `handle.request_close()` is called or the user closes it.
 #[cfg(windows)]
 pub fn run_native_gdi_window(
@@ -515,6 +584,7 @@ pub fn run_native_gdi_window(
     use std::ffi::c_void;
     use std::sync::Once;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Dwm::DwmFlush;
     use windows_sys::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, DIB_RGB_COLORS, EndPaint, GetDC,
         PAINTSTRUCT, ReleaseDC, SRCCOPY, StretchDIBits,
@@ -712,31 +782,46 @@ pub fn run_native_gdi_window(
         SetForegroundWindow(hwnd);
     }
 
-    let start = Instant::now();
-    let mut last_tick = u64::MAX;
-    let mut msg: MSG = unsafe { std::mem::zeroed() };
-
-    while !handle.is_closed() {
+    let take_messages = || {
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
         while unsafe { PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) } != 0 {
             unsafe {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
+    };
+    let hz = monitor_hz();
+    let mut raster = Raster::new(hz);
+    let mut tick = 0u64;
+
+    while !handle.is_closed() {
+        take_messages();
+        if handle.is_closed() {
+            break;
+        }
+        // Sleeps until the desktop's next picture.
+        let waited = unsafe { DwmFlush() } >= 0;
+        let beat = raster.beat(waited, Instant::now());
+        if beat.sleep {
+            std::thread::sleep(WITHOUT_VSYNC);
+            raster.slept(Instant::now());
+        }
+        take_messages();
         if handle.is_closed() {
             break;
         }
 
-        let tick50 = (start.elapsed().as_millis() / 20) as u64;
-        if tick50 != last_tick {
-            last_tick = tick50;
+        // One step a picture, whatever the clock says: no jump, no picture twice.
+        if beat.draw {
+            tick = tick.wrapping_add(1);
             let status = handle.current_status();
             let sub_hud = handle.current_sub_hud();
             let progress = handle.current_progress_permille();
             state.renderer.message(&status);
             state
                 .renderer
-                .draw_with_progress(tick50, hud_title, &sub_hud, progress);
+                .draw_with_progress(tick, hud_title, &sub_hud, progress);
             let hdc = unsafe { GetDC(hwnd) };
             if !hdc.is_null() {
                 unsafe {
@@ -745,8 +830,6 @@ pub fn run_native_gdi_window(
                 }
             }
         }
-
-        std::thread::sleep(Duration::from_millis(5));
     }
 
     unsafe {
@@ -841,7 +924,46 @@ mod tests {
             r.draw(tick, "LEGEND V0.1.0 (TESTSHA)");
         }
         let scroller_changed = (489 * WIDTH..521 * WIDTH).any(|i| r.pixels()[i] != initial[i]);
-        assert!(scroller_changed, "50-Hz metallic scroller must draw into rows 489..521");
+        assert!(scroller_changed, "the metallic scroller must draw into rows 489..521");
+    }
+
+    #[test]
+    fn a_picture_stays_up_for_whole_refreshes_at_50_to_75_a_second() {
+        for (hz, divisor) in [(50, 1), (60, 1), (75, 1), (100, 2), (120, 2), (144, 2), (165, 3), (180, 3), (240, 4), (360, 6)] {
+            assert_eq!(vsync_divisor(hz), divisor, "{hz} Hz");
+            assert!((50..=75).contains(&(hz / divisor)), "{hz} Hz");
+        }
+        // Not known, and rates no monitor has.
+        assert_eq!([0, 1, 24, 30].map(vsync_divisor), [1; 4]);
+        assert!(vsync_divisor(u32::MAX) > 1);
+    }
+
+    /// Every `divisor`th beat draws, and no loop ever runs without a wait.
+    #[test]
+    fn the_raster_draws_evenly_and_never_spins() {
+        let start = Instant::now();
+        let at = |us: u64| start + Duration::from_micros(us);
+        let mut raster = Raster::new(144);
+        let drawn: Vec<bool> = (0..8).map(|i| raster.beat(true, at(i * 6944))).map(|b| (assert!(!b.sleep), b.draw).1).collect();
+        assert_eq!(drawn, [false, true, false, true, false, true, false, true]);
+        // A single early one (a late picture before it) changes nothing.
+        assert_eq!(raster.beat(true, at(7 * 6944 + 900)), Beat { draw: false, sleep: false });
+        // No desktop to wait for: the timer, and a picture each time.
+        assert_eq!(raster.beat(false, at(70_000)), Beat { draw: true, sleep: true });
+        // It says it waited and did not: after a few the timer as well, until it waits again.
+        let mut now = 80_000;
+        raster.beat(true, at(now));
+        let mut slept = 0;
+        for _ in 0..100 {
+            now += 100;
+            if raster.beat(true, at(now)).sleep {
+                slept += 1;
+                now += 16_000;
+                raster.slept(at(now));
+            }
+        }
+        assert_eq!(slept, 100 - TOO_EARLY as usize + 1);
+        assert!(!raster.beat(true, at(now + 6944)).sleep);
     }
 
     #[test]
