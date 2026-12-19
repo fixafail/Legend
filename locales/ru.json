@@ -190,6 +190,7 @@
     "look.start.panel_color.label": "Цвет панели",
     "look.start.panel_corner.about": "Угол, в котором находится панель производительности. Действует сразу.",
     "look.start.panel_corner.label": "Угол панели",
+    "look.start.panel_corner.meanwhile": "Пока это меню открыто слева, панель стоит справа. Потом она вернётся в свой угол.",
     "look.start.panel_opacity.about": "Насколько непрозрачен фон панели производительности: 0 % показывает только текст, 100 % полностью непрозрачен. Действует сразу.",
     "look.start.panel_opacity.label": "Фон панели",
     "look.start.panel_scale.about": "Размер панели производительности и её текста. Действует сразу.",

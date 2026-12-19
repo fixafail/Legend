@@ -290,14 +290,15 @@ impl Browser {
     }
 }
 
-/// The file picked; one to write over only at the second press.
+/// The file picked; one to write over only at the second press. (One that is there without being
+/// in the list is asked about once it is to be written: `sure` then names it as well.)
 fn take(sure: &mut Option<String>, folder: &Path, file: String, over: bool) -> Asked {
-    if over && sure.as_deref() != Some(file.as_str()) {
+    let said_so = sure.take().is_some_and(|s| s == file);
+    if over && !said_so {
         *sure = Some(file);
         return Asked::Nothing;
     }
-    *sure = None;
-    Asked::Take(folder.join(file), over)
+    Asked::Take(folder.join(file), over || said_so)
 }
 
 /// "Look 1" or the next that is not there.

@@ -555,7 +555,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         Some((d, at)) if now >= at => {
             act |= d;
             s.menu.look.run += 1;
-            let long = d & (LEFT | RIGHT) != 0 && !classic(s) && super::look::on_long_slider(s);
+            let long = d & (LEFT | RIGHT) != 0 && !shown_classic(s) && super::look::on_long_slider(s);
             s.menu.repeat = Some((d, now + if long { REPEAT_SLIDER } else { REPEAT_EVERY }));
         }
         _ => {}
@@ -606,8 +606,13 @@ fn keep_cursor_in_view(s: &mut State) {
     }
 }
 
+/// Whether the classic panel is the one to be seen: chosen, or the other cannot be painted.
+fn shown_classic(s: &State) -> bool {
+    classic(s) || super::look::broken()
+}
+
 fn act_on(s: &mut State, act: u32) {
-    if !classic(s) {
+    if !shown_classic(s) {
         super::look::act_on(s, act);
         return;
     }
@@ -933,8 +938,8 @@ pub(super) fn slide(s: &mut State, o: usize, to: Pick) {
 
 /// The look chosen (`crate::cube`) becomes `to`, at once as well.
 pub(super) fn choose_lut(s: &mut State, to: Option<String>) {
-    // (The same again after its file failed: it may be there now.)
-    if s.lut != to || to.is_some() && crate::cube::failed().is_some() {
+    // (The same again after it failed: its file, or room for it on the card, may be there now.)
+    if s.lut != to || to.is_some() && (crate::cube::failed().is_some() || larp_gpu::lut::trouble().is_some()) {
         crate::cube::choose(to.as_deref());
         s.file.set(super::LUT_KEY, to.as_deref().unwrap_or(crate::cube::NONE), larp_game::settings::Page::Picture);
         s.lut = to;

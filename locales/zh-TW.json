@@ -195,6 +195,7 @@
         "look.start.panel_color.label": "面板顏色",
         "look.start.panel_corner.about": "效能面板所在的角落。立即生效。",
         "look.start.panel_corner.label": "面板位置",
+        "look.start.panel_corner.meanwhile": "此選單在左側開啟時，面板顯示在右側，之後會回到所選角落。",
         "look.start.panel_opacity.about": "效能面板背景的不透明度：0 % 只顯示文字，100 % 完全不透明。立即生效。",
         "look.start.panel_opacity.label": "面板背景",
         "look.start.panel_scale.about": "效能面板及其文字的大小。立即生效。",

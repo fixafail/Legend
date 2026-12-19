@@ -75,8 +75,9 @@ static MISSED: AtomicU32 = AtomicU32::new(0);
 /// So many are none of those in which the title rightly makes none (while it loads): it has none
 /// this layer knows.
 const TOO_MANY: u32 = 600;
-/// How often the entries of a look are sent for.
+/// How often the entries of a look are sent for, and how long after the last time.
 const TRIES: u32 = 3;
+const NEXT_TRY: std::time::Duration = std::time::Duration::from_secs(1);
 
 thread_local! {
     /// The title is in its call that makes the table on this thread.
@@ -98,14 +99,15 @@ impl Chosen {
         Chosen { look, asked: AtomicBool::new(false), tried: AtomicU32::new(0), card: OnceLock::new(), lost: OnceLock::new() }
     }
 
-    /// The entries did not get there: the next table sends for them again, a few times.
-    fn failed(&self, why: String) {
+    /// The entries did not get there. Whether they are to be sent for again; after a few times
+    /// they are not.
+    fn failed(&self, why: String) -> bool {
         tracing::warn!(look = self.look.name, "look: its entries did not reach the card ({why})");
-        if self.tried.fetch_add(1, Relaxed) + 1 < TRIES {
-            self.asked.store(false, Relaxed);
-        } else {
+        let again = self.tried.fetch_add(1, Relaxed) + 1 < TRIES;
+        if !again {
             let _ = self.lost.set(why);
         }
+        again
     }
 }
 
@@ -212,6 +214,11 @@ fn on_the_card(bring: impl FnOnce(Arc<Chosen>)) -> Option<Arc<Chosen>> {
         now[1] = Some(asked.clone());
         return Some(asked);
     }
+    if asked.lost.get().is_some() {
+        // (The menu says that it cannot be shown: then no other is either.)
+        now[1] = None;
+        return None;
+    }
     let before = now[1].clone();
     drop(now);
     if !asked.asked.swap(true, Relaxed) {
@@ -234,7 +241,12 @@ fn bring(device: &ID3D12Device, chosen: Arc<Chosen>) {
                 crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap_of(D3D12_HEAP_TYPE_DEFAULT), &card);
                 let _ = chosen.card.set(card);
             }
-            Err(e) => chosen.failed(e.to_string()),
+            Err(e) => {
+                if chosen.failed(e.to_string()) {
+                    std::thread::sleep(NEXT_TRY);
+                    chosen.asked.store(false, Relaxed);
+                }
+            }
         }
     };
     if let Err(e) = std::thread::Builder::new().name("legend-look".to_owned()).spawn(work) {

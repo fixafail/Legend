@@ -193,6 +193,7 @@
         "look.start.panel_color.label": "Panel rengi",
         "look.start.panel_corner.about": "Performans panelinin bulunduğu köşe. Hemen uygulanır.",
         "look.start.panel_corner.label": "Panel köşesi",
+        "look.start.panel_corner.meanwhile": "Bu menü solda açıkken panel sağda durur. Sonra köşesine döner.",
         "look.start.panel_opacity.about": "Performans panelinin arka planının ne kadar opak olduğu: 0 % yalnızca yazıyı gösterir, 100 % tamamen opaktır. Hemen uygulanır.",
         "look.start.panel_opacity.label": "Panel arka planı",
         "look.start.panel_scale.about": "Performans panelinin ve yazılarının boyutu. Hemen uygulanır.",

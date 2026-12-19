@@ -194,6 +194,7 @@
         "look.start.panel_color.label": "Color del panel",
         "look.start.panel_corner.about": "La esquina en la que se sitúa el panel de rendimiento. Se aplica al momento.",
         "look.start.panel_corner.label": "Esquina del panel",
+        "look.start.panel_corner.meanwhile": "Mientras este menú esté abierto a la izquierda, el panel queda a la derecha. Después vuelve a su esquina.",
         "look.start.panel_opacity.about": "Lo opaco que es el fondo del panel de rendimiento: 0 % muestra solo el texto, 100 % es opaco. Se aplica al momento.",
         "look.start.panel_opacity.label": "Fondo del panel",
         "look.start.panel_scale.about": "El tamaño del panel de rendimiento y de su texto. Se aplica al momento.",

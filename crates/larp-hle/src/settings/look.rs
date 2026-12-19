@@ -1326,6 +1326,9 @@ fn view(s: &mut State) -> View {
             if super::extra::fixed(i) {
                 notes.push(larp_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
             }
+            if o.key == "panel_corner" && !larp_gpu::overlay::panels::sides().0 {
+                notes.push(t("look.start.panel_corner.meanwhile").to_owned());
+            }
             (
                 t(&format!("look.start.{}.label", o.key)).to_owned(),
                 t(&format!("look.start.{}.about", o.key)).to_owned(),
@@ -1623,6 +1626,11 @@ pub(super) fn show(s: &mut State) -> bool {
 /// The new look is shown no more: the menu closed, or took the classic panel.
 pub(super) fn gone() {
     painter::gone();
+}
+
+/// Whether the new look cannot be painted any more in this run: the classic panel takes the keys.
+pub(super) fn broken() -> bool {
+    painter::broken()
 }
 
 #[cfg(test)]
@@ -2029,6 +2037,20 @@ mod tests {
         act_on(&mut s, CONFIRM);
         wait(&mut s);
         assert!(s.menu.look.browser.is_none() && std::fs::read(&file).unwrap() != kept);
+        // One the list does not have (hidden, or past its end) is asked about once as well.
+        let kept = std::fs::read(&file).unwrap();
+        s.opts[o].wanted = Some(95);
+        browse(&mut s, browse::Purpose::SaveLook);
+        wait(&mut s);
+        let b = s.menu.look.browser.as_mut().unwrap();
+        b.name = "Look 1".to_owned();
+        b.entries.retain(|e| !matches!(e, browse::Entry::File(_)));
+        act_on(&mut s, CONFIRM);
+        wait(&mut s);
+        assert_eq!((s.menu.look.browser.as_ref().unwrap().sure.as_deref(), std::fs::read(&file).unwrap() == kept), (Some("Look 1.ini"), true));
+        act_on(&mut s, CONFIRM);
+        wait(&mut s);
+        assert!(s.menu.look.browser.is_none() && std::fs::read(&file).unwrap() != kept);
         s.opts[o].wanted = None;
         compare(&mut s, true);
         s.menu.look.row[tab] = row(&s, Item::LoadLook);
@@ -2037,7 +2059,7 @@ mod tests {
         assert_eq!(view(&mut s).picked, 2, "on the look, under the way up");
         act_on(&mut s, CONFIRM);
         wait(&mut s);
-        assert_eq!((s.opts[o].wanted, s.menu.look.browser.is_none()), (Some(90), true));
+        assert_eq!((s.opts[o].wanted, s.menu.look.browser.is_none()), (Some(95), true));
         assert!(!s.menu.look.comparing, "what is loaded is seen");
         // Back leaves it, and the tab is as it was.
         act_on(&mut s, CONFIRM);

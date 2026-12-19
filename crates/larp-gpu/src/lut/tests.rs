@@ -170,9 +170,7 @@ fn a_look_lost_on_its_way_is_sent_again_and_then_given_up() {
     let c = Chosen::new(look(2, |c| c));
     for n in 1..=TRIES {
         assert!(c.lost.get().is_none());
-        c.asked.store(true, Relaxed);
-        c.failed(format!("no memory {n}"));
-        assert_eq!(c.asked.load(Relaxed), n == TRIES, "{n}");
+        assert_eq!(c.failed(format!("no memory {n}")), n < TRIES, "{n}");
     }
     assert_eq!(c.lost.get().unwrap(), "no memory 3");
 }

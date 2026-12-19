@@ -196,6 +196,7 @@
         "look.start.panel_color.label": "Couleur du panneau",
         "look.start.panel_corner.about": "Le coin où se place le panneau de performances. Appliqué immédiatement.",
         "look.start.panel_corner.label": "Coin du panneau",
+        "look.start.panel_corner.meanwhile": "Tant que ce menu est ouvert à gauche, le panneau reste à droite. Il reprend ensuite son coin.",
         "look.start.panel_opacity.about": "Opacité du fond du panneau de performances : 0 % ne montre que le texte, 100 % est opaque. Appliqué immédiatement.",
         "look.start.panel_opacity.label": "Fond du panneau",
         "look.start.panel_scale.about": "Taille du panneau de performances et de son texte. Appliqué immédiatement.",

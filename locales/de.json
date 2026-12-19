@@ -196,6 +196,7 @@
         "look.start.panel_color.label": "Anzeigefarbe",
         "look.start.panel_corner.about": "Die Ecke, in der die Leistungsanzeige sitzt. Wirkt sofort.",
         "look.start.panel_corner.label": "Anzeigeecke",
+        "look.start.panel_corner.meanwhile": "Solange dieses Menü links offen ist, steht die Anzeige rechts. Danach sitzt sie wieder in ihrer Ecke.",
         "look.start.panel_opacity.about": "Wie deckend der Hintergrund der Leistungsanzeige ist: 0 % zeigt nur die Schrift, 100 % deckt ganz. Wirkt sofort.",
         "look.start.panel_opacity.label": "Anzeigehintergrund",
         "look.start.panel_scale.about": "Wie groß die Leistungsanzeige und ihre Schrift sind. Wirkt sofort.",

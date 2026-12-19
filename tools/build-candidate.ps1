@@ -173,6 +173,9 @@ $looks = @(Get-ChildItem -LiteralPath $lutSource -Filter "*.cube" -File -ErrorAc
 if ($FromPrebuilt -eq "" -and $looks.Count -lt 10) {
     Fail "Color looks are missing: $($looks.Count) of 10 files in $lutSource"
 }
+if ($looks.Count -eq 0) {
+    Write-Warning "The prebuilt folder has no color looks (luts): F10's LUT list will be empty."
+}
 
 Write-Host "[4/4] Updating Legend-FAC.exe (preserving data\, cache\, controls.ini, settings)..." -ForegroundColor Cyan
 $destExe = Join-Path $TargetDir "Legend-FAC.exe"

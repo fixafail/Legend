@@ -192,6 +192,7 @@
         "look.start.panel_color.label": "Kolor panelu",
         "look.start.panel_corner.about": "Róg, w którym znajduje się panel wydajności. Działa od razu.",
         "look.start.panel_corner.label": "Róg panelu",
+        "look.start.panel_corner.meanwhile": "Dopóki to menu jest otwarte po lewej, panel stoi po prawej. Potem wraca do swojego rogu.",
         "look.start.panel_opacity.about": "Jak kryjące jest tło panelu wydajności: 0 % pokazuje sam tekst, 100 % kryje w pełni. Działa od razu.",
         "look.start.panel_opacity.label": "Tło panelu",
         "look.start.panel_scale.about": "Jak duży jest panel wydajności i jego tekst. Działa od razu.",

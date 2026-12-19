@@ -51,6 +51,11 @@ impl Drop for Painting {
     }
 }
 
+/// Whether the menu is the classic panel's from now on.
+pub(super) fn broken() -> bool {
+    BROKE.load(Ordering::Acquire)
+}
+
 fn lock() -> MutexGuard<'static, Wanted> {
     WANTED.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -59,7 +64,7 @@ fn lock() -> MutexGuard<'static, Wanted> {
 /// here: no letters from Windows, no thread, or the last picture broke off.
 pub(super) fn show(view: View) -> bool {
     static READY: OnceLock<bool> = OnceLock::new();
-    if BROKE.load(Ordering::Acquire) || !*READY.get_or_init(|| std::thread::spawn(canvas::ready).join().unwrap_or(false)) {
+    if broken() || !*READY.get_or_init(|| std::thread::spawn(canvas::ready).join().unwrap_or(false)) {
         return false;
     }
     let mut wanted = lock();

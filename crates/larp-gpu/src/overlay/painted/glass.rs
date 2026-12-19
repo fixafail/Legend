@@ -156,28 +156,23 @@ impl Canvas {
         }
     }
 
-    /// A line from `a` to `b`, `thick` pixels, with round ends.
-    pub fn line(&mut self, (ax, ay): (f32, f32), (bx, by): (f32, f32), thick: f32, color: Rgb) {
-        let (dx, dy) = (bx - ax, by - ay);
-        let long = (dx * dx + dy * dy).max(1e-6);
-        let r = thick / 2.0;
-        for y in (ay.min(by) - r).floor() as i32 - 1..=(ay.max(by) + r).ceil() as i32 {
-            for x in (ax.min(bx) - r).floor() as i32 - 1..=(ax.max(bx) + r).ceil() as i32 {
-                let (px, py) = (x as f32 + 0.5 - ax, y as f32 + 0.5 - ay);
-                let t = ((px * dx + py * dy) / long).clamp(0.0, 1.0);
-                let d = (px - t * dx).hypot(py - t * dy) - r;
-                self.put(x, y, color, (0.5 - d).clamp(0.0, 1.0));
+    /// An arrow head pointing right or left, its middle at `(x, y)`, `high`
+    /// pixels: one short run in each row, as far back from the tip's column
+    /// as the row is from the tip's row.
+    pub fn chevron(&mut self, (x, y): (f32, f32), high: f32, right: bool, color: Rgb) {
+        let reach = high / 2.0;
+        let wide = (high * 0.2).max(1.9);
+        for row in (y - reach).floor() as i32..(y + reach).ceil() as i32 {
+            let off = (row as f32 + 0.5 - y).abs();
+            let ahead = reach / 2.0 - off;
+            let from = x + if right { ahead } else { -ahead } - wide / 2.0;
+            let in_row = (reach + 0.5 - off).clamp(0.0, 1.0);
+            for column in from.floor() as i32..=(from + wide).floor() as i32 {
+                let left = column as f32;
+                let covered = (from + wide).min(left + 1.0) - from.max(left);
+                self.put(column, row, color, covered.clamp(0.0, 1.0) * in_row);
             }
         }
-    }
-
-    /// An arrow head pointing right or left, its middle at `(x, y)`, `high`
-    /// pixels.
-    pub fn chevron(&mut self, (x, y): (f32, f32), high: f32, right: bool, color: Rgb) {
-        let w = high * if right { 0.25 } else { -0.25 };
-        let thick = (high * 0.14).max(1.3);
-        self.line((x - w, y - high / 2.0), (x + w, y), thick, color);
-        self.line((x + w, y), (x - w, y + high / 2.0), thick, color);
     }
 
     /// The same in the Vice Sunset.

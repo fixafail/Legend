@@ -192,6 +192,7 @@
         "look.start.panel_color.label": "Cor do painel",
         "look.start.panel_corner.about": "O canto em que fica o painel de desempenho. Aplica-se na hora.",
         "look.start.panel_corner.label": "Canto do painel",
+        "look.start.panel_corner.meanwhile": "Enquanto este menu está aberto à esquerda, o painel fica à direita. Depois volta ao seu canto.",
         "look.start.panel_opacity.about": "O quanto o fundo do painel de desempenho é opaco: 0 % mostra só o texto, 100 % é opaco. Aplica-se na hora.",
         "look.start.panel_opacity.label": "Fundo do painel",
         "look.start.panel_scale.about": "O tamanho do painel de desempenho e do seu texto. Aplica-se na hora.",

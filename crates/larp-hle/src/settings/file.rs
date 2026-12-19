@@ -260,7 +260,7 @@ pub(super) fn default_text() -> String {
             if s.key == "color_lut_strength" {
                 out.push_str(&format!(
                     "\n; LUT preset. A look from a .cube file laid over the picture before the HUD, as strong as\n\
-                     ; color_lut_strength says.\n\
+                     ; color_lut_strength says: set that as well, it is 0 as it comes.\n\
                      ; Values: default (none), the name of a file in the folder luts beside the program without its\n\
                      ; ending, or the whole path of a .cube file on a drive. Takes effect at once from the menu.\n\
                      {} = default\n",

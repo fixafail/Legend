@@ -196,6 +196,7 @@
         "look.start.panel_color.label": "面板颜色",
         "look.start.panel_corner.about": "性能面板所在的角落。立即生效。",
         "look.start.panel_corner.label": "面板位置",
+        "look.start.panel_corner.meanwhile": "此菜单在左侧打开时，面板显示在右侧，之后会回到所选角落。",
         "look.start.panel_opacity.about": "性能面板背景的不透明度：0 % 只显示文字，100 % 完全不透明。立即生效。",
         "look.start.panel_opacity.label": "面板背景",
         "look.start.panel_scale.about": "性能面板及其文字的大小。立即生效。",

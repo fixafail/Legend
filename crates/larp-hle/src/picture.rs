@@ -62,6 +62,9 @@ const VIGNETTES: [usize; 8] = [0x1990, 0x19D0, 0x1A10, 0x1A50, 0x1A90, 0x1AD0, 0
 /// Bytes the title sets once at its start: whether lens flares and the local exposure are made.
 const LENS_FLARES: usize = 0x07B9_4590;
 const LOCAL_EXPOSURE: usize = 0x07B9_5860;
+/// The two textures local exposure works in (pointers): the title sets its switch to one where it
+/// makes both, and only there.
+const LOCAL_TEXTURES: [usize; 2] = [0x07B9_5850, 0x07B9_5858];
 
 /// What there is to do, one bit each; 0 is the title as it is.
 const GRADE: u32 = 1;
@@ -253,10 +256,10 @@ fn neutral_tones() -> Tones {
 
 /// The scene light of the steps a block is followed along: those of the title's own table (33
 /// over 14 stops) that a picture's tones lie in, and between each two another.
-const STEPS: usize = 49;
+const STEPS: usize = 61;
 
 fn step_light(step: usize) -> f32 {
-    0.18 * (((step + 12) as f32 / 64.0 - 0.418_38) * 14.0).exp2()
+    0.18 * ((step as f32 / 64.0 - 0.418_38) * 14.0).exp2()
 }
 
 /// Per step, per colour, per zone: see [`parts_of`].
@@ -302,7 +305,8 @@ fn in_order(parts: &Parts, gains: [f32; 3], before: &Parts, least: f32) -> bool 
             let [below, above] = [step - 1, step].map(|s| shown(parts, s, colour, gains));
             let [below0, above0] = [step - 1, step].map(|s| shown(before, s, colour, [1.0; 3]));
             let rise = if below0 > 0.0 { above0 / below0 - 1.0 } else { 0.0 };
-            above >= below * (1.0 + if rise > 0.0 { (rise / 2.0).min(least) } else { rise })
+            // (The last bits of two numbers worked out on different ways differ.)
+            above >= below * (1.0 + if rise > 0.0 { (rise / 2.0).min(least) } else { rise - 1e-5 })
         })
     })
 }
@@ -477,7 +481,7 @@ unsafe fn change_packet(packet: *mut u8, of: impl Fn(Knob) -> i32) {
 }
 
 /// One of the title's switches held off while `to_do` has the bit `off`, its own value kept
-/// (`kept`) and given back afterwards, unless the effect is gone meanwhile (`there`).
+/// (`kept`) and given back afterwards, as soon as what the effect needs is `there`.
 ///
 /// # Safety
 /// `at` is the title's byte.
@@ -492,8 +496,9 @@ unsafe fn hold_off(at: *mut u8, to_do: &AtomicU32, off: u32, kept: u32, own: &At
                 to_do.fetch_or(kept, Ordering::Relaxed);
                 at.write_volatile(0);
             }
-        } else if work & kept != 0 {
-            if now == 0 && there() {
+        } else if work & kept != 0 && (now != 0 || there()) {
+            // (Unless the title has set it itself.)
+            if now == 0 {
                 at.write_volatile(own.load(Ordering::Relaxed) as u8);
             }
             to_do.fetch_and(!kept, Ordering::Relaxed);
@@ -512,8 +517,8 @@ unsafe extern "C" fn before_packet(regs: *mut Regs) {
     unsafe {
         // (The title writes nothing but a one to the first.)
         hold_off((base + LENS_FLARES) as *mut u8, &WORK, NO_FLARES, FLARES_KEPT, &FLARES, || true);
-        // (It writes the second with the byte behind it, both 0 once its textures are gone.)
-        let there = || ((base + LOCAL_EXPOSURE + 1) as *const u8).read_volatile() != 0;
+        // (While its textures are made anew, for another output size, the second waits.)
+        let there = || LOCAL_TEXTURES.iter().all(|at| ((base + at) as *const usize).read_volatile() != 0);
         hold_off((base + LOCAL_EXPOSURE) as *mut u8, &WORK, NO_LOCAL, LOCAL_KEPT, &LOCAL, there);
         let packet = (*regs).rcx as usize;
         let index = ((base + PACKET_INDEX) as *const i32).read_volatile();
@@ -782,7 +787,7 @@ mod tests {
         with(&mut t[3 * GROUP + GAIN], |v| v * (-0.6f32).exp2());
         let shown = |step: usize| parts_of(&t)[step][1].iter().sum::<f32>();
         for (node, by_the_shader) in [(19, 0.4919), (20, 0.4527), (21, 0.3915)] {
-            assert!((shown(2 * node - 12) - by_the_shader).abs() < 3e-3, "{node}: {}", shown(2 * node - 12));
+            assert!((shown(2 * node) - by_the_shader).abs() < 3e-3, "{node}: {}", shown(2 * node));
         }
         assert!(!turned_over(&t).is_empty());
     }
@@ -874,14 +879,26 @@ mod tests {
             to_do.fetch_and(!NO_LOCAL, Ordering::Relaxed);
             frame(&mut byte, true);
             assert_eq!(byte, 1);
-            // Gone meanwhile: the title's 0 stays, and nothing is kept any longer.
-            to_do.fetch_or(NO_LOCAL, Ordering::Relaxed);
-            frame(&mut byte, true);
-            to_do.fetch_and(!NO_LOCAL, Ordering::Relaxed);
-            frame(&mut byte, false);
-            frame(&mut byte, true);
+            assert_eq!(to_do.load(Ordering::Relaxed), 0);
+            // Its textures are gone meanwhile: the 0 stays, and the one comes back with them,
+            // whether from here or from the title.
+            for by_the_title in [false, true] {
+                to_do.fetch_or(NO_LOCAL, Ordering::Relaxed);
+                frame(&mut byte, true);
+                to_do.fetch_and(!NO_LOCAL, Ordering::Relaxed);
+                frame(&mut byte, false);
+                assert_eq!((byte, to_do.load(Ordering::Relaxed)), (0, LOCAL_KEPT));
+                // (Off and on again while it waits.)
+                to_do.fetch_or(NO_LOCAL, Ordering::Relaxed);
+                frame(&mut byte, false);
+                to_do.fetch_and(!NO_LOCAL, Ordering::Relaxed);
+                if by_the_title {
+                    byte = 1;
+                }
+                frame(&mut byte, !by_the_title);
+                assert_eq!((byte, to_do.load(Ordering::Relaxed)), (1, 0), "{by_the_title}");
+            }
         }
-        assert_eq!((byte, to_do.load(Ordering::Relaxed)), (0, 0));
     }
 
     /// The places against the title's own file (read only): `LARP_TITLE_FILE`, build 1.0.2.1.
@@ -920,6 +937,15 @@ mod tests {
         // The two kinds of screen it has a block for here (60 bytes each): gamma 2.4 and linear.
         let mut mode = |block: usize| u32::from_le_bytes(read(0x062F_ECC0 + 0x3C * block + 0x24, 4).try_into().unwrap());
         assert_eq!([mode(0), mode(2)].map(|m| table_for(m, 2.4)), [Some(Holds::Screen { gamma: 2.4 }), Some(Holds::Light)]);
+        // Local exposure's switch is set from its two textures (`cmp qword [rip + n], 0` twice,
+        // then `mov byte [rip + n], bl`).
+        let mut named = |at: usize, code: &[u8], long: usize| {
+            let bytes = read(at, long);
+            assert_eq!(&bytes[..code.len()], code, "{at:#x}");
+            (at + long).wrapping_add_signed(i32::from_le_bytes(bytes[code.len()..code.len() + 4].try_into().unwrap()) as isize)
+        };
+        assert_eq!([0x05A5_88C2, 0x05A5_88CD].map(|at| named(at, &[0x48, 0x83, 0x3D], 8)), LOCAL_TEXTURES);
+        assert_eq!(named(0x05A5_88DA, &[0x88, 0x1D], 6), LOCAL_EXPOSURE);
         let grade = read(GRADE_CALL.1, 0xE0);
         assert_eq!(grade[..7], [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20]);
         let copies = |size: u32| grade.windows(6).filter(|w| w[..2] == [0x41, 0xB8] && w[2..] == size.to_le_bytes()).count();

@@ -193,6 +193,7 @@
         "look.start.panel_color.label": "Panel colour",
         "look.start.panel_corner.about": "The corner the performance panel sits in. Applied at once.",
         "look.start.panel_corner.label": "Panel corner",
+        "look.start.panel_corner.meanwhile": "While this menu is open on the left, the panel stands on the right. It goes to its corner afterwards.",
         "look.start.panel_opacity.about": "How solid the background of the performance panel is: 0 % shows the letters alone, 100 % is solid. Applied at once.",
         "look.start.panel_opacity.label": "Panel background",
         "look.start.panel_scale.about": "How large the performance panel and its letters are. Applied at once.",

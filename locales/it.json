@@ -193,6 +193,7 @@
         "look.start.panel_color.label": "Colore del pannello",
         "look.start.panel_corner.about": "L'angolo in cui si trova il pannello delle prestazioni. Si applica subito.",
         "look.start.panel_corner.label": "Angolo del pannello",
+        "look.start.panel_corner.meanwhile": "Finché questo menu è aperto a sinistra, il pannello resta a destra. Poi torna nel suo angolo.",
         "look.start.panel_opacity.about": "Quanto è opaco lo sfondo del pannello delle prestazioni: 0 % mostra solo il testo, 100 % è opaco. Si applica subito.",
         "look.start.panel_opacity.label": "Sfondo del pannello",
         "look.start.panel_scale.about": "Quanto sono grandi il pannello delle prestazioni e il suo testo. Si applica subito.",
