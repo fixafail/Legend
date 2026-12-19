@@ -1317,7 +1317,7 @@ impl LegendApp {
                         )
                         .on_hover_text(summary);
                     });
-                } else if native_4k_ultra_pool_warning(&self.gfx, &self.ini) {
+                } else if native_4k_ultra_pool_warning(&self.gfx, &self.ini, self.cfg.console, self.hw.vram_bytes) {
                     ui.add_space(8.0);
                     callout_banner(
                         ui,
@@ -1401,7 +1401,7 @@ impl LegendApp {
                             summary_line(
                                 ui,
                                 "Stability Guard",
-                                if native_4k_ultra_pool_warning(&self.gfx, &self.ini) {
+                                if native_4k_ultra_pool_warning(&self.gfx, &self.ini, self.cfg.console, self.hw.vram_bytes) {
                                     "Warning · Native 4K + Ultra can exceed 2 GiB pool"
                                 } else if self.settings_audit.needs_attention()
                                     && !self.settings_audit_dismissed
@@ -4257,21 +4257,21 @@ mod layout_tests {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
         let hw = HardwareProbe {
-            gpu_name: "NVIDIA GeForce RTX 4090".to_owned(),
+            gpu_name: "NVIDIA GeForce RTX 4070".to_owned(),
             dlss_present: true,
             dlss_fg_present: true,
             streamline_present: true,
             hags: Some(true),
             monitor_width: 3840,
             monitor_height: 2160,
-            ..nvidia_missing_dlls(24)
+            ..nvidia_missing_dlls(12)
         };
         let ini = SettingsIniFile::parse(
             "[picture]\nresolution = 3840x2160\nupscaler = dlss\nupscaler_mode = native\n\
              [untested]\nlocal_shadow_quality = ultra\nglobal_illumination_quality = ultra\n",
         );
         let gfx = GraphicsSettings::from_ini(&ini);
-        assert!(native_4k_ultra_pool_warning(&gfx, &ini));
+        assert!(native_4k_ultra_pool_warning(&gfx, &ini, LauncherConfig::default().console, hw.vram_bytes));
 
         for lang in UiLang::ALL {
             let cfg = LauncherConfig {

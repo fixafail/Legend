@@ -1177,8 +1177,8 @@ pub fn migrate_active_preset_if_needed(
     Some(preset)
 }
 
-/// `[untested]` quality keys whose `ultra` tier expands RAGE-9's fixed
-/// 2,048 MiB render-target alias pool (`ALIAS_PAGES = 0x8000`).
+/// `[untested]` quality keys whose `ultra` tier needs more of the title's
+/// render-target pool ([`render_target_pool_is_large`] says how large it is).
 pub const RENDER_TARGET_POOL_ULTRA_KEYS: &[&str] = &[
     "local_shadow_quality",
     "directional_shadow_quality",
@@ -1189,15 +1189,30 @@ pub const RENDER_TARGET_POOL_ULTRA_KEYS: &[&str] = &[
     "volumetrics_quality",
 ];
 
+/// Whether the runtime gives the title 2,560 MiB for its render targets instead of
+/// 2,048: exactly 3840x2160 on the Series X profile with 16 GB of card memory or more
+/// (`render_target_pages` in `apps/larp/src/hooks.rs`). The whole Ultra set needs
+/// 2,360 MiB there.
+fn render_target_pool_is_large(gfx: &GraphicsSettings, console: ConsoleProfile, vram_bytes: u64) -> bool {
+    console == ConsoleProfile::SeriesX
+        && gfx.effective_resolution().trim().eq_ignore_ascii_case("3840x2160")
+        && vram_bytes >= 16_000_000_000
+}
+
 /// Returns `true` when native 4K+ output (`upscaler = off` or `upscaler_mode = native`
 /// at `>= 3840x2160`) is combined with multiple `ultra` quality overrides, which
-/// can exceed Legend's fixed 2,048 MiB render-target pool (`ALIAS_PAGES = 0x8000`)
-/// regardless of GPU VRAM size.
-pub fn native_4k_ultra_pool_warning(gfx: &GraphicsSettings, ini: &SettingsIniFile) -> bool {
+/// can exceed the 2,048 MiB render-target pool. Not where the runtime makes the
+/// pool large enough for it ([`render_target_pool_is_large`]).
+pub fn native_4k_ultra_pool_warning(
+    gfx: &GraphicsSettings,
+    ini: &SettingsIniFile,
+    console: ConsoleProfile,
+    vram_bytes: u64,
+) -> bool {
     let Some(px) = resolution_pixels(gfx.effective_resolution()) else {
         return false;
     };
-    if px < 3840 * 2160 {
+    if px < 3840 * 2160 || render_target_pool_is_large(gfx, console, vram_bytes) {
         return false;
     }
     let is_native = gfx.upscaler.eq_ignore_ascii_case("off")
@@ -2391,26 +2406,37 @@ mod tests {
              [untested]\nlocal_shadow_quality = ultra\nglobal_illumination_quality = ultra\n",
         );
         let mut gfx = GraphicsSettings::from_ini(&ini_ultra);
+        let (x, s) = (ConsoleProfile::SeriesX, ConsoleProfile::SeriesS);
+        let small = 12 << 30;
         // Native 4K (DLAA) + 2 Ultra keys -> warn!
-        assert!(native_4k_ultra_pool_warning(&gfx, &ini_ultra));
+        assert!(native_4k_ultra_pool_warning(&gfx, &ini_ultra, x, small));
+
+        // The pool is large enough at exactly this output on Series X from 16 GB on (an RTX 4080
+        // reports 16,050 MiB): no warning there, and still one everywhere else.
+        assert!(!native_4k_ultra_pool_warning(&gfx, &ini_ultra, x, 16_050 << 20));
+        assert!(native_4k_ultra_pool_warning(&gfx, &ini_ultra, s, 16_050 << 20));
+        assert!(native_4k_ultra_pool_warning(&gfx, &ini_ultra, x, 15_999_999_999));
+        gfx.resolution = "5120x2160".to_owned();
+        assert!(native_4k_ultra_pool_warning(&gfx, &ini_ultra, x, 24 << 30));
+        gfx.resolution = "3840x2160".to_owned();
 
         // 4K output with DLSS Ultra Quality (2960x1664 internal) -> safe (no warn)!
         gfx.upscaler_mode = "ultra quality".to_owned();
-        assert!(!native_4k_ultra_pool_warning(&gfx, &ini_ultra));
+        assert!(!native_4k_ultra_pool_warning(&gfx, &ini_ultra, x, small));
 
         // Native 4K with upscaler = off -> warn!
         gfx.upscaler = "off".to_owned();
-        assert!(native_4k_ultra_pool_warning(&gfx, &ini_ultra));
+        assert!(native_4k_ultra_pool_warning(&gfx, &ini_ultra, x, small));
 
         // 1440p native + Ultra -> safe (no warn)!
         gfx.resolution = "2560x1440".to_owned();
-        assert!(!native_4k_ultra_pool_warning(&gfx, &ini_ultra));
+        assert!(!native_4k_ultra_pool_warning(&gfx, &ini_ultra, x, small));
 
         // Native 4K without Ultra overrides (e.g. Legend Series X Pro default / rt_local_shadows=high) -> no warn!
         let ini_high = SettingsIniFile::parse(
             "[picture]\nresolution = 3840x2160\nupscaler = off\n[untested]\nrt_local_shadows = high\n",
         );
         let gfx_high = GraphicsSettings::from_ini(&ini_high);
-        assert!(!native_4k_ultra_pool_warning(&gfx_high, &ini_high));
+        assert!(!native_4k_ultra_pool_warning(&gfx_high, &ini_high, x, small));
     }
 }
