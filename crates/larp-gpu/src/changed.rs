@@ -81,17 +81,26 @@ fn lanes(page: &[u8]) -> [u32; 4] {
 #[derive(Default)]
 pub(crate) struct Last {
     written: bool,
+    /// Every upload is the whole buffer ([`Last::others_write`]).
+    whole: bool,
     /// One per page, or none.
     sums: Vec<Sum>,
 }
 
 impl Last {
+    /// Something else may write the buffer on the card from now on: what
+    /// the sums say of it no longer holds, now or later, and every upload
+    /// is the whole buffer again.
+    pub(crate) fn others_write(&mut self) {
+        *self = Last { whole: true, ..Last::default() };
+    }
+
     /// Puts what `read` gives for the buffer (the bytes from an offset on,
     /// in order) into `into`, its upload memory, and answers which parts of
     /// it are filled and must go to the card: all of it, or the pages that
     /// changed. `into` is written only, in order.
     pub(crate) fn take(&mut self, into: &mut [u8], mut read: impl FnMut(usize, &mut [u8])) -> Parts {
-        if !std::mem::replace(&mut self.written, true) {
+        if self.whole || !std::mem::replace(&mut self.written, true) {
             read(0, into);
             return vec![(0, into.len() as u64)];
         }
@@ -208,6 +217,21 @@ mod tests {
         assert!(last.sums.is_empty());
         upload(&mut last, &title, &mut card);
         assert_eq!(last.sums.len(), 2 * STEP / PAGE);
+    }
+
+    #[test]
+    fn once_others_write_the_buffer_every_upload_is_whole() {
+        let len = 2 * STEP + 100;
+        let (title, mut card, mut last) = (vec![5u8; len], vec![0u8; len], Last::default());
+        for _ in 0..3 {
+            upload(&mut last, &title, &mut card);
+        }
+        last.others_write();
+        for at in [0, PAGE, len - 1] {
+            card[at] = 9; // a shader's store
+            assert_eq!(upload(&mut last, &title, &mut card), [(0, len as u64)]);
+            assert!(card == title, "byte {at}");
+        }
     }
 
     #[test]

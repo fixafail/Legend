@@ -2482,6 +2482,16 @@ impl Shadow {
         self.uploaded.as_ref()
     }
 
+    /// Shaders can reach this copy by title address from now on
+    /// (`crate::memory`'s directory, before it shows the copy). What they
+    /// store there nobody declares, and an upload that leaves out the pages
+    /// it sent before would let it stand: the copy's uploads are whole from
+    /// here on. (Waits for an upload being read: queued before this, it
+    /// reaches the card before such a store.)
+    pub(crate) fn reached_by_address(&self) {
+        self.upload_lock.lock().unwrap_or_else(|e| e.into_inner()).others_write();
+    }
+
     /// Diagnostics (the bind path's repeat check, `crate::draw`): the buffer
     /// object this is the copy of.
     #[cfg(feature = "diagnostics")]
@@ -4324,8 +4334,9 @@ fn no_upload(shadow: &Shadow) {
 /// Of a buffer object only the pages go up that differ from `last`, what the
 /// uploads before put on the card. No shader writes its copy and no copy of
 /// the title's lands there (it leaves the class, and gets another copy), so
-/// the card has the same bytes as after the whole. A taken buffer's go up
-/// whole: shaders rewrite it in place.
+/// the card has the same bytes as after the whole. One that shaders reach by
+/// address goes up whole ([`Shadow::reached_by_address`]), and so does a
+/// taken buffer: shaders rewrite it in place.
 fn owned_upload_unlocked(
     piece: crate::staging::Piece,
     ticket: InFlightUploadGuard,

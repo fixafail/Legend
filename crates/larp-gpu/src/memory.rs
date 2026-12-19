@@ -345,6 +345,7 @@ impl Memory {
                     });
                     return Err("no number left for another copy");
                 };
+                shadow.reached_by_address();
                 self.handed += 1;
                 self.by_shadow.insert(
                     key,
