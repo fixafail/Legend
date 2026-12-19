@@ -1804,47 +1804,21 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     stats::timed(Phase::Inflate, || inflate_into(source, out))
 }
 
+/// The whole stream and its whole destination are at hand, so it is unpacked
+/// in one call, with no window kept between calls (libdeflate). Bytes after
+/// the stream's checksum are ignored; a stream that does not end in `source`,
+/// does not fit `out`, names a preset dictionary or fails its checksum is
+/// refused, as is a stream that is damaged.
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
-        static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
-            std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
+        static INFLATE: std::cell::RefCell<libdeflater::Decompressor> =
+            std::cell::RefCell::new(libdeflater::Decompressor::new());
     }
     INFLATE.with_borrow_mut(|state| {
-        state.reset(true);
-        // `Inflate::decompress` cannot distinguish a valid empty stream from
-        // an insufficient buffer when `avail_out == 0`, so use a 1-byte scratch
-        // destination and verify `written <= out_len` afterward.
-        let out_len = out.len();
-        let mut scratch = [0u8; 1];
-        let dest = if out_len == 0 { &mut scratch[..] } else { out };
-        let (mut in_pos, mut out_pos) = (0usize, 0usize);
-        let status = loop {
-            match state.decompress(
-                &source[in_pos..],
-                &mut dest[out_pos..],
-                zlib_rs::InflateFlush::NoFlush,
-            ) {
-                Ok(zlib_rs::Status::StreamEnd) => break Ok(zlib_rs::Status::StreamEnd),
-                Ok(zlib_rs::Status::Ok) => {
-                    let next_in = state.total_in() as usize;
-                    let next_out = state.total_out() as usize;
-                    if next_in == in_pos && next_out == out_pos {
-                        break Ok(zlib_rs::Status::BufError);
-                    }
-                    in_pos = next_in;
-                    out_pos = next_out;
-                }
-                other => break other,
-            }
-        };
-        let written = state.total_out() as usize;
-        match status {
-            Ok(zlib_rs::Status::StreamEnd) if written <= out_len => Ok(written),
-            other => {
-                tracing::debug!(?other, "dstorage: zlib stream");
-                Err(INVALID_DATA)
-            }
-        }
+        state.zlib_decompress(source, out).map_err(|error| {
+            tracing::debug!(%error, "dstorage: zlib stream");
+            INVALID_DATA
+        })
     })
 }
 
@@ -1986,6 +1960,94 @@ pub(crate) fn module() -> HleModule {
         name: "dstorage",
         dlls: &["xcrdapi.dll"],
         exports: vec![hle_export!(DStorageGetFactory)],
+    }
+}
+
+#[cfg(test)]
+mod inflate_tests {
+    use super::*;
+
+    fn packed(bytes: &[u8], level: i32) -> Vec<u8> {
+        let mut out = vec![0; zlib_rs::compress_bound(bytes.len())];
+        let (stream, code) = zlib_rs::compress_slice(&mut out, bytes, zlib_rs::DeflateConfig::new(level));
+        assert_eq!(code, zlib_rs::ReturnCode::Ok);
+        stream.to_vec()
+    }
+
+    /// Runs, text and noise: matches, literals and stored blocks.
+    fn mixed(len: usize) -> Vec<u8> {
+        let mut x = 0x9e37_79b9u32;
+        (0..len)
+            .map(|i| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                match i / 700 % 3 {
+                    0 => (i / 90) as u8,
+                    1 => b"the title's chunk "[i % 18],
+                    _ => x as u8,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_stream_gives_back_its_bytes() {
+        for len in [0, 1, 2, 63, 64, 65, 4096, 65_535, 65_536, 300_001] {
+            let bytes = mixed(len);
+            for level in [0, 1, 6, 9] {
+                let mut out = vec![0xcd; len];
+                assert_eq!(inflate_into(&packed(&bytes, level), &mut out), Ok(len), "{len} bytes, level {level}");
+                assert!(out == bytes, "{len} bytes, level {level}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stream_that_ends_short_of_its_destination_passes() {
+        let bytes = mixed(5000);
+        let mut out = vec![0xcd; 9000];
+        assert_eq!(inflate_into(&packed(&bytes, 6), &mut out), Ok(5000));
+        assert!(out[..5000] == bytes);
+    }
+
+    #[test]
+    fn bytes_after_the_stream_are_ignored() {
+        let bytes = mixed(5000);
+        let mut stream = packed(&bytes, 6);
+        stream.extend_from_slice(&[0xee; 37]);
+        let mut out = vec![0; 5000];
+        assert_eq!(inflate_into(&stream, &mut out), Ok(5000));
+        assert!(out == bytes);
+    }
+
+    #[test]
+    fn a_stream_larger_than_its_destination_is_refused() {
+        let stream = packed(&mixed(5000), 6);
+        for room in [0, 1, 4999] {
+            let mut out = vec![0; room];
+            assert_eq!(inflate_into(&stream, &mut out), Err(INVALID_DATA), "{room} bytes of room");
+        }
+    }
+
+    #[test]
+    fn a_cut_or_damaged_stream_is_refused() {
+        let bytes = mixed(5000);
+        let stream = packed(&bytes, 6);
+        let mut out = vec![0; 5000];
+        for end in [0, 1, 2, 10, stream.len() / 2, stream.len() - 4, stream.len() - 1] {
+            assert_eq!(inflate_into(&stream[..end], &mut out), Err(INVALID_DATA), "cut at {end}");
+        }
+        let mut checksum = stream.clone();
+        *checksum.last_mut().unwrap() ^= 1;
+        assert_eq!(inflate_into(&checksum, &mut out), Err(INVALID_DATA));
+        let mut dictionary = stream.clone();
+        // A well-formed header that asks for a preset dictionary.
+        dictionary[..2].copy_from_slice(&[0x78, 0xbb]);
+        assert_eq!(inflate_into(&dictionary, &mut out), Err(INVALID_DATA));
+        // The thread's state serves the next stream after a refusal.
+        assert_eq!(inflate_into(&stream, &mut out), Ok(5000));
+        assert!(out == bytes);
     }
 }
 
