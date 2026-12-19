@@ -225,8 +225,9 @@ const PIVOT: usize = 20;
 const ENDS: usize = 96;
 const TONES_ON: usize = 100;
 /// Where shadows end and highlights begin when the title's own block is off (scene light;
-/// middle grey is 0.18).
-const BORDERS: [f32; 3] = [0.05, 0.2, 2.0];
+/// middle grey is 0.18): 1 stop below it, 1 and 3 above, as the title's second block has them
+/// from the start.
+const BORDERS: [f32; 3] = [0.09, 0.36, 1.44];
 
 /// Its white balance, 0x88 bytes: whether it is on, then the part for the whole picture (a
 /// temperature, a tint, the temperature that is neutral and how much of both is measured
@@ -801,7 +802,7 @@ mod tests {
         with(&mut t[2 * GROUP + GAIN], |v| v * 0.6f32.exp2());
         with(&mut t[3 * GROUP + GAIN], |v| v * (-0.6f32).exp2());
         let shown = |step: usize| parts_of(&t)[step][1].iter().sum::<f32>();
-        for (node, by_the_shader) in [(19, 0.4919), (20, 0.4527), (21, 0.3915)] {
+        for (node, by_the_shader) in [(18, 0.4654), (19, 0.4161), (20, 0.3346)] {
             assert!((shown(2 * node) - by_the_shader).abs() < 3e-3, "{node}: {}", shown(2 * node));
         }
         assert!(!turned_over(&t).is_empty());
