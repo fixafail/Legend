@@ -1773,6 +1773,8 @@ pub(crate) extern "system" fn create_placed_srv(
             }
             return;
         }
+        // Only counted: finding the object takes up to two locks.
+        #[cfg(feature = "diagnostics")]
         crate::texevents::left(&view);
         placed_record(handle, view);
     }
