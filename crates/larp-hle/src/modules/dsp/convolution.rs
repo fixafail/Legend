@@ -26,6 +26,48 @@ fn ring_next(head: usize, len: usize) -> usize {
     if head + 1 == len { 0 } else { head + 1 }
 }
 
+/// The response's partitions times the input spectra each is to meet,
+/// summed into `acc`: partition `k` with the spectrum `k` blocks back.
+///
+/// Every bin's sum is taken in the partitions' order, two of them in one
+/// pass over the bins; no multiply and add is fused, so the sum has the same
+/// bits however wide the vectors are.
+#[inline(always)]
+fn sum_partitions(acc: &mut Spectrum, ring: &[Spectrum], ir: &[Spectrum], head: usize) {
+    let n = ring.len();
+    let (x, h) = (&ring[head], &ir[0]);
+    for b in 0..HALF_BINS {
+        acc.re[b] = x.re[b] * h.re[b] - x.im[b] * h.im[b];
+        acc.im[b] = x.re[b] * h.im[b] + x.im[b] * h.re[b];
+    }
+    let mut k = 1;
+    while k + 1 < n {
+        let (x, h) = (&ring[ring_slot(head, n, k)], &ir[k]);
+        let (y, g) = (&ring[ring_slot(head, n, k + 1)], &ir[k + 1]);
+        for b in 0..HALF_BINS {
+            let re = acc.re[b] + (x.re[b] * h.re[b] - x.im[b] * h.im[b]);
+            let im = acc.im[b] + (x.re[b] * h.im[b] + x.im[b] * h.re[b]);
+            acc.re[b] = re + (y.re[b] * g.re[b] - y.im[b] * g.im[b]);
+            acc.im[b] = im + (y.re[b] * g.im[b] + y.im[b] * g.re[b]);
+        }
+        k += 2;
+    }
+    if k < n {
+        let (x, h) = (&ring[ring_slot(head, n, k)], &ir[k]);
+        for b in 0..HALF_BINS {
+            acc.re[b] += x.re[b] * h.re[b] - x.im[b] * h.im[b];
+            acc.im[b] += x.re[b] * h.im[b] + x.im[b] * h.re[b];
+        }
+    }
+}
+
+/// [`sum_partitions`] with eight bins to a vector.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn sum_partitions_avx2(acc: &mut Spectrum, ring: &[Spectrum], ir: &[Spectrum], head: usize) {
+    sum_partitions(acc, ring, ir, head);
+}
+
 pub(super) struct ConvolutionState {
     ir_partitions: Vec<Spectrum>,
     num_partitions: usize,
@@ -98,22 +140,16 @@ impl ConvolutionState {
 
         let n = self.num_partitions;
         let head = self.ring_head;
-        {
-            let x0 = &self.ring[head];
-            let h0 = &self.ir_partitions[0];
-            for b in 0..HALF_BINS {
-                self.fft_buf.re[b] = x0.re[b] * h0.re[b] - x0.im[b] * h0.im[b];
-                self.fft_buf.im[b] = x0.re[b] * h0.im[b] + x0.im[b] * h0.re[b];
-            }
+        let (ring, ir) = (&self.ring[..n], &self.ir_partitions[..n]);
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: the processor has it.
+            unsafe { sum_partitions_avx2(&mut self.fft_buf, ring, ir, head) };
+        } else {
+            sum_partitions(&mut self.fft_buf, ring, ir, head);
         }
-        for k in 1..n {
-            let x_part = &self.ring[ring_slot(head, n, k)];
-            let ir_part = &self.ir_partitions[k];
-            for b in 0..HALF_BINS {
-                self.fft_buf.re[b] += x_part.re[b] * ir_part.re[b] - x_part.im[b] * ir_part.im[b];
-                self.fft_buf.im[b] += x_part.re[b] * ir_part.im[b] + x_part.im[b] * ir_part.re[b];
-            }
-        }
+        #[cfg(not(target_arch = "x86_64"))]
+        sum_partitions(&mut self.fft_buf, ring, ir, head);
         self.ring_head = ring_next(head, n);
 
         c2r_pack(&mut self.fft_buf, plan);
@@ -226,6 +262,55 @@ mod tests {
             clean.process(c, &mut b, [1.0, 1.0]);
             assert!(a.iter().all(|s| s.is_finite()), "block {block}: not finite");
             assert_eq!(a, b, "block {block}");
+        }
+    }
+
+    /// The sum two partitions at a time, and that in wide vectors, have the
+    /// bits of the sum one partition after another, for every count and
+    /// place in the ring.
+    #[test]
+    fn partitions_sum_to_the_same_bits_in_pairs_and_wide() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut value = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            // Magnitudes far apart, so that the order of the sum shows.
+            (seed as i32 as f32) * 2f32.powi((seed >> 40) as i32 % 24 - 43)
+        };
+        let mut spectra = |n: usize| -> Vec<Spectrum> {
+            (0..n)
+                .map(|_| {
+                    let mut s = Spectrum::ZERO;
+                    s.re.iter_mut().chain(&mut s.im).for_each(|v| *v = value());
+                    s
+                })
+                .collect()
+        };
+        let (ring, ir) = (spectra(9), spectra(9));
+        let bits = |s: &Spectrum| s.re.iter().chain(&s.im).map(|v| v.to_bits()).collect::<Vec<_>>();
+        for n in 1..=9 {
+            for head in 0..n {
+                let mut one = Spectrum::ZERO;
+                for k in 0..n {
+                    let (x, h) = (&ring[ring_slot(head, n, k)], &ir[k]);
+                    for b in 0..HALF_BINS {
+                        let (re, im) = (x.re[b] * h.re[b] - x.im[b] * h.im[b], x.re[b] * h.im[b] + x.im[b] * h.re[b]);
+                        one.re[b] = if k == 0 { re } else { one.re[b] + re };
+                        one.im[b] = if k == 0 { im } else { one.im[b] + im };
+                    }
+                }
+                let mut pairs = Spectrum::ZERO;
+                sum_partitions(&mut pairs, &ring[..n], &ir[..n], head);
+                assert_eq!(bits(&one), bits(&pairs), "{n} partitions, head {head}");
+                #[cfg(target_arch = "x86_64")]
+                if is_x86_feature_detected!("avx2") {
+                    let mut wide = Spectrum::ZERO;
+                    // SAFETY: the processor has it.
+                    unsafe { sum_partitions_avx2(&mut wide, &ring[..n], &ir[..n], head) };
+                    assert_eq!(bits(&one), bits(&wide), "{n} partitions, head {head}, wide");
+                }
+            }
         }
     }
 
