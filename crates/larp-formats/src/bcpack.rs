@@ -15,6 +15,16 @@
 use std::cell::RefCell;
 use std::fmt;
 
+/// The decoder as it was before its lanes stepped side by side, byte for
+/// byte the file of v0.3.3: the tests hold this one to its results.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "bcpack-reference.rs"]
+mod reference;
+#[cfg(target_arch = "x86_64")]
+#[path = "bcpack/wide.rs"]
+mod wide;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(pub &'static str);
 
@@ -38,10 +48,13 @@ const ROUND_BYTES: usize = 8;
 /// The tables larp ships with (see [`Tables::parse`]).
 const BUILTIN: &[u8] = include_bytes!("bcpack-tables.bin");
 
-/// What decides this decoder's output: its source and its tables. The
-/// storage module's store of decoded results is valid only for the decoder
-/// that filled it, and is emptied when either changes.
-pub const IDENTITY: [&[u8]; 2] = [include_bytes!("bcpack.rs"), BUILTIN];
+/// What decides this decoder's output: the source of the decoder whose
+/// output is the rule (`bcpack-reference.rs`, built in tests only) and the
+/// tables. The storage module's store of decoded results is valid only for
+/// one such rule, and is emptied when either changes. This file is made to
+/// give the same bytes and may change without emptying it; a change that
+/// means other bytes goes into the reference too.
+pub const IDENTITY: [&[u8]; 2] = [include_bytes!("bcpack-reference.rs"), BUILTIN];
 
 /// Bytes of the table file (see [`Tables::parse`]).
 pub const TABLES_SIZE: usize = MODELS * BUCKETS * 2
@@ -97,6 +110,9 @@ pub struct Tables {
     bucket: Box<[[u8; 256]; MODELS]>,
     /// ceil(2^32 / freq): exact division for the offsets inside a bucket.
     recip: [[u64; BUCKETS]; MODELS],
+    /// The models as the side-by-side loop reads them.
+    #[cfg(target_arch = "x86_64")]
+    wide: Box<[wide::Model]>,
     rank1: [u8; 256],
     rank3a: [u8; 64],
     rank3c: [u8; 256],
@@ -182,6 +198,8 @@ impl Tables {
                 *b = start[m][1..].iter().filter(|&&s| s <= first).count() as u8;
             }
         }
+        #[cfg(target_arch = "x86_64")]
+        let wide = freq.iter().zip(&start).map(|(f, s)| wide::Model::new(f, s)).collect();
         let rank1 = r.bytes()?;
         let rank3a = r.bytes()?;
         let rank3c = r.bytes()?;
@@ -266,6 +284,8 @@ impl Tables {
             start,
             bucket,
             recip,
+            #[cfg(target_arch = "x86_64")]
+            wide,
             rank1,
             rank3a,
             rank3c,
@@ -322,8 +342,7 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         records.clear();
         records.resize(blocks * stride, 0);
         let res = (|| {
-            let mut next = src.iter().copied();
-            lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+            lanes(tables, widths, per, blocks, src, &mut records)?;
             let records = records.chunks_exact(stride);
             let out = dst.chunks_exact_mut(block);
             let t = tables;
@@ -364,38 +383,42 @@ struct Lane {
 }
 
 impl Lane {
+    /// The byte `b` of a fragment's head: its header or its length.
+    fn header(&mut self, b: u8) {
+        self.need = true;
+        match self.phase {
+            0 => {
+                // The top two bits shrink the alphabet; width >= 3.
+                let group = self.width - (b >> 6);
+                self.model = group * 16 + (b & 15);
+                self.reset = b & 0x10 != 0;
+                self.long = b & 0x20 != 0;
+                self.left = 0;
+                self.phase = 1;
+            }
+            1 if self.long => {
+                self.left = b.into();
+                self.phase = 2;
+            }
+            1 => {
+                self.left = u32::from(b) + 1;
+                self.phase = 3;
+            }
+            _ => {
+                self.left = (u32::from(b) << 8 | self.left) + 257;
+                self.phase = 3;
+            }
+        }
+    }
+
     /// One step: take the latched byte (header, length or payload) and
     /// decode at most one symbol.
-    fn step(&mut self, t: &Tables) -> Result<(), Error> {
+    fn step(&mut self, t: &Tables) {
         if self.phase != 3 {
-            let Some(b) = self.latch.take() else {
-                return Ok(());
-            };
-            self.need = true;
-            match self.phase {
-                0 => {
-                    // The top two bits shrink the alphabet; width >= 3.
-                    let group = self.width - (b >> 6);
-                    self.model = group * 16 + (b & 15);
-                    self.reset = b & 0x10 != 0;
-                    self.long = b & 0x20 != 0;
-                    self.left = 0;
-                    self.phase = 1;
-                }
-                1 if self.long => {
-                    self.left = b.into();
-                    self.phase = 2;
-                }
-                1 => {
-                    self.left = u32::from(b) + 1;
-                    self.phase = 3;
-                }
-                _ => {
-                    self.left = (u32::from(b) << 8 | self.left) + 257;
-                    self.phase = 3;
-                }
+            if let Some(b) = self.latch.take() {
+                self.header(b);
             }
-            return Ok(());
+            return;
         }
         let mut x = self.x;
         if x < LOW
@@ -436,7 +459,6 @@ impl Lane {
                 self.x = 0;
             }
         }
-        Ok(())
     }
 }
 
@@ -453,44 +475,94 @@ fn bucket_of(t: &Tables, model: u8, slot: u32) -> usize {
     b
 }
 
+/// The lanes in the middle of a stream, between two rounds.
+struct Schedule {
+    lanes: [Lane; 16],
+    /// How many of them the format has.
+    count: usize,
+    /// The symbol every lane is at, and where lane 0's goes; lane j's is
+    /// `per * j` further on.
+    pos: usize,
+    at: usize,
+    /// The lanes that have delivered it.
+    done: u32,
+    /// Rounds in a row that read and delivered nothing.
+    idle: u32,
+}
+
+impl Schedule {
+    fn new(widths: &[u8]) -> Schedule {
+        let mut lanes = [Lane::default(); 16];
+        for (lane, &width) in lanes.iter_mut().zip(widths) {
+            lane.width = width;
+            lane.need = true;
+        }
+        Schedule { lanes, count: widths.len(), pos: 0, at: 0, done: 0, idle: 0 }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn lanes(&self) -> &[Lane] {
+        &self.lanes[..self.count]
+    }
+
+    fn lanes_mut(&mut self) -> &mut [Lane] {
+        &mut self.lanes[..self.count]
+    }
+}
+
+/// Rounds that read and deliver nothing before the stream is given up: no
+/// lane can go on.
+const STUCK_AFTER: u32 = 3;
+const STUCK: Error = Error("the stream ends early or is corrupt");
+
 /// Decodes `per` symbols per block on every lane into `records` (one record
-/// of `widths.len() * per` symbols per block), taking input from `fetch`
-/// (given the lane that takes the byte) in the order of the schedule: each
-/// round the lanes step in order and take at most 8 bytes between them.
-// shortcut: one lane step at a time (BC1 roughly 30-60 MB/s, BC7 15-20 MB/s
-// on one core); if texture streaming needs more, run the schedule only to
-// split the input per lane and decode the lanes apart.
+/// of `widths.len() * per` symbols per block), taking the bytes of `src` in
+/// the order of the schedule: each round the lanes step in order and take
+/// at most 8 bytes between them.
 fn lanes(
     t: &Tables,
     widths: &[u8],
     per: usize,
     blocks: usize,
-    mut fetch: impl FnMut(usize) -> Option<u8>,
+    src: &[u8],
     records: &mut [u8],
 ) -> Result<(), Error> {
-    let mut lanes = [Lane::default(); 16];
-    let lanes = &mut lanes[..widths.len()];
-    for (lane, &width) in lanes.iter_mut().zip(widths) {
-        lane.width = width;
-        lane.need = true;
+    let mut run = Schedule::new(widths);
+    #[cfg(target_arch = "x86_64")]
+    if wide::usable() {
+        // SAFETY: the processor has what it asks for.
+        let used = unsafe { wide::rounds(t, per, blocks, src, records, &mut run) }?;
+        return finish(t, per, blocks, &src[used..], records, &mut run);
     }
-    let stride = widths.len() * per;
-    let full = (1u32 << widths.len()) - 1;
-    let (mut pos, mut done, mut idle) = (0, 0u32, 0);
-    // Where symbol `pos` of lane 0 goes; lane j's is `per * j` further on.
-    let mut at = 0;
+    finish(t, per, blocks, src, records, &mut run)
+}
+
+/// [`lanes`] from the state `run` on, one lane's step after another.
+fn finish(
+    t: &Tables,
+    per: usize,
+    blocks: usize,
+    src: &[u8],
+    records: &mut [u8],
+    run: &mut Schedule,
+) -> Result<(), Error> {
+    let mut next = src.iter().copied();
+    let stride = run.count * per;
+    let full = (1u32 << run.count) - 1;
+    let (mut pos, mut at, mut done, mut idle) = (run.pos, run.at, run.done, run.idle);
+    let lanes = run.lanes_mut();
     while pos < blocks * per {
         let (mut taken, mut moved) = (0, false);
         for (j, lane) in lanes.iter_mut().enumerate() {
             let bit = 1 << j;
             let before = taken;
             if !lane.stalled {
-                lane.step(t)?;
+                lane.step(t);
             }
             let waiting = lane.out.is_some() && done & bit != 0;
             if lane.need && !waiting && taken < ROUND_BYTES {
                 // Past the end nothing arrives; in a valid stream only finished lanes ask there.
-                if let Some(b) = fetch(j) {
+                if let Some(b) = next.next() {
                     lane.latch = Some(b);
                     taken += 1;
                 }
@@ -514,10 +586,9 @@ fn lanes(
             done = 0;
             moved = true;
         }
-        // Nothing read and nothing delivered for a few rounds: no lane can go on.
         idle = if taken > 0 || moved { 0 } else { idle + 1 };
-        if idle > 3 {
-            return Err(Error("the stream ends early or is corrupt"));
+        if idle > STUCK_AFTER {
+            return Err(STUCK);
         }
     }
     Ok(())
@@ -538,9 +609,23 @@ fn references(s: &[u8], paired: bool) -> (usize, usize) {
 
 /// Two 4-bit symbols, the first on the even bits.
 fn interleave(a: u8, b: u8) -> u8 {
-    let spread = |v: u8| (0..4).fold(0, |acc, k| acc | (v >> k & 1) << (2 * k));
-    spread(a) | spread(b) << 1
+    (SPREAD[usize::from(a & 15)] | SPREAD[usize::from(b & 15)] << 1) as u8
 }
+
+/// A byte's bits on the even bits of 16.
+const SPREAD: [u16; 256] = {
+    let mut all = [0; 256];
+    let mut v = 0;
+    while v < 256 {
+        let mut k = 0;
+        while k < 8 {
+            all[v] |= ((v >> k & 1) as u16) << (2 * k);
+            k += 1;
+        }
+        v += 1;
+    }
+    all
+};
 
 /// Block `i`'s reference `r`: 0 none, else `r` blocks back, before the first
 /// block into the dictionary. `None` when `r` reaches past the dictionary.
@@ -564,18 +649,24 @@ fn zz(v: u8, bits: u32) -> u8 {
     ((v >> 1) ^ if v & 1 != 0 { mask } else { 0 }) & mask
 }
 
-/// Element widths of the plain formats' endpoints and indices.
+/// The bits the plain formats' endpoints and indices have, as masks.
 struct Widths {
     ep: [u8; 8],
     ix: [u8; 32],
     paired: bool,
 }
 
-const fn widths(ep: [u8; 8], ix3: usize, ix2: usize, paired: bool) -> Widths {
-    let mut ix = [0; 32];
+/// From the endpoints' widths and how many 3-bit, then 2-bit indices.
+const fn widths(mut ep: [u8; 8], ix3: usize, ix2: usize, paired: bool) -> Widths {
     let mut k = 0;
+    while k < 8 {
+        ep[k] = ((1u16 << ep[k]) - 1) as u8;
+        k += 1;
+    }
+    let mut ix = [0; 32];
+    k = 0;
     while k < ix3 + ix2 {
-        ix[k] = if k < ix3 { 3 } else { 2 };
+        ix[k] = if k < ix3 { 7 } else { 3 };
         k += 1;
     }
     Widths { ep, ix, paired }
@@ -605,11 +696,11 @@ fn plain<'a>(
             .ok_or(Error("index reference past the dictionary"))?
             .ix;
         let mut v = residual(s);
-        for ((v, r), bits) in v.ep.iter_mut().zip(ep_ref).zip(w.ep) {
-            *v = v.wrapping_add(*r) & ((1u16 << bits) - 1) as u8;
+        for ((v, r), mask) in v.ep.iter_mut().zip(ep_ref).zip(w.ep) {
+            *v = v.wrapping_add(*r) & mask;
         }
-        for ((v, r), bits) in v.ix.iter_mut().zip(ix_ref).zip(w.ix) {
-            *v = v.wrapping_add(*r) & ((1u8 << bits) - 1);
+        for ((v, r), mask) in v.ix.iter_mut().zip(ix_ref).zip(w.ix) {
+            *v = v.wrapping_add(*r) & mask;
         }
         history[i % HISTORY] = v;
         pack(&v, block);
@@ -724,26 +815,56 @@ fn bc5_pack(v: &Plain, out: &mut [u8]) {
     bc4_alpha(v.ep[2], v.ep[3], &v.ix[16..], &mut out[8..]);
 }
 
-/// A byte's even and odd bits as two zigzag-coded 4-bit residuals.
-fn nibbles(b: u8, odd_first: bool) -> [i16; 2] {
-    let half = |v: u8| (0..4).fold(0u8, |acc, k| acc | (v >> (2 * k) & 1) << k);
-    let z = |u: u8| i16::from(u >> 1) ^ -i16::from(u & 1);
-    let (even, odd) = (z(half(b)), z(half(b >> 1)));
-    if odd_first { [odd, even] } else { [even, odd] }
+/// A byte's even and its odd bits as two zigzag-coded 4-bit residuals.
+const NIBBLES: [[i16; 2]; 256] = {
+    let mut all = [[0; 2]; 256];
+    let mut v = 0;
+    while v < 256 {
+        let mut k = 0;
+        while k < 2 {
+            let b = v >> k;
+            let u = (b & 1 | b >> 1 & 2 | b >> 2 & 4 | b >> 3 & 8) as i16;
+            all[v][k] = (u >> 1) ^ -(u & 1);
+            k += 1;
+        }
+        v += 1;
+    }
+    all
+};
+
+/// The residuals of 16 indices from 8 bytes: the odd bits' first, in the
+/// last two bytes the even bits'.
+fn index_residuals(s: [u8; 8]) -> [i16; 16] {
+    let mut all = [0; 16];
+    for (k, (pair, byte)) in all.chunks_exact_mut(2).zip(s).enumerate() {
+        let [even, odd] = NIBBLES[usize::from(byte)];
+        pair.copy_from_slice(&if k < 6 { [odd, even] } else { [even, odd] });
+    }
+    all
 }
 
-/// Index residual plus reference, both left-aligned to 16 bits at their own
-/// widths, back to `bits` bits (signed).
-fn add_index(cur: i16, bits: u8, refv: i16, ref_bits: u8) -> i16 {
-    let up = |v: i16, b: u8| {
-        if b == 0 || b > 16 {
-            0
-        } else {
-            (v as u16) << (16 - b)
-        }
-    };
-    let sum = up(cur, bits).wrapping_add(up(refv, ref_bits)) as i16;
-    if bits == 0 { 0 } else { sum >> (16 - bits) }
+/// Index residuals plus reference, both left-aligned to 16 bits at their own
+/// widths, back to `bits` bits (signed; `bits` is 1 to 16).
+fn add_indices(cur: [i16; 16], bits: u8, refs: &[i16; 16], ref_bits: u8) -> [i16; 16] {
+    let up = 16 - u32::from(bits);
+    let (ref_up, has) = if ref_bits == 0 || ref_bits > 16 { (0, 0) } else { (16 - u32::from(ref_bits), !0) };
+    std::array::from_fn(|p| ((cur[p] << up).wrapping_add((refs[p] & has) << ref_up)) >> up)
+}
+
+/// 16 indices of `bits` bits each, first pixel lowest; the pixels of
+/// `anchors` without their top bit. With the number of bits.
+fn pack_indices(ix: impl Fn(usize) -> u16, bits: u8, anchors: u16) -> (u64, u32) {
+    let (b, mask) = (u32::from(bits), (1u64 << bits) - 1);
+    let mut packed = (0..16).fold(0, |acc, p| acc | (u64::from(ix(p)) & mask) << (b * p as u32));
+    let mut left = anchors;
+    while left != 0 {
+        // From the last pixel down, so that the ones below stay in place.
+        let p = left.ilog2();
+        left ^= 1 << p;
+        let below = (1u64 << (b * p + b - 1)) - 1;
+        packed = packed & below | packed >> 1 & !below;
+    }
+    (packed, 16 * b - anchors.count_ones())
 }
 
 /// Little-endian bit writer for one 128-bit block.
@@ -872,19 +993,15 @@ fn bc7<'a>(
         };
         // Rows the reference lacks build on its first row.
         let common = subsets.min(usize::from((r.ctrl & 0xff) >> 6));
-        let columns = if prec[3] > 0 { 8 } else { 6 };
-        for c in 0..columns {
-            let p = prec[c / 2];
-            if p == 0 {
-                continue;
-            }
-            let mask = 0xffffu16 << (16 - p);
-            for (row, st) in stored.iter().enumerate().take(subsets) {
-                let v = st[c];
-                let residual =
-                    (u16::from(v >> 1) ^ (v & 1).wrapping_neg() as i8 as u16) << (16 - p);
-                let base = r.rows[if row < common { row } else { 0 }][c] & mask;
-                ep.rows[row][c] = base.wrapping_add(residual);
+        // Per column the lowest bit of its precision (none: no such channel)
+        // and the bits from it up.
+        let unit: [u16; 8] = std::array::from_fn(|c| ((1u32 << (16 - prec[c / 2])) & 0xffff) as u16);
+        for (row, (to, st)) in ep.rows.iter_mut().zip(&stored).enumerate().take(subsets) {
+            let base = &r.rows[if row < common { row } else { 0 }];
+            for c in 0..8 {
+                let v = u16::from(st[c]);
+                let residual = (v >> 1 ^ (v & 1).wrapping_neg()).wrapping_mul(unit[c]);
+                to[c] = (base[c] & unit[c].wrapping_neg()).wrapping_add(residual);
             }
         }
         let bits = BC7_INDEX[mode];
@@ -899,15 +1016,8 @@ fn bc7<'a>(
             if bits[set] == 0 {
                 continue;
             }
-            for (k, o) in offsets.into_iter().enumerate() {
-                for (b, &byte) in s[o..o + 2].iter().enumerate() {
-                    let pair = nibbles(byte, k < 3);
-                    for (h, &v) in pair.iter().enumerate() {
-                        let p = 4 * k + 2 * b + h;
-                        ix.ix[set][p] = add_index(v, bits[set], rx.ix[set][p], rx.bits[set]);
-                    }
-                }
-            }
+            let cur = index_residuals(std::array::from_fn(|k| s[offsets[k / 2] + k % 2]));
+            ix.ix[set] = add_indices(cur, bits[set], &rx.ix[set], rx.bits[set]);
         }
         history[i % HISTORY] = (ep, ix);
         bc7_pack(&ep, &ix, prec, block);
@@ -954,17 +1064,14 @@ fn bc7_pack(ep: &Bc7Ep, ix: &Bc7Ix, prec: [u8; 4], out: &mut [u8]) {
         m if pbits(m) => (0..ends).for_each(|e| w.put(field(e / 2, e % 2, prec[0]) & 1, 1)),
         _ => {}
     }
-    let anchors: &[u8] = match subsets {
-        2 => &[0, ANCHOR2[part]],
-        3 => &[0, ANCHOR3A[part], ANCHOR3B[part]],
-        _ => &[0],
+    let anchors = 1 | match subsets {
+        2 => 1 << ANCHOR2[part],
+        3 => 1 << ANCHOR3A[part] | 1 << ANCHOR3B[part],
+        _ => 0,
     };
     let mut indices = |set: usize| {
-        let bits = ix.bits[set];
-        for (p, &v) in ix.ix[set].iter().enumerate() {
-            let n = u32::from(bits) - u32::from(anchors.contains(&(p as u8)));
-            w.put(u64::from(v as u16), n);
-        }
+        let (packed, n) = pack_indices(|p| ix.ix[set][p] as u16, ix.bits[set], anchors);
+        w.put(packed, n);
     };
     match mode {
         4 => {
@@ -1139,11 +1246,7 @@ fn bc6<'a>(
         },
     );
     let z = |v: u16| (v >> 1) ^ (v & 1).wrapping_neg();
-    let wide = |a: u8, b: u8| {
-        (0..8).fold(0u16, |acc, k| {
-            acc | u16::from(a >> k & 1) << (2 * k) | u16::from(b >> k & 1) << (2 * k + 1)
-        })
-    };
+    let wide = |a: u8, b: u8| SPREAD[usize::from(a)] | SPREAD[usize::from(b)] << 1;
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, true);
         let mode = s[30].wrapping_add(1);
@@ -1192,16 +1295,11 @@ fn bc6<'a>(
             .ok_or(Error("index reference past the dictionary"))?
             .1;
         let bits = bc6_index_bits(mode);
-        let mut ix = Bc6Ix {
+        let cur = index_residuals(std::array::from_fn(|k| s[22 + k]));
+        let ix = Bc6Ix {
             mode,
-            ..Default::default()
+            ix: add_indices(cur, bits, &rx.ix, bc6_index_bits(rx.mode)),
         };
-        for k in 0..8 {
-            for (h, v) in nibbles(s[22 + k], k < 6).into_iter().enumerate() {
-                let p = 2 * k + h;
-                ix.ix[p] = add_index(v, bits, rx.ix[p], bc6_index_bits(rx.mode));
-            }
-        }
         history[i % HISTORY] = (ep, ix);
         // Fields: the working value has its top bit flipped.
         let field = |k: usize, c: usize| {
@@ -1223,11 +1321,8 @@ fn bc6<'a>(
             }
         }
         let anchor = if two { ANCHOR2[usize::from(part)] } else { 0 };
-        for (p, &v) in ix.ix.iter().enumerate() {
-            let short = p == 0 || p == usize::from(anchor);
-            let v = (v as u16).wrapping_add(1 << (bits - 1));
-            w.put(v.into(), u32::from(bits) - u32::from(short));
-        }
+        let (packed, n) = pack_indices(|p| (ix.ix[p] as u16).wrapping_add(1 << (bits - 1)), bits, 1 | 1 << anchor);
+        w.put(packed, n);
         block.copy_from_slice(&w.v.to_le_bytes());
     }
     Ok(())
@@ -1348,5 +1443,135 @@ mod tests {
         oversized.push(0);
         assert!(Tables::parse_with(&oversized, false).is_err());
         assert!(Tables::parse_with(&[], true).is_err());
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: u64) -> usize {
+            (self.next() % n) as usize
+        }
+
+        fn bytes(&mut self, n: usize) -> Vec<u8> {
+            (0..n).map(|_| self.next() as u8).collect()
+        }
+    }
+
+    /// The formats' lanes as `decode` has them: widths, symbols per block.
+    const FORMATS: [(u8, usize, &[u8], usize); 6] = [
+        (1, 8, &[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
+        (3, 16, &[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
+        (4, 8, &[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 1),
+        (5, 16, &[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
+        (6, 16, &[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
+        (7, 16, &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
+    ];
+
+    /// The lanes stepping one after another, from the start of the stream.
+    fn one_by_one(t: &Tables, widths: &[u8], per: usize, blocks: usize, src: &[u8], records: &mut [u8]) -> Result<(), Error> {
+        finish(t, per, blocks, src, records, &mut Schedule::new(widths))
+    }
+
+    /// Any bytes are a stream until they run out: the lanes side by side
+    /// deliver the symbols, or the error, of the lanes one after another.
+    /// Fragments of every length and model, kept and reset states; streams
+    /// that end in every round, also before the first is whole.
+    #[test]
+    fn lanes_side_by_side_are_the_lanes_one_by_one() {
+        let t = Tables::builtin().unwrap();
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for round in 0..6000 {
+            let (_, _, widths, per) = FORMATS[round % FORMATS.len()];
+            let len = if round < 1800 { round / 6 } else { rng.below(4000) };
+            let mut src = rng.bytes(len);
+            // Long runs of small and of large bytes as well: few and many
+            // bytes per symbol.
+            if round % 5 == 0 {
+                let keep = 0xff >> rng.below(8);
+                src.iter_mut().for_each(|b| *b &= keep);
+            }
+            let blocks = 1 + rng.below(300);
+            let size = blocks * per * widths.len();
+            let (mut one, mut side) = (vec![0; size], vec![0; size]);
+            let want = one_by_one(&t, widths, per, blocks, &src, &mut one);
+            let got = lanes(&t, widths, per, blocks, &src, &mut side);
+            assert_eq!(want, got, "stream {round}");
+            if want.is_ok() {
+                assert_eq!(one, side, "stream {round}");
+            }
+        }
+    }
+
+    /// Fragments longer than a 16-bit count: the first lanes' headers name
+    /// the longest there are.
+    #[test]
+    fn the_longest_fragments_end_where_they_do_one_by_one() {
+        let t = Tables::builtin().unwrap();
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let mut ended = 0;
+        for (model, reset) in [(0x00, 0), (0x07, 0x10), (0x4f, 0), (0x8a, 0x10)] {
+            for (_, _, widths, per) in FORMATS {
+                let mut src = rng.bytes(6 << 20);
+                // Eight lanes take the first round's bytes: their headers,
+                // then, as each comes to them, both length bytes.
+                src[..8].fill(0x20 | model | reset);
+                src[8..40].fill(0xff);
+                let blocks = 160_000 / per;
+                let size = blocks * per * widths.len();
+                let (mut one, mut side) = (vec![0; size], vec![0; size]);
+                let mut run = Schedule::new(widths);
+                finish(&t, per, blocks, &src, &mut one, &mut run).unwrap();
+                lanes(&t, widths, per, blocks, &src, &mut side).unwrap();
+                assert!(one == side);
+                // A lane at another model has left its first fragment.
+                let first = |lane: &Lane| (lane.width - (model >> 6)) * 16 + (model & 15);
+                ended += run.lanes[..8].iter().filter(|lane| lane.model != first(lane)).count();
+            }
+        }
+        assert!(ended > 50, "{ended} of the longest fragments ended");
+    }
+
+    /// Whole decodes against the reference: the same blocks or the same
+    /// error.
+    #[test]
+    fn decodes_what_the_reference_decodes() {
+        let (t, was) = (Tables::builtin().unwrap(), reference::Tables::builtin().unwrap());
+        let mut rng = Rng(0xd1b5_4a32_d192_ed03);
+        let mut decoded = [0; 8];
+        for round in 0..12_000 {
+            let (bc, block, ..) = FORMATS[round % FORMATS.len()];
+            let len = rng.below(1500);
+            let src = rng.bytes(len);
+            let blocks = 1 + rng.below(if round % 2 == 0 { 4 } else { 80 });
+            let (mut old, mut new) = (vec![0; blocks * block], vec![0; blocks * block]);
+            let want = reference::decode(bc, &src, &mut old, &was);
+            let got = decode(bc, &src, &mut new, &t);
+            assert_eq!(want.map_err(|e| e.0), got.map_err(|e| e.0), "BC{bc}, stream {round}");
+            if got.is_ok() {
+                assert_eq!(old, new, "BC{bc}, stream {round}");
+                decoded[usize::from(bc)] += 1;
+            }
+        }
+        for (bc, ..) in FORMATS {
+            assert!(decoded[usize::from(bc)] > 50, "BC{bc}: {decoded:?}");
+        }
+    }
+
+    /// The reference stands for the bytes in the players' stores: an edit
+    /// empties them. (Line ends are the checkout's.)
+    #[test]
+    fn the_reference_is_the_source_of_v0_3_3() {
+        let source = IDENTITY[0].iter().filter(|&&b| b != b'\r');
+        let (len, hash) = source.fold((0, 0xcbf2_9ce4_8422_2325u64), |(len, hash), &b| {
+            (len + 1, (hash ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+        });
+        assert_eq!((len, hash), (47736, 0x8392ad5bce99fe07));
     }
 }
