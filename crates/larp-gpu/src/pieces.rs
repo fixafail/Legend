@@ -1157,6 +1157,16 @@ pub fn ended(object: usize, system: usize) {
     left.flush();
 }
 
+/// The bytes of a system copy. One in the streaming allocator's arena is
+/// committed while the title creates or fills the object that owns it, and
+/// is copied in place; should a page be gone all the same, or for memory
+/// elsewhere, the kernel reads it.
+fn read_system(system: usize, into: &mut [u8]) -> bool {
+    (crate::pager::in_arena(system, into.len())
+        && crate::safecopy::copy_known(system as *const u8, into.as_mut_ptr(), into.len()))
+        || crate::host::read_title(system as *const u8, into)
+}
+
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
 /// piece `id` at `address`, queued for the next submission; dropped if the
 /// piece is gone by then.
@@ -1174,7 +1184,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
-    if !crate::host::read_title(system as *const u8, into) {
+    if !read_system(system, into) {
         add(UNREADABLE, 1);
     }
     // Strict lock order `STATE` -> `PENDING_COPIES`: verifying `p.id == id` and
