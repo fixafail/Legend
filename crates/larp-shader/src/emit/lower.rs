@@ -8476,18 +8476,24 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, exact, zero, r)
     }
 
-    /// The high dword of a 32 × 32-bit product.
+    /// The high dword of a 32 × 32-bit product: DXIL's own two-result product
+    /// (`IMul` 41, `UMul` 42), whose first result is the upper half.
+    ///
+    /// Not a 64-bit product shifted down by 32: where the factors are the same for
+    /// the whole group, NVIDIA's compiler (driver 610.88 on an RTX 3060 Ti) takes
+    /// the product's lower half in `select(c, high + 1, high)` over that form. That
+    /// is the step every division of the console's programs ends with, so light
+    /// cells and tiles were looked up in the wrong place. The two-result product
+    /// gives the right value there in every case tested.
     fn mul_hi(&mut self, a: V, b: V, signed: bool) -> V {
         let c = self.cur;
-        let i64t = self.s.m.int(64);
-        let ext = if signed { Cast::SExt } else { Cast::ZExt };
-        let a = self.s.m.cast(c, ext, a, i64t);
-        let b = self.s.m.cast(c, ext, b, i64t);
-        let m = self.s.m.bin(c, Bin::Mul, a, b);
-        let k32 = self.s.m.int_const(i64t, 32);
-        let hi = self.s.m.bin(c, Bin::LShr, m, k32);
-        self.s.flags |= flags::INT64;
-        self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
+        let i32t = self.s.t.i32;
+        let two = self.s.m.named_struct("dx.types.twoi32", vec![i32t, i32t]);
+        let op = if signed { 41 } else { 42 };
+        let product = self
+            .s
+            .op(c, "binaryWithTwoOuts.i32", Attr::ReadNone, two, op, &[a, b]);
+        self.s.m.extract(c, product, 0)
     }
 
     /// `0 × anything = 0`, as in D3D9: the product of sources 0 and 1 of `inst`, `a`

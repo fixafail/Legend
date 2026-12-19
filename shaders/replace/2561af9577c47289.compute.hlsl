@@ -100,6 +100,7 @@
 //   at 0x3818 rest on, as do the quads of the samples and quad reads.
 
 #include "view_heap_layout.hlsli"
+#include "high_product.hlsli"
 
 static uint _151;
 
@@ -5250,9 +5251,9 @@ void comp_main()
                             precise float _10693 = 1.0f / float(_10639);
                             precise float _10694 = 4294966784.0f * _10693;
                             uint _10698 = uint((_10693 == 0.0f) ? 0.0f : _10694);
-                            uint64_t _10707 = uint64_t(_10698 + uint((uint64_t(_10698) * uint64_t((-_10639) * _10698)) >> 32ull));
-                            uint _10711 = _10584 ? uint((uint64_t(_10590) * _10707) >> 32ull) : _10524;
-                            uint _10716 = _10584 ? uint((uint64_t(_10593) * _10707) >> 32ull) : _10526;
+                            uint _10707 = _10698 + high_product(_10698, (-_10639) * _10698);
+                            uint _10711 = _10584 ? high_product(_10590, _10707) : _10524;
+                            uint _10716 = _10584 ? high_product(_10593, _10707) : _10526;
                             uint _10722 = _10584 ? (_10590 - (_10584 ? (_10711 * _10639) : _10527)) : _10520;
                             uint _10724 = _10584 ? (_10593 - (_10584 ? (_10716 * _10639) : _10528)) : _10523;
                             uint _10728 = _10584 ? (1u + _10716) : _10528;

@@ -23,11 +23,16 @@ use larp_shader::emit::{self, HostShader, validator};
 use larp_shader::native::{NativeProgram, RootType};
 use larp_shader::{io, ir, resource, structure};
 
-use super::asm::{OUTPUT_BASE_BYTES, RAW_BUFFER_BYTES};
+use super::asm::{OUTPUT_BASE_BYTES, RAW_BUFFER_BYTES, SHARED_VIEW};
 
 /// Serializes GPU device/translation runs so global translator wave settings
 /// (`set_host_max_wave`, `set_host_nvidia`) never race across test threads.
 static ORACLE_GPU_LOCK: Mutex<()> = Mutex::new(());
+
+/// Bytes of the table list bound for `s4`.
+const TABLE_BYTES: u64 = 1 << 16;
+/// The heap slot of the constant buffer that repeats the uniforms.
+const SHARED_SLOT: u32 = 17;
 
 #[derive(Debug, Clone)]
 pub struct GpuRunOutput {
@@ -215,11 +220,42 @@ pub fn run_on_gpu(
             upload.Unmap(0, None);
         }
 
-        // Shader-visible CBV/SRV/UAV descriptor heap: slot 0..15 hold the raw UAV of `target`.
+        // Our table list (`SLOT_TABLES`): a heap slot for each 32 bytes of the console's table,
+        // 0 (the raw buffer) but for the constant buffer of `SHARED_VIEW`.
+        let tables = make_buffer(
+            device,
+            TABLE_BYTES,
+            D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        )?;
+        {
+            let mut ptr = std::ptr::null_mut();
+            tables.Map(0, None, Some(&mut ptr)).map_err(err)?;
+            let ptr = ptr.cast::<u8>();
+            std::ptr::write_bytes(ptr, 0, TABLE_BYTES as usize);
+            ptr.add(SHARED_VIEW as usize / 8).cast::<u32>().write(SHARED_SLOT);
+            tables.Unmap(0, None);
+        }
+        let shared = make_buffer(
+            device,
+            TABLE_BYTES,
+            D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        )?;
+        {
+            let mut ptr = std::ptr::null_mut();
+            shared.Map(0, None, Some(&mut ptr)).map_err(err)?;
+            ptr.cast::<[u32; 4]>().write(uniforms);
+            shared.Unmap(0, None);
+        }
+
+        // Shader-visible CBV/SRV/UAV descriptor heap: slot 0..15 hold the raw UAV of `target`,
+        // slot 16 the raw view of `tables`, slot 17 that of `shared` (the
+        // translation reads a table's constant views as raw bytes).
         let heap: ID3D12DescriptorHeap = device
             .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: 16,
+                NumDescriptors: 18,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })
@@ -243,6 +279,26 @@ pub fn run_on_gpu(
             let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + k * step };
             device.CreateUnorderedAccessView(&target, None, Some(&uav), at);
         }
+        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 0,
+                    NumElements: (TABLE_BYTES / 4) as u32,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + 16 * step };
+        device.CreateShaderResourceView(&tables, Some(&srv), at);
+        let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + SHARED_SLOT as usize * step };
+        device.CreateShaderResourceView(&shared, Some(&srv), at);
+        let tables_view = D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: heap.GetGPUDescriptorHandleForHeapStart().ptr + 16 * step as u64,
+        };
 
         // Upload initial raw buffer contents -> transition to UAV -> dispatch -> readback.
         list.CopyBufferRegion(&target, 0, &upload, 0, RAW_BUFFER_BYTES as u64);
@@ -279,9 +335,10 @@ pub fn run_on_gpu(
         views.dedup();
         let zero_va = zeros.GetGPUVirtualAddress();
         let mut scratch = Vec::new();
-        for (k, &(_slot, kind)) in views.iter().enumerate() {
+        for (k, &(slot, kind)) in views.iter().enumerate() {
             let param = 1 + k as u32;
             match kind {
+                1 if slot == emit::SLOT_TABLES => list.SetComputeRootDescriptorTable(param, tables_view),
                 0 => list.SetComputeRootConstantBufferView(param, zero_va),
                 1 => list.SetComputeRootShaderResourceView(param, zero_va),
                 _ => {
@@ -541,7 +598,31 @@ unsafe fn create_compute_pipeline(
         .collect();
     views.sort_unstable();
     views.dedup();
+    // As the layer binds it (`larp-gpu`, pipeline/host.rs): a one-view table, not a root
+    // descriptor. NVIDIA's compiler treats values read through the two differently.
+    let table = D3D12_DESCRIPTOR_RANGE1 {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 1,
+        BaseShaderRegister: u32::from(emit::SLOT_TABLES),
+        RegisterSpace: emit::ROOT_CBV_SPACE,
+        Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+            | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+        OffsetInDescriptorsFromTableStart: 0,
+    };
     for (slot, kind) in views {
+        if (slot, kind) == (emit::SLOT_TABLES, 1) {
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: &table,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            });
+            continue;
+        }
         params.push(D3D12_ROOT_PARAMETER1 {
             ParameterType: match kind {
                 1 => D3D12_ROOT_PARAMETER_TYPE_SRV,

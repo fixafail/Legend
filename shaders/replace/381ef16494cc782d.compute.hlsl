@@ -123,6 +123,7 @@
 //   console leaves in it there is not read.
 
 #include "view_heap_layout.hlsli"
+#include "high_product.hlsli"
 
 static uint _768;
 static bool _40282;
@@ -305,7 +306,7 @@ void comp_main()
     precise float _369 = 1.0f / float(_366);
     precise float _371 = 4294966784.0f * _369;
     uint _377 = WaveReadLaneFirst(uint((_369 == 0.0f) ? 0.0f : _371));
-    uint _391 = uint((uint64_t(_154) * uint64_t(_377 + uint((uint64_t(_377) * uint64_t((-_366) * _377)) >> 32ull))) >> 32ull);
+    uint _391 = high_product(_154, _377 + high_product(_377, (-_366) * _377));
     uint _394 = _154 - (_391 * _366);
     bool _395 = _366 <= _394;
     uint _396 = _395 ? (_391 + 1u) : _391;

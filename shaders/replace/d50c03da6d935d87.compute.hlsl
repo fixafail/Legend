@@ -82,6 +82,7 @@
 // The rest is the translation as it came: every name is a number of the decompile.
 
 #include "view_heap_layout.hlsli"
+#include "high_product.hlsli"
 
 static uint _189;
 static bool _47496;
@@ -2582,7 +2583,7 @@ void comp_main()
                         precise float _3523 = 3.0f * _3517;
                         precise float _3526 = (-0.0f) - _3520;
                         uint _3531 = asuint(asfloat(heap_ByteAddressBuffer(_3459).Load<uint>((min(((_3489 < _3468) ? 1520u : _3489), 2147483584u) >> 2u) * 4 + 0))) + uint(int(mad(9.0f, (_3509 >= _3521) ? _3520 : _3526, (_3517 == 0.0f) ? 0.0f : _3523)));
-                        uint _3539 = uint((954437177ull * uint64_t(_3531)) >> 32ull) >> 1u;
+                        uint _3539 = high_product(954437177u, _3531) >> 1u;
                         uint _3542 = _3531 - ((_3539 << 3u) + _3539);
                         bool _3543 = 0u != _3542;
                         float _3559 = asfloat(_3543 ? asuint(float((_3543 ? ((407331666u >> ((_3543 ? (28u & (_3543 ? ((_3542 << 2u) + 28u) : 1063675494u)) : 1063675494u) & 31u)) & 15u) : 1063675494u) & 255u)) : 1063675494u);
@@ -9044,7 +9045,7 @@ void comp_main()
                         precise float _26087 = 3.0f * _26081;
                         precise float _26090 = (-0.0f) - _26084;
                         uint _26094 = asuint(asfloat(heap_ByteAddressBuffer(_26028).Load<uint>((min(((_26056 < _26037) ? 1520u : _26056), 2147483584u) >> 2u) * 4 + 0))) + uint(int(mad(9.0f, (_26074 >= _26085) ? _26084 : _26090, (_26081 == 0.0f) ? 0.0f : _26087)));
-                        uint _26099 = uint((954437177ull * uint64_t(_26094)) >> 32ull) >> 1u;
+                        uint _26099 = high_product(954437177u, _26094) >> 1u;
                         uint _26102 = _26094 - ((_26099 << 3u) + _26099);
                         bool _26103 = 0u != _26102;
                         float _26117 = asfloat(_26103 ? asuint(float((_26103 ? ((407331666u >> ((_26103 ? (28u & (_26103 ? ((_26102 << 2u) + 28u) : 1063675494u)) : 1063675494u) & 31u)) & 15u) : 1063675494u) & 255u)) : 1063675494u);

@@ -104,6 +104,7 @@
 // - The bounds kept above, for want of a bound in the listing.
 
 #include "view_heap_layout.hlsli"
+#include "high_product.hlsli"
 
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };   // ud[1].x table 0 (dword 4), .y table 1 (dword 5), .z Other(260)
 
@@ -133,7 +134,7 @@ void divide(uint n, uint d, out uint q, out uint r)
     precise float rd = 1.0f / float(d);
     precise float rds = 4294966784.0f * rd;
     uint e = uint(rds);
-    q = uint((uint64_t(n) * uint64_t(e + uint((uint64_t(e) * uint64_t((0u - d) * e)) >> 32ull))) >> 32ull);
+    q = high_product(n, e + high_product(e, (0u - d) * e));
     r = n - q * d;
     if (d <= r) { r -= d; q += 1u; }
     if (d <= r) { r -= d; q += 1u; }

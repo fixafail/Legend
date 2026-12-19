@@ -20,7 +20,7 @@ use std::collections::HashMap;
 
 use larp_shader::gfx10::{self, Encoding, Fields, Instruction, Operand, Valu};
 
-use super::asm::{OUTPUT_BASE_BYTES, RAW_BUFFER_BYTES};
+use super::asm::{OUTPUT_BASE_BYTES, RAW_BUFFER_BYTES, SHARED_VIEW};
 
 /// Upper bound on dynamic instruction steps per dispatch to prevent infinite
 /// loops in synthetic test programs from hanging the test runner.
@@ -29,6 +29,8 @@ const MAX_STEPS: usize = 100_000;
 /// Sentinel dword tag placed into `s[8:11]` when the prologue loads the
 /// harness's raw UAV buffer descriptor.
 const HARNESS_BUFFER_TAG: u32 = 0x4C45_4744; // "LEGD"
+/// The same for the constant buffer of `LOAD_SHARED`.
+const SHARED_TAG: u32 = 0x5EA2_ED00;
 
 #[derive(Debug, Clone)]
 pub struct CpuRunInput<'a> {
@@ -88,6 +90,7 @@ struct Machine {
     scc: bool,
     m0: u32,
     raw_buf: Vec<u8>,
+    uniforms: [u32; 4],
 }
 
 impl Machine {
@@ -131,6 +134,7 @@ impl Machine {
             scc: false,
             m0: 0,
             raw_buf,
+            uniforms: input.uniforms,
         }
     }
 
@@ -444,10 +448,19 @@ pub fn execute(input: &CpuRunInput<'_>) -> Result<CpuRunOutput, CpuError> {
                 exec_sop(&mut m, inst, name, dst, &src, imm)?;
                 None
             }
-            Fields::Smem { data, .. } => {
-                if name == "s_load_dwordx4" {
+            Fields::Smem { data, base, offset, .. } => {
+                let shared = matches!(base, Operand::Scalar { code, .. }
+                    if m.read_scalar32(code) == SHARED_TAG);
+                if name == "s_buffer_load_dword" && shared && matches!(offset, 0 | 4 | 8 | 12) {
                     if let Some(Operand::Scalar { code, .. }) = data {
-                        m.write_scalar32(code, HARNESS_BUFFER_TAG);
+                        let value = m.uniforms[offset as usize / 4];
+                        m.write_scalar32(code, value);
+                    }
+                    None
+                } else if name == "s_load_dwordx4" {
+                    if let Some(Operand::Scalar { code, .. }) = data {
+                        let tag = if offset == SHARED_VIEW { SHARED_TAG } else { HARNESS_BUFFER_TAG };
+                        m.write_scalar32(code, tag);
                         m.write_scalar32(code + 1, 0);
                         m.write_scalar32(code + 2, RAW_BUFFER_BYTES as u32);
                         m.write_scalar32(code + 3, 0);
@@ -678,6 +691,10 @@ fn exec_sop(
             m.scc = ov;
         }
         "s_mul_i32" => write32(m, (s32(0) as i32).wrapping_mul(s32(1) as i32) as u32),
+        "s_mul_hi_u32" => write32(m, (u64::from(s32(0)) * u64::from(s32(1)) >> 32) as u32),
+        "s_mul_hi_i32" => {
+            write32(m, (i64::from(s32(0) as i32) * i64::from(s32(1) as i32) >> 32) as u32);
+        }
         "s_lshl_b32" => {
             let r = s32(0).wrapping_shl(s32(1) & 31);
             write32(m, r);
@@ -916,6 +933,8 @@ fn exec_valu(
                 r
             }
             "v_mul_lo_u32" => u(0).wrapping_mul(u(1)),
+            "v_mul_hi_u32" => (u64::from(u(0)) * u64::from(u(1)) >> 32) as u32,
+            "v_mul_hi_i32" => (i64::from(u(0) as i32) * i64::from(u(1) as i32) >> 32) as u32,
             "v_mul_u32_u24" => (u(0) & 0x00FF_FFFF).wrapping_mul(u(1) & 0x00FF_FFFF),
             "v_mul_i32_i24" => {
                 let sext24 = |x: u32| ((x << 8) as i32) >> 8;

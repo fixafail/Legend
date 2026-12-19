@@ -101,6 +101,7 @@
 // Bindings: the translation's interface (README "Bindings").
 
 #include "view_heap_layout.hlsli"
+#include "high_product.hlsli"
 
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };   // ud[1].x table 0, .y table 1, .w Other(260)
 
@@ -259,7 +260,7 @@ uint bfe_u32(uint a, uint off, uint w)
 }
 int med3_i32_(int a, int b, int c) { int lo = min(a, b), hi = max(a, b); return max(lo, min(hi, c)); }
 uint med3_i32(uint a, uint b, uint c) { return uint(med3_i32_(int(a), int(b), int(c))); }
-uint mul_hi_u32(uint a, uint b) { return uint((uint64_t(a) * uint64_t(b)) >> 32u); }
+uint mul_hi_u32(uint a, uint b) { return high_product(a, b); }
 
 [numthreads(256, 1, 1)]
 void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)

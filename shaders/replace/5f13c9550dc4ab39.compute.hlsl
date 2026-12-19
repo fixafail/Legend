@@ -55,6 +55,7 @@
 // of W is read.
 
 #include "view_heap_layout.hlsli"
+#include "high_product.hlsli"
 
 static uint _160;
 
@@ -111,7 +112,7 @@ void comp_main()
             precise float _172 = 1.0f / float(_169);
             precise float _174 = 4294966784.0f * _172;
             uint _180 = WaveReadLaneFirst(uint((_172 == 0.0f) ? 0.0f : _174));
-            uint _194 = uint((uint64_t(_136) * uint64_t(_180 + uint((uint64_t(_180) * uint64_t((-_169) * _180)) >> 32ull))) >> 32ull);
+            uint _194 = high_product(_136, _180 + high_product(_180, (-_169) * _180));
             uint _197 = _136 - (_194 * _169);
             bool _198 = _169 <= _197;
             uint _200 = _198 ? (1u + _194) : _194;
@@ -154,8 +155,8 @@ void comp_main()
         precise float _359 = 4294966784.0f * _350;
         uint _365 = WaveReadLaneFirst(uint(_354 ? 0.0f : _353));
         uint _373 = WaveReadLaneFirst(uint(_357 ? 0.0f : _356));
-        uint64_t _374 = uint64_t(_226);
-        uint _378 = uint((_374 * uint64_t(_365 + uint((uint64_t(_365) * uint64_t((-_298) * _365)) >> 32ull))) >> 32ull);
+        uint _374 = _226;
+        uint _378 = high_product(_374, _365 + high_product(_365, (-_298) * _365));
         uint _379 = WaveReadLaneFirst(uint((_350 == 0.0f) ? 0.0f : _359));
         uint _396 = _226 - (_378 * _298);
         bool _397 = _298 <= _396;
@@ -163,9 +164,9 @@ void comp_main()
         uint _400 = _397 ? (_396 - _298) : _396;
         bool _402 = _298 <= _400;
         uint _403 = _402 ? (1u + _399) : _399;
-        uint _407 = uint((_374 * uint64_t(_379 + uint((uint64_t(_379) * uint64_t((-_343) * _379)) >> 32ull))) >> 32ull);
+        uint _407 = high_product(_374, _379 + high_product(_379, (-_343) * _379));
         uint _415 = _226 - (_407 * _343);
-        uint _416 = _403 - (uint((uint64_t(_403) * uint64_t(_373 + uint((uint64_t(_373) * uint64_t((-_288) * _373)) >> 32ull))) >> 32ull) * _288);
+        uint _416 = _403 - (high_product(_403, _373 + high_product(_373, (-_288) * _373)) * _288);
         bool _418 = _343 <= _415;
         uint _421 = _418 ? (1u + _407) : _407;
         uint _423 = (_288 <= _416) ? (_416 - _288) : _416;

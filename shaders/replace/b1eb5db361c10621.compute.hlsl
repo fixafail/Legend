@@ -96,6 +96,7 @@
 // - the 4 x F32 type of each typed view and the raw view of the tile records are the translation's.
 
 #include "view_heap_layout.hlsli"
+#include "high_product.hlsli"
 #include "shadow_atlas_layout.hlsli"
 
 static uint _167;
@@ -176,8 +177,8 @@ void comp_main()
     uint _293 = (4u & (~(_175 << 2u))) + 4u;
     uint _294 = 4294967040u + _201;
     bool _297 = 256u > _235;
-    uint64_t _299 = uint64_t(_278 + uint((uint64_t(_278) * uint64_t((-_162) * _278)) >> 32ull));
-    uint _302 = uint((uint64_t(_294) * _299) >> 32ull);
+    uint _299 = _278 + high_product(_278, (-_162) * _278);
+    uint _302 = high_product(_294, _299);
     uint _306 = _294 - (_302 * _162);
     bool _307 = _162 <= _306;
     uint _309 = _307 ? (1u + _302) : _302;
@@ -494,7 +495,7 @@ void comp_main()
     else
     {
         uint _1397 = 4294967040u + _1331;
-        uint _1401 = uint((uint64_t(_1397) * _299) >> 32ull);
+        uint _1401 = high_product(_1397, _299);
         uint _1404 = _1397 - (_1401 * _162);
         bool _1407 = _1332 && (_1393 && (_162 <= _1404));
         uint _1408 = _1407 ? (1u + _1401) : _1401;
@@ -625,7 +626,7 @@ void comp_main()
     else
     {
         uint _1863 = 4294967040u + _1803;
-        uint _1867 = uint((uint64_t(_1863) * _299) >> 32ull);
+        uint _1867 = high_product(_1863, _299);
         uint _1870 = _1863 - (_1867 * _162);
         bool _1873 = _1804 && (_1859 && (_162 <= _1870));
         uint _1874 = _1873 ? (1u + _1867) : _1867;
@@ -751,7 +752,7 @@ void comp_main()
     else
     {
         uint _2325 = 4294967040u + _2265;
-        uint _2329 = uint((uint64_t(_2325) * _299) >> 32ull);
+        uint _2329 = high_product(_2325, _299);
         uint _2332 = _2325 - (_2329 * _162);
         bool _2335 = _2266 && (_2321 && (_162 <= _2332));
         uint _2336 = _2335 ? (1u + _2329) : _2329;
@@ -877,7 +878,7 @@ void comp_main()
     else
     {
         uint _2787 = 4294967040u + _2727;
-        uint _2791 = uint((uint64_t(_2787) * _299) >> 32ull);
+        uint _2791 = high_product(_2787, _299);
         uint _2794 = _2787 - (_2791 * _162);
         bool _2797 = _2728 && (_2783 && (_162 <= _2794));
         uint _2798 = _2797 ? (1u + _2791) : _2791;
@@ -1004,7 +1005,7 @@ void comp_main()
     else
     {
         uint _3250 = 4294967040u + _3190;
-        uint _3254 = uint((uint64_t(_3250) * _299) >> 32ull);
+        uint _3254 = high_product(_3250, _299);
         uint _3257 = _3250 - (_3254 * _162);
         bool _3260 = _3191 && (_3246 && (_162 <= _3257));
         uint _3261 = _3260 ? (1u + _3254) : _3254;
@@ -1132,7 +1133,7 @@ void comp_main()
     else
     {
         uint _3714 = 4294967040u + _3654;
-        uint _3718 = uint((uint64_t(_3714) * _299) >> 32ull);
+        uint _3718 = high_product(_3714, _299);
         uint _3721 = _3714 - (_3718 * _162);
         bool _3724 = _3655 && (_3710 && (_162 <= _3721));
         uint _3725 = _3724 ? (1u + _3718) : _3718;
@@ -1257,7 +1258,7 @@ void comp_main()
     else
     {
         uint _4176 = 4294967040u + _4116;
-        uint _4180 = uint((uint64_t(_4176) * _299) >> 32ull);
+        uint _4180 = high_product(_4176, _299);
         uint _4183 = _4176 - (_4180 * _162);
         bool _4186 = _4117 && (_4172 && (_162 <= _4183));
         uint _4187 = _4186 ? (1u + _4180) : _4180;
@@ -1378,7 +1379,7 @@ void comp_main()
     else
     {
         uint _4623 = 4294967040u + _4587;
-        uint _4627 = uint((uint64_t(_4623) * _299) >> 32ull);
+        uint _4627 = high_product(_4623, _299);
         uint _4630 = _4623 - (_4627 * _162);
         bool _4634 = _4588 && (_4619 && (_162 <= _4630));
         uint _4635 = _4634 ? (1u + _4627) : _4627;

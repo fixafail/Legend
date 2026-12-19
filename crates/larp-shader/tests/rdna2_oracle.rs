@@ -19,9 +19,11 @@
 mod rdna2_oracle;
 
 use rdna2_oracle::asm::{
-    SRC_VCC_HI, SRC_VCC_LO, imm_u, sgpr, v_add_f32, v_add_nc_u32, v_cmp_eq_u32, v_cmp_gt_u32,
-    v_cmp_lt_u32, v_cndmask_b32, v_lshlrev_b32, v_mbcnt_hi_u32_b32, v_mbcnt_lo_u32_b32,
-    v_mov_b32, v_mul_f32, v_readfirstlane_b32, v_xor_b32, vgpr,
+    LOAD_SHARED, S_WAITCNT_0, SRC_VCC_HI, SRC_VCC_LO, imm_u, s_add_u32, s_buffer_load_shared,
+    s_cmp_le_u32, s_cselect_b32, s_mul_hi_i32, s_mul_hi_u32, sgpr, v_add_f32, v_add_nc_u32,
+    v_cmp_eq_u32, v_cmp_gt_u32, v_cmp_lt_u32, v_cndmask_b32, v_lshlrev_b32, v_mbcnt_hi_u32_b32,
+    v_mbcnt_lo_u32_b32, v_mov_b32, v_mul_f32, v_mul_hi_i32, v_mul_hi_u32, v_readfirstlane_b32,
+    v_xor_b32, vgpr,
 };
 use rdna2_oracle::{OracleCase, OracleError, compare_outputs, diff_programs, run_differential};
 
@@ -730,5 +732,75 @@ fn bounded_vector_loop_keeps_the_last_iteration() {
         let report = run_differential(&case).unwrap_or_else(|e| panic!("wave{lanes}: {e}"));
         assert!(report.gpu_executed || report.is_warp);
         eprintln!("wave{lanes} {} GPU={}", report.adapter_name, report.gpu_executed);
+    }
+}
+
+/// The last step of the console's division, `high + 1` where the remainder still holds the
+/// divisor, over a product's upper half: the factors read from a constant buffer (one value for
+/// the whole group) and, for the last word, per thread. NVIDIA's compiler (driver 610.88 on
+/// an RTX 3060 Ti) took the lower half there while the translation multiplied in 64 bits.
+#[test]
+fn the_upper_half_of_a_shared_product_survives_a_choice() {
+    let sets = [
+        [1u32, 1, 1],
+        [1, 1, 0],
+        [8, 0x1fff_ffff, 0x1fff_ffff],
+        [54, 0x0888_8888, 30],
+        [0x1234_5678, 0x9abc_def0, u32::MAX],
+        [u32::MAX, u32::MAX, u32::MAX],
+        [0x8000_0000, 0x8000_0000, 7],
+        [0x8000_0001, 3, 4],
+    ];
+    for lanes in [32u32, 64] {
+        for set @ [a, b, c] in sets {
+            let mut body = LOAD_SHARED.to_vec();
+            for k in 0..3 {
+                body.extend_from_slice(&s_buffer_load_shared(12 + k, 4 * k));
+            }
+            body.push(S_WAITCNT_0);
+            // v8, v9: the scalar forms, chosen by b <= c.
+            for (out, high) in [(8u8, s_mul_hi_u32(15, 12, 13)), (9, s_mul_hi_i32(15, 12, 13))] {
+                body.extend_from_slice(&[
+                    high,
+                    s_add_u32(16, 15, imm_u(1) as u8),
+                    s_cmp_le_u32(13, 14),
+                    s_cselect_b32(17, 16, 15),
+                    v_mov_b32(out, sgpr(17)),
+                ]);
+            }
+            // v10: the vector form of the shared factors, chosen by b < c.
+            body.extend_from_slice(&v_mul_hi_u32(5, sgpr(12), sgpr(13)));
+            body.push(v_add_nc_u32(6, imm_u(1), 5));
+            body.push(v_mov_b32(7, sgpr(14)));
+            body.push(v_cmp_lt_u32(sgpr(13), 7));
+            body.push(v_cndmask_b32(10, vgpr(5), 6));
+            // v11: the vector form of each thread's own factors.
+            body.extend_from_slice(&v_mul_hi_i32(11, vgpr(1), vgpr(2)));
+            let inputs: Vec<[u32; 4]> = (0..lanes)
+                .map(|i| [a.wrapping_mul(2 * i + 1), b.rotate_left(i), 0, 0])
+                .collect();
+            let case = OracleCase {
+                name: "upper_half_of_a_shared_product",
+                wave64: lanes == 64,
+                lanes,
+                output_dwords: 4,
+                uniforms: [a, b, c, 0],
+                lane_inputs: inputs.clone(),
+                body,
+            };
+            let report = run_differential(&case)
+                .unwrap_or_else(|e| panic!("lanes {lanes} factors {set:x?}: {e}"));
+            assert!(report.gpu_executed || report.is_warp);
+            // Once more without the reference interpreter's own arithmetic.
+            let high = (u128::from(a) * u128::from(b) >> 32) as u32;
+            let signed = |a: u32, b: u32| (i128::from(a as i32) * i128::from(b as i32) >> 32) as u32;
+            let one = |on: bool, x: u32| if on { x.wrapping_add(1) } else { x };
+            for (i, out) in report.outputs.iter().enumerate() {
+                let [x, y, ..] = inputs[i];
+                let expected =
+                    [one(b <= c, high), one(b <= c, signed(a, b)), one(b < c, high), signed(x, y)];
+                assert_eq!(*out, expected, "thread {i}, factors {set:x?}");
+            }
+        }
     }
 }

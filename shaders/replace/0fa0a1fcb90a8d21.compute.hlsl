@@ -82,6 +82,7 @@
 //   and site 3's nearest front t depend on that order as the console's own do.
 
 #include "view_heap_layout.hlsli"
+#include "high_product.hlsli"
 
 static uint _766;
 static bool _20098;
@@ -259,7 +260,7 @@ void comp_main()
     precise float _367 = 1.0f / float(_364);
     precise float _369 = 4294966784.0f * _367;
     uint _375 = WaveReadLaneFirst(uint((_367 == 0.0f) ? 0.0f : _369));
-    uint _389 = uint((uint64_t(_154) * uint64_t(_375 + uint((uint64_t(_375) * uint64_t((-_364) * _375)) >> 32ull))) >> 32ull);
+    uint _389 = high_product(_154, _375 + high_product(_375, (-_364) * _375));
     uint _392 = _154 - (_389 * _364);
     bool _393 = _364 <= _392;
     uint _394 = _393 ? (_389 + 1u) : _389;

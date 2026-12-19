@@ -14,6 +14,7 @@
 // The rest is the translation as it came: every name is a number of the decompile.
 
 #include "view_heap_layout.hlsli"
+#include "high_product.hlsli"
 
 static int _6435;
 static bool _6441;
@@ -2099,7 +2100,7 @@ void comp_main()
         float _5722 = float(_191);
         precise float _5724 = _5722 * _5711;
         uint _5729 = asuint(((_5722 == 0.0f) || (_5711 == 0.0f)) ? 0.0f : _5724);
-        uint _5735 = _5721 + uint((uint64_t(_5721) * uint64_t((-_5704) * _5721)) >> 32ull);
+        uint _5735 = _5721 + high_product(_5721, (-_5704) * _5721);
         uint _5739 = (4u & (~(_5272 << 2u))) + 4u;
         bool _5740 = _191 < 256u;
         uint _5799;
@@ -2112,7 +2113,7 @@ void comp_main()
         else
         {
             uint _5741 = _191 + 4294967040u;
-            uint _5747 = uint((uint64_t(_5741) * uint64_t(_5735)) >> 32ull);
+            uint _5747 = high_product(_5741, _5735);
             uint _5750 = _5741 - (_5747 * _5704);
             bool _5751 = _5704 <= _5750;
             uint _5752 = _5751 ? (_5747 + 1u) : _5747;
@@ -2146,7 +2147,7 @@ void comp_main()
         uint _5809 = min(asuint(asfloat(_47.Load<uint>((_104 >> 2u) * 4 + 0))), NULL_SLOT);
         float _5814 = asfloat(heap_srv_raw(_5809).Load<uint>(shifted(_5809, (_361 >> 2u) * 4 + 0)));
         uint _5820 = _5801 << 3u;
-        uint _5827 = uint((uint64_t(_5803) * uint64_t(_5735)) >> 32ull);
+        uint _5827 = high_product(_5803, _5735);
         uint _5828 = 1u + _5801;
         uint _5841 = (_94 + _5820) << 1u;
         uint _5845 = _5841 + 2052u;

@@ -12,7 +12,8 @@
 //! # Harness ABI
 //! - `s0..s3`: 4 uniform root-constant dwords (`OracleCase::uniforms`)
 //! - `s4`: descriptor table pointer; slot 0 is a 4 KiB read/write raw buffer
-//!   loaded into `s[8:11]`
+//!   loaded into `s[8:11]`; the constant buffer of [`LOAD_SHARED`] holds
+//!   `OracleCase::uniforms` again, for a program that reads what the group shares
 //! - `v0`: lane index in group (`0..lanes`); saved in `v23` by the prologue
 //! - `v1..v4`: per-lane input dwords (`OracleCase::lane_inputs[lane]`), loaded
 //!   from bytes `lane * 16 .. lane * 16 + 16`
@@ -111,6 +112,41 @@ pub const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
     ]
 }
 
+/// Byte offset in the table of `s4` of the constant buffer that repeats the uniforms.
+pub const SHARED_VIEW: i32 = 0x20;
+
+/// Loads that constant buffer's descriptor into `s[20:23]`. A body that holds these words
+/// gets the view listed among the program's resources.
+pub const LOAD_SHARED: [u32; 2] = [s_load_dwordx4(20, 4)[0], 125 << 25 | SHARED_VIEW as u32];
+
+/// SMEM `s_buffer_load_dword s[dst], s[20:23], offset`.
+pub const fn s_buffer_load_shared(dst: u8, offset: u8) -> [u32; 2] {
+    [
+        (0x3D << 26) | (0x08 << 18) | ((dst as u32 & 0x7F) << 6) | 20 >> 1,
+        125 << 25 | offset as u32,
+    ]
+}
+
+pub const fn s_add_u32(sdst: u8, ssrc0: u8, ssrc1: u8) -> u32 {
+    sop2(0x00, sdst, ssrc0, ssrc1)
+}
+
+pub const fn s_cselect_b32(sdst: u8, ssrc0: u8, ssrc1: u8) -> u32 {
+    sop2(0x0A, sdst, ssrc0, ssrc1)
+}
+
+pub const fn s_mul_hi_u32(sdst: u8, ssrc0: u8, ssrc1: u8) -> u32 {
+    sop2(0x35, sdst, ssrc0, ssrc1)
+}
+
+pub const fn s_mul_hi_i32(sdst: u8, ssrc0: u8, ssrc1: u8) -> u32 {
+    sop2(0x36, sdst, ssrc0, ssrc1)
+}
+
+pub const fn s_cmp_le_u32(ssrc0: u8, ssrc1: u8) -> u32 {
+    sopc(0x0B, ssrc0, ssrc1)
+}
+
 // --- Vector encodings ---
 
 pub const fn vop1(op: u8, vdst: u8, src0: u16) -> u32 {
@@ -207,6 +243,14 @@ pub const fn v_cmp_gt_u32(src0: u16, vsrc1: u8) -> u32 {
     vopc(0xC4, src0, vsrc1)
 }
 
+pub const fn v_mul_hi_u32(vdst: u8, src0: u16, src1: u16) -> [u32; 2] {
+    vop3a(0x16A, vdst, src0, src1, 0)
+}
+
+pub const fn v_mul_hi_i32(vdst: u8, src0: u16, src1: u16) -> [u32; 2] {
+    vop3a(0x16C, vdst, src0, src1, 0)
+}
+
 pub const fn v_mbcnt_lo_u32_b32(vdst: u8, src0: u16, src1: u16) -> [u32; 2] {
     vop3a(0x365, vdst, src0, src1, 0)
 }
@@ -299,6 +343,25 @@ pub fn assemble_compute_program(
     }
     words.push(S_ENDPGM);
 
+    let buffer = UsedResource {
+        kind: ResourceType::Uav,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 4,
+        slot: 1,
+    };
+    let mut used = vec![buffer];
+    if body.windows(2).any(|w| w == LOAD_SHARED) {
+        used.push(UsedResource {
+            kind: ResourceType::Cbv,
+            table_offset_dwords: SHARED_VIEW as u32 / 4,
+            ..buffer
+        });
+    }
+
     NativeProgram {
         stage: HwStage::Cs,
         wave64,
@@ -321,16 +384,7 @@ pub fn assemble_compute_program(
                 slot: 1,
             },
         ],
-        used: vec![UsedResource {
-            kind: ResourceType::Uav,
-            root: RootType::Table,
-            table_offset_dwords: 0,
-            lower_bound: 0,
-            stride: 0,
-            dwords: 4,
-            user_data: 4,
-            slot: 1,
-        }],
+        used,
         io: StageIo::Cs(ComputeIo {
             rsrc2: 5 << 1, // 5 user SGPRs (s0..s4), thread_id_vgprs = 1 (v0)
             threads: [lanes, 1, 1],

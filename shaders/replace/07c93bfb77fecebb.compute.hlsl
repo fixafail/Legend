@@ -22,6 +22,7 @@
 // walk counts the wave's passes) and a heap slot past
 // the title's area, which is not traced.
 #include "view_heap_layout.hlsli"
+#include "high_product.hlsli"
 #include "shadow_atlas_layout.hlsli"
 
 static uint _15973;
@@ -3744,7 +3745,7 @@ void comp_main(uint group_index)
                 precise float _13961 = 1.0f - _13955;
                 precise float _13963 = 4294966784.0f * _13960;
                 uint _13968 = WaveReadLaneFirst(uint((_13960 == 0.0f) ? 0.0f : _13963));
-                uint _13980 = uint((uint64_t(_13932) * uint64_t(_13968 + uint((uint64_t(_13968) * uint64_t((~_142) * _13968)) >> 32ull))) >> 32ull);
+                uint _13980 = high_product(_13932, _13968 + high_product(_13968, (~_142) * _13968));
                 uint _13993 = _13932 - (_13980 * _13937);
                 uint _13994 = asuint(asfloat(heap_srv_raw(_13948).Load<uint>(shifted(_13948, (_13872 >> 2u) * 4 + 0)))) + _13932;
                 uint _13995 = asuint(asfloat(heap_srv_raw(_13948).Load<uint>(shifted(_13948, (_13879 >> 2u) * 4 + 0)))) + _13933;
@@ -3808,7 +3809,7 @@ void comp_main(uint group_index)
                         precise float _14170 = 1.0f / float(_14167);
                         precise float _14171 = 4294966784.0f * _14170;
                         uint _14175 = WaveReadLaneFirst(uint((_14170 == 0.0f) ? 0.0f : _14171));
-                        uint _14187 = uint((uint64_t(_14142) * uint64_t(_14175 + uint((uint64_t(_14175) * uint64_t((-_14167) * _14175)) >> 32ull))) >> 32ull);
+                        uint _14187 = high_product(_14142, _14175 + high_product(_14175, (-_14167) * _14175));
                         uint _14190 = _14142 - (_14187 * _14167);
                         bool _14191 = _14167 <= _14190;
                         uint _14192 = _14191 ? (1u + _14187) : _14187;
@@ -4148,7 +4149,7 @@ void comp_main(uint group_index)
             precise float _15206 = 1.0f / float(_15199);
             precise float _15207 = 4294966784.0f * _15206;
             uint _15211 = WaveReadLaneFirst(uint((_15206 == 0.0f) ? 0.0f : _15207));
-            uint _15223 = uint((uint64_t(_15168) * uint64_t(_15211 + uint((uint64_t(_15211) * uint64_t((-_15199) * _15211)) >> 32ull))) >> 32ull);
+            uint _15223 = high_product(_15168, _15211 + high_product(_15211, (-_15199) * _15211));
             uint _15226 = _15168 - (_15223 * _15199);
             bool _15227 = _15199 <= _15226;
             uint _15231 = WaveReadLaneFirst(_15227 ? (1u + _15223) : _15223);

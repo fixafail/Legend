@@ -107,6 +107,7 @@
 // Names are the decompile's; what the title calls the values is not known.
 
 #include "view_heap_layout.hlsli"
+#include "high_product.hlsli"
 
 static uint _235;
 
@@ -760,8 +761,8 @@ void comp_main()
     float _402 = _399.y;
     uint _403 = asuint(_402);
     uint _404 = _397 << 1u;
-    uint _418 = uint((2863311531ull * uint64_t(_397)) >> 32ull) >> 1u;
-    uint _419 = uint((2863311531ull * uint64_t(_396)) >> 32ull) >> 1u;
+    uint _418 = high_product(2863311531u, _397) >> 1u;
+    uint _419 = high_product(2863311531u, _396) >> 1u;
     uint _421 = (_418 << 1u) + _418;
     uint _423 = (_419 << 1u) + _419;
     uint _424 = 1u + _421;

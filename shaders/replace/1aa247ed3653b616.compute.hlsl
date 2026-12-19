@@ -38,6 +38,7 @@
 // views' shifts (t253), as the translation.
 
 #include "view_heap_layout.hlsli"
+#include "high_product.hlsli"
 
 #define P precise
 
@@ -114,7 +115,7 @@ float med3(float a, float b, float c)
     return r;
 }
 
-uint mulhi_u32(uint a, uint b) { return uint((uint64_t(a) * uint64_t(b)) >> 32u); }
+uint mulhi_u32(uint a, uint b) { return high_product(a, b); }
 
 // The console's unsigned division sequence (0x178-0x224: v_rcp_iflag_f32 of the divisor, two corrections).
 uint udiv_c(uint n, uint d)

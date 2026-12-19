@@ -96,3 +96,26 @@ fn view_heap_layout_can_come_from_a_shared_header() {
         &mut read
     ));
 }
+
+/// A product's upper half comes from `high_product` (`high_product.hlsli`, which says why):
+/// no replacement multiplies in 64 bits.
+#[test]
+fn no_replacement_multiplies_in_64_bits() {
+    let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    let mut helped = 0;
+    for entry in std::fs::read_dir(&sources).expect("replacement sources") {
+        let path = entry.expect("a listed source").path();
+        if !path.extension().is_some_and(|e| e == "hlsl" || e == "hlsli") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("a readable source");
+        helped += usize::from(text.contains("#include \"high_product.hlsli\""));
+        for (number, line) in text.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or_default();
+            let literal = code.match_indices("ull").any(|(at, _)| code[..at].ends_with(|c: char| c.is_ascii_digit()));
+            let wide = code.contains("int64_t") || literal;
+            assert!(!(wide && code.contains(" * ")), "{}:{}: {line}", path.display(), number + 1);
+        }
+    }
+    assert_eq!(helped, 45, "programs that use high_product");
+}
