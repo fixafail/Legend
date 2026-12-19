@@ -1005,13 +1005,14 @@ mod copy {
         let (card, _) = card.as_ref()?;
         // SAFETY: an open list and two live buffers of at least `bytes`, kept by the caller until
         // the list has run. A buffer is in the common state where a list begins, and a copy may
-        // write it there; from the barrier on the pixel shader may read it.
+        // write it there; from the barrier on shaders may read it, all of them: the pass's root
+        // signature shows the picture to every stage.
         unsafe {
             list.CopyBufferRegion(card, 0, from, 0, bytes);
             list.ResourceBarrier(&[crate::host::transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
             )]);
         }
         Some(card.clone())
