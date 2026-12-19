@@ -340,6 +340,16 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     (side(width), side(height))
 }
 
+/// One side of the render size the title's own upscaler asks for (two thirds of the output's,
+/// cut off), on the title's grid ([`GRID`]): the next line at or above it, never past the
+/// output's, never below what the title asked. 3840x2160 and 1920x1080 give multiples of the grid
+/// as they are; 2560 gives 1706, whose last 10 columns have no place in the water's mask of a
+/// sixteenth of the size: at GI Ultra coloured points flicker there at the right edge.
+pub fn own_side(asked: i32, output: i32) -> i32 {
+    let up = asked.saturating_add(GRID - 1) / GRID * GRID;
+    up.min(output).max(asked)
+}
+
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
 const FFX_OK: u32 = 0;
 const FFX_ERROR: u32 = 1;
@@ -2021,6 +2031,29 @@ mod tests {
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
+
+    /// The title's own render size (its two thirds as a float, cut off), put on the grid: whole
+    /// tiles at every output, so the sixteenth that its water keeps is as wide as the tiles
+    /// counted over the half; never less than the title asks and never past the output.
+    #[test]
+    fn the_titles_own_render_size_is_whole_tiles() {
+        use super::{GRID, own_side};
+        let asked = |output: i32| (output as f32 * f32::from_bits(0x3F2A_AAAB)) as i32;
+        assert_eq!((asked(2560), own_side(asked(2560), 2560)), (1706, 1712));
+        assert_eq!((asked(3440), own_side(asked(3440), 3440)), (2293, 2304));
+        // The consoles' own outputs and 1080p stay what the title makes of them.
+        for (output, side) in [(3840, 2560), (2160, 1440), (1440, 960), (1920, 1280), (1080, 720)] {
+            assert_eq!((asked(output), own_side(asked(output), output)), (side, side));
+        }
+        for output in 640..=7680 {
+            let (a, side) = (asked(output), own_side(asked(output), output));
+            assert!(side >= a && side < a + GRID && side <= output, "{output}: {a} to {side}");
+            assert_eq!(side % GRID, 0, "{output}");
+            assert_eq!(side >> 4, ((side >> 1) + 7) >> 3, "{output}: the mask and the tiles");
+            // The largest size is the same two thirds, or on a Series S the output.
+            assert!(own_side(output, output) == output);
+        }
+    }
 
     #[test]
     fn negate_jitter_flag_trims_environment_whitespace() {

@@ -496,6 +496,10 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     use larp_hle::dlss;
     const DLL: &str = "amd_fidelityfx_loader_xbox";
     let mode = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
+    if let Some(mode) = mode {
+        // Also with DLSS or FSR: the settings can turn them off while the title runs.
+        crate::hooks::own_sizes_on_grid(image.base(), &mode);
+    }
     if !dlss::wanted() {
         if let Some(mode) = mode {
             crate::hooks::upscaler_mode_pick_only(image.base(), &mode);

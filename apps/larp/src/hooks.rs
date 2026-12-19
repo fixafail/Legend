@@ -2354,6 +2354,57 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
     h
 }
 
+/// The render size and the largest one of the title's own upscaler, as they were.
+static OWN_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
+static OWN_MAX_SIZE: AtomicUsize = AtomicUsize::new(0);
+
+/// A size function of the title's upscaler: the object, the two results, the output size.
+type SizeOf = extern "system" fn(usize, *mut i32, *mut i32, i32, i32);
+
+/// The title's size function kept in `original`, then its two results on the title's grid
+/// (`larp_gpu::dlss` `own_side`).
+fn own_size_on_grid(original: &AtomicUsize, own: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) {
+    // SAFETY: what the detour stored before this could be reached: the function as it was.
+    let original: SizeOf = unsafe { std::mem::transmute(original.load(Ordering::Acquire)) };
+    original(own, width, height, out_width, out_height);
+    // SAFETY: the two results the title's function has just written.
+    unsafe {
+        width.write(larp_hle::dlss::own_side(width.read(), out_width));
+        height.write(larp_hle::dlss::own_side(height.read(), out_height));
+    }
+}
+
+/// In place of the title's own upscaler's render size.
+extern "system" fn own_render_size(own: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) {
+    own_size_on_grid(&OWN_RENDER_SIZE, own, width, height, out_width, out_height);
+}
+
+/// In place of its largest render size.
+extern "system" fn own_max_size(own: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) {
+    own_size_on_grid(&OWN_MAX_SIZE, own, width, height, out_width, out_height);
+}
+
+/// Detours the two sizes of the title's own upscaler in the image at `base`, so that it renders
+/// on the title's grid as the path DLSS or FSR answers does. The largest first: a render size
+/// above it would not fit the targets made for it, so without it the render size stays the
+/// title's. Call before the title runs.
+pub fn own_sizes_on_grid(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool {
+    let sizes = [
+        ("largest", &mode.own_max_size, own_max_size as SizeOf, &OWN_MAX_SIZE),
+        ("render", &mode.own_render_size, own_render_size as SizeOf, &OWN_RENDER_SIZE),
+    ];
+    for (name, f, hook, original) in sizes {
+        // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+        // code runs yet; the displaced instruction is whole and not branched into.
+        if let Err(e) = unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook as usize, original) } {
+            tracing::warn!("upscaler: the title's own {name} size at title+{:#x} not placed: {e}; its render size stays", f.rva);
+            return false;
+        }
+    }
+    tracing::debug!("hook: the title's own upscaler renders on the grid of 16 pixels");
+    true
+}
+
 /// Detours only `frame_upscaler_pick_mode` in the image at `base` so that
 /// Series S falls back from FidelityFX (7) to the title's own TAA2 (6)
 /// when no PC upscaler is active (`LARP_UPSCALER=off` or none ready).
@@ -3433,6 +3484,27 @@ mod tests {
 
         let already_silent = AtomicBool::new(true);
         assert!(!should_report_audio_change(&already_silent, false, true));
+    }
+
+    /// Both sizes of the title's own upscaler come out on the grid, so the largest is never below
+    /// the render size; what the title computes is done first and once.
+    #[test]
+    fn the_titles_own_sizes_go_on_the_grid() {
+        use std::sync::atomic::AtomicUsize;
+        extern "system" fn two_thirds(own: usize, w: *mut i32, h: *mut i32, out_w: i32, out_h: i32) {
+            assert_eq!(own, 7);
+            // SAFETY: the test's own locals.
+            unsafe {
+                w.write((out_w as f32 * 0.666_666_7) as i32);
+                h.write((out_h as f32 * 0.666_666_7) as i32);
+            }
+        }
+        let original = AtomicUsize::new(two_thirds as super::SizeOf as usize);
+        for (out, want) in [((2560, 1440), (1712, 960)), ((3440, 1440), (2304, 960)), ((3840, 2160), (2560, 1440)), ((1600, 900), (1072, 608))] {
+            let (mut w, mut h) = (0, 0);
+            super::own_size_on_grid(&original, 7, &mut w, &mut h, out.0, out.1);
+            assert_eq!((w, h), want);
+        }
     }
 
     #[test]
