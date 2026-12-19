@@ -58,6 +58,7 @@ The tab changes the game's own picture before its HUD is drawn, at once and with
 - **Your own looks:** put a `.cube` file into `luts`, or pick one from any folder with **Other .cube file...** at the end of the list. Three-dimensional tables (`LUT_3D_SIZE` 2 to 129) made for a Rec.709 picture with gamma 2.4 are read, with or without a `DOMAIN_MIN` / `DOMAIN_MAX`. One-dimensional tables and tables for log footage are not for this.
 - **LUT strength:** 0 to 100 percent. Picking a look sets it to 100 if it was 0, picking **Off** sets it back to 0. On an ordinary screen a look is the same with any **Gamma** of the game's display settings.
 - **Contrast**, **Shadows**, **Midtones** and **Highlights** together can ask for more than a picture holds (a bright sky darker than the clouds in front of it). Shadows, midtones and highlights then act as far as brighter stays brighter.
+- **Weather and place look**, **Film grain** and **Vignette** act only where the game has such an effect of its own. In the open world it mostly has none, then nothing changes.
 - **Save look** / **Load look** keep everything of the tab in a small file in the folder `looks` beside `settings.ini`, or in any other folder.
 - With an HDR10 screen a look works on the part of the picture an ordinary screen could show; brighter light keeps its brightness.
 

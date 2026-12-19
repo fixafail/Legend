@@ -39,6 +39,7 @@ Legend is designed and tested for both **8 GB VRAM / 16 GB RAM** systems (Series
 - **Tear-Free presentation out of the box** (with an explicit **Allow Tearing (Low Latency · VRR)** toggle for G-SYNC / FreeSync users; Frame Generation launches automatically preserve tearing as required).
 - **Upscaling & Display Controls:** Supports DLSS, FSR, DittoSR, Frame Generation (including **3x / 4x DLSS Multi-Frame Generation** on RTX 50 Blackwell GPUs with >8 GB VRAM), NVIDIA Reflex, **HDR10 (+ Paper White nits)**, **Skip Game Intro**, optional **Disable Depth of Field**, and native **21:9 / 32:9 Ultrawide**.
 - **Built-in `Legend` telemetry HUD (`F9`):** Track live FPS, 1% and 0.1% lows, the frametime graph and VRAM pools. `F9` steps through a one-line capsule, a compact column and the full dashboard. The compact panel and the dashboard also show `drops / misses`, the running totals of dropped work and shader cache misses.
+- **Color & LUT tab (`F10`):** exposure, contrast, shadows, highlights, temperature, tint and more, ten included looks and your own `.cube` files, all live, all resting at the game's original picture.
 
 ### 5. Safe Savegame Migration & Foreign `settings.ini` Guard
 - **Built-in Importer (`SYSTEM & CACHE` tab):** Safely migrate your savegames, `settings.ini`, and `controls.ini` from another installation with a file-by-file preview.
@@ -115,6 +116,14 @@ To keep upstream fixes from `larpcity/larp` cleanly cherry-pickable with minimal
 | **GPU Backend** | Direct3D 12 (`crates/larp-gpu`) + Agility SDK 1.620.2 + `D3D12MA` |
 | **Upscaling & Display** | DLSS, FSR, DittoSR, Frame Generation (Streamline / MVFG / FSR), Reflex, HDR10, Ultrawide |
 | **Input & Audio** | Raw Input Mouse & Keyboard, native DualSense / DualShock 4 HID (USB & BT) + haptics, XMA2 & Opus audio |
+
+### `v0.4.0` — A New HUD, Your Own Colors & a Faster, Truer Picture
+`Cache: FULL` — shaders and pipelines are rebuilt once on the first start after the update. All figures: RTX 4080, i9-12900K, unless another card is named.
+- **New look for `F9` and `F10` (`crates/larp-gpu`, `crates/larp-hle`):** the performance panel comes as one line, a compact column or a full dashboard. The menu has tabs, preview texts and a pill that says when a change acts; `M` switches back to the classic text panel. **Exit game** is the last row of the first page.
+- **Color & LUT (`F10`):** exposure, brightness, contrast, shadows, midtones, highlights, saturation, temperature, tint, sharpening and effect switches act on the game's own picture before its HUD is drawn. Ten CC0 looks come along in `luts`; own `.cube` files can be picked from any folder. Looks can be saved and loaded. Every control rests at **0**, the game's original picture.
+- **Picture fixes (`crates/larp-shader`, `crates/larp-gpu`, `shaders/replace`):** white patches of light on some NVIDIA cards are gone (confirmed on an RTX 3060 Ti), GI Ultra's light probes stand where they belong (`2,370 → 0` outside of their cell), lighting work over D3D12's 65,535-group limit is split, thin red edges on night water are gone on 8 GB cards, and dozens of further corrections bring the shader translation closer to the RDNA 2 hardware.
+- **Performance (`crates/larp-gpu`, `crates/larp-formats`, `crates/larp-hle`):** about **+6 % FPS** over `v0.3.3` on the 1440p city route, 350 to 700 MB less RAM in use. Buffer uploads leave out pages the card already has, textures and game data are unpacked with AVX2 and libdeflate.
+- **Launcher (`apps/legend-launcher`):** five presets with clear names (**Legend Series X Pro, Series X, Series S, Boost, Max FPS**), a verified NVIDIA heap check before every start, the right state of Windows' hardware scheduling, and a C64 intro in step with the monitor's refresh.
 
 ### `v0.3.3` — Fidelity first.
 - **Vehicle & depth-edge dark shadow tile fix (`G20`, `shaders/replace/2620618869072a85.compute.hlsl`, `crates/larp-gpu`):**
