@@ -549,7 +549,7 @@ pub(super) fn news(s: &mut State) -> bool {
 
 /// Whether the keyboard writes a name.
 pub(super) fn typing(s: &State) -> bool {
-    s.menu.look.browser.as_ref().is_some_and(|b| b.typing)
+    !broken() && s.menu.look.browser.as_ref().is_some_and(|b| b.typing)
 }
 
 /// The keys down now, for a name being written, or `pad`: one of its buttons that ends it.
@@ -560,7 +560,7 @@ pub(super) fn type_into(s: &mut State, keys: &[u8], pad: bool) -> bool {
             b.named();
             true
         }
-        Some(b) if b.typing => b.keys(keys),
+        Some(b) if b.typing && !broken() => b.keys(keys),
         _ => false,
     }
 }

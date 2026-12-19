@@ -35,8 +35,8 @@ struct Wanted {
 static WANTED: Mutex<Wanted> = Mutex::new(Wanted { view: None, output: None, number: 0, running: false });
 static CHANGED: Condvar = Condvar::new();
 
-/// The thread ended in the middle of a picture: the classic panel is shown from then on, so that
-/// the menu never takes the input without being seen.
+/// The menu cannot be painted here, or the thread ended in the middle of a picture: the classic
+/// panel is shown from then on and has the keys, so that none go to a menu nobody sees.
 static BROKE: AtomicBool = AtomicBool::new(false);
 
 /// Says so if the thread unwinds.
@@ -65,12 +65,14 @@ fn lock() -> MutexGuard<'static, Wanted> {
 pub(super) fn show(view: View) -> bool {
     static READY: OnceLock<bool> = OnceLock::new();
     if broken() || !*READY.get_or_init(|| std::thread::spawn(canvas::ready).join().unwrap_or(false)) {
+        BROKE.store(true, Ordering::Release);
         return false;
     }
     let mut wanted = lock();
     if !wanted.running {
         if let Err(e) = std::thread::Builder::new().name("larp-menu-panel".into()).spawn(paint_loop) {
             tracing::warn!(error = %e, "settings menu: no thread to paint it");
+            BROKE.store(true, Ordering::Release);
             return false;
         }
         wanted.running = true;
