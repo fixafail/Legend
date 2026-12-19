@@ -2281,17 +2281,20 @@ impl<T> Picks<T> {
     }
 
     /// Updates `slot` to `now`, skipping all index/span mutations when nothing
-    /// changed.
-    fn update(&mut self, slot: u32, now: Option<Picked<T>>) {
+    /// changed. Gives back the host copy the slot read before, which may be
+    /// the last reference to it: the caller lets go of it where no recording
+    /// thread waits for that ([`crate::host::reap_last`]).
+    fn update(&mut self, slot: u32, now: Option<Picked<T>>) -> Option<std::sync::Arc<T>> {
         match (self.slots.get(&slot), now.as_ref()) {
-            (None, None) => return,
-            (Some(was), Some(next)) if was.same(next) => return,
+            (None, None) => return None,
+            (Some(was), Some(next)) if was.same(next) => return None,
             _ => {}
         }
-        self.take(slot);
+        let was = self.take(slot);
         if let Some(now) = now {
             self.put(slot, now);
         }
+        was?.copy.map(|(shadow, ..)| shadow)
     }
 
     /// Returns the cached snapshot of `(shadow, min_from, max_to)` for every
@@ -4642,6 +4645,8 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        // The copies slots read before and read no more.
+        let mut gone: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
         for (n, &index) in slots.iter().enumerate() {
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
@@ -4724,7 +4729,7 @@ impl State {
                     }
                 }
             }
-            picks.update(index, now);
+            gone.extend(picks.update(index, now));
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
@@ -4732,6 +4737,9 @@ impl State {
         // Refresh can defer work on the list. Let heap destruction acquire
         // HEAP_PICKS independently of that work.
         drop(kept);
+        // Where nothing else holds one any more, to free its memory is a
+        // call into the system for each, and this thread records the frame.
+        crate::host::reap_last(gone, |shadow| shadow.len as usize);
         // Memory that is not write-watched is copied whole by every refresh
         // (and must be refreshed every frame so streamed geometry is never
         // drawn from stale buffers). Each copy tracks its own monotonic
@@ -9594,6 +9602,23 @@ mod picks_tests {
             picks.update(slot, now);
             assert_eq!(snap_sorted(&mut picks), expected_from_slots(&picks));
         }
+    }
+
+    #[test]
+    fn an_update_gives_back_the_copy_the_slot_read_before() {
+        let mut picks = Picks::<u32>::default();
+        let reads = |copy: Arc<u32>| Some(Picked { copy: Some((copy, 10, 20)), watch: (10, 20), entry: None });
+        let (a, b) = (Arc::new(1), Arc::new(2));
+        assert!(picks.update(0, reads(a.clone())).is_none());
+        drop(picks.published_spans());
+        assert!(picks.update(0, reads(a.clone())).is_none(), "nothing changed");
+        let was = picks.update(0, reads(b)).unwrap();
+        assert!(Arc::ptr_eq(&was, &a));
+        drop(a);
+        // No index, span or snapshot holds it: what comes back is the last reference.
+        assert_eq!(Arc::into_inner(was), Some(1));
+        assert_eq!(Arc::into_inner(picks.update(0, None).unwrap()), Some(2));
+        assert!(picks.update(0, None).is_none());
     }
 
     #[test]

@@ -1758,6 +1758,24 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
     drop(object);
 }
 
+/// Lets go of references to release-only objects of `bytes` each: those
+/// nothing else holds any more are dropped by `larp-reaper` ([`reap_now`]),
+/// the others only lose a reference.
+pub(crate) fn reap_last<T: Send + Sync + 'static>(gone: Vec<std::sync::Arc<T>>, bytes: impl Fn(&T) -> usize) {
+    let (mut last, mut held) = (Vec::new(), 0usize);
+    for object in gone.into_iter().filter_map(std::sync::Arc::into_inner) {
+        let more = bytes(&object);
+        if !last.is_empty() && held.saturating_add(more) > REAPER_CHUNK_BYTES {
+            reap_now(std::mem::take(&mut held), std::mem::take(&mut last));
+        }
+        held = held.saturating_add(more);
+        last.push(object);
+    }
+    if !last.is_empty() {
+        reap_now(held, last);
+    }
+}
+
 /// Objects [`retire`] dropped at once (no submission was running) and
 /// kept until a running submission finished, since the start.
 static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -18881,6 +18899,29 @@ mod execute_own_retirement_tests {
             check_mid_registration_window(base, stage, retire);
             check_mid_registration_window(base + 10, stage, |item| retire_release(128, item));
         }
+    }
+
+    #[test]
+    fn reap_last_frees_on_another_thread_what_nothing_else_holds() {
+        struct Told(u32, std::sync::mpsc::Sender<(u32, std::thread::ThreadId)>);
+        impl Drop for Told {
+            fn drop(&mut self) {
+                let _ = self.1.send((self.0, std::thread::current().id()));
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let made: Vec<_> = (0..6).map(|n| Arc::new(Told(n, tx.clone()))).collect();
+        let held = Arc::clone(&made[2]);
+        // Each more than half a chunk: every object is a chunk of its own.
+        reap_last(made, |_| REAPER_CHUNK_BYTES / 2 + 1);
+        let mut dropped: Vec<_> = (0..5).map(|_| rx.recv_timeout(Duration::from_secs(20)).unwrap()).collect();
+        assert!(dropped.iter().all(|d| d.1 != std::thread::current().id()));
+        dropped.sort_unstable_by_key(|d| d.0);
+        assert_eq!(dropped.iter().map(|d| d.0).collect::<Vec<_>>(), [0, 1, 3, 4, 5]);
+        assert!(rx.try_recv().is_err(), "a copy something else holds was dropped");
+        drop(held);
+        assert_eq!(rx.recv().unwrap(), (2, std::thread::current().id()));
+        reap_last(Vec::<Arc<Told>>::new(), |_| 1);
     }
 
     #[test]
