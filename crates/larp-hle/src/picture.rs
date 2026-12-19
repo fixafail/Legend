@@ -228,14 +228,21 @@ const TONES_ON: usize = 100;
 /// middle grey is 0.18).
 const BORDERS: [f32; 3] = [0.05, 0.2, 2.0];
 
-/// Its white balance, 0x88 bytes: whether it is on, the temperature, the tint and the
-/// temperature that is neutral; the rest is a part of its own, left as it is.
+/// Its white balance, 0x88 bytes: whether it is on, then the part for the whole picture (a
+/// temperature, a tint, the temperature that is neutral and how much of both is measured
+/// anew from the picture), then the same three numbers for each of shadows, midtones and
+/// highlights, the borders between those, and whether that second part is on.
 type Balance = [u32; 34];
 const BALANCE_ON: usize = 2;
-const KELVIN: usize = 3;
-const TINT: usize = 4;
-const KELVIN_NEUTRAL: usize = 5;
+const WHOLE: usize = 3;
+const ZONES: [usize; 3] = [13, 16, 19];
+const ZONE_ENDS: usize = 22;
+const ZONES_ON: usize = 26;
 const NEUTRAL_KELVIN: f32 = 6500.0;
+/// What changes nothing, for the whole picture and for a zone.
+const NEUTRAL: [u32; 3] = [NEUTRAL_KELVIN.to_bits(), 0, NEUTRAL_KELVIN.to_bits()];
+/// The borders the title's block starts with.
+const ZONE_BORDERS: [f32; 4] = [0.25, 0.4, 0.6, 0.75];
 /// What the title itself lets the temperature be.
 const KELVINS: [f32; 2] = [2_500.0, 40_000.0];
 
@@ -388,6 +395,8 @@ fn grade_tones(tones: &mut Tones, of: impl Fn(Knob) -> i32) -> bool {
     true
 }
 
+/// Temperature and tint, put on all three zones alike: in the running game the title measures
+/// the numbers for the whole picture itself, and what stands there counts for nothing.
 fn grade_balance(balance: &mut Balance, of: impl Fn(Knob) -> i32) -> bool {
     let (warmer, tinted) = (kelvin(of(Knob::Temperature)), tint(of(Knob::Tint)));
     if warmer == 0.0 && tinted == 0.0 {
@@ -395,15 +404,21 @@ fn grade_balance(balance: &mut Balance, of: impl Fn(Knob) -> i32) -> bool {
     }
     if balance[BALANCE_ON] == 0 {
         balance[BALANCE_ON..].fill(0);
-        balance[KELVIN] = NEUTRAL_KELVIN.to_bits();
-        balance[KELVIN_NEUTRAL] = NEUTRAL_KELVIN.to_bits();
+        balance[WHOLE..][..3].copy_from_slice(&NEUTRAL);
         balance[BALANCE_ON] = 1;
     }
-    if warmer != 0.0 {
-        // (Within the title's own range, or where it is already outside of it.)
-        with(&mut balance[KELVIN], |v| (v + warmer).clamp(KELVINS[0].min(v), KELVINS[1].max(v)));
+    if balance[ZONES_ON] == 0 {
+        ZONES.iter().for_each(|&zone| balance[zone..][..3].copy_from_slice(&NEUTRAL));
+        balance[ZONE_ENDS..][..4].copy_from_slice(&ZONE_BORDERS.map(f32::to_bits));
+        balance[ZONES_ON] = 1;
     }
-    with(&mut balance[TINT], |v| v + tinted);
+    for zone in ZONES {
+        if warmer != 0.0 {
+            // (Within the title's own range, or where it is already outside of it.)
+            with(&mut balance[zone], |v| (v + warmer).clamp(KELVINS[0].min(v), KELVINS[1].max(v)));
+        }
+        with(&mut balance[zone + 1], |v| v + tinted);
+    }
     true
 }
 
@@ -792,25 +807,75 @@ mod tests {
         assert!(!turned_over(&t).is_empty());
     }
 
+    /// The block as it stands in the running game (read there by night at the bridge): the title
+    /// measures temperature and tint itself, with a weight of 1.
+    fn a_measured_balance() -> Balance {
+        let mut b: Balance = [0; 34];
+        let k = NEUTRAL_KELVIN;
+        for (at, v) in [(3, k), (5, 5707.0), (7, 1.0), (8, 1.0), (9, 2500.0), (10, 130_900.0), (11, 9227.0)] {
+            b[at] = f32::to_bits(v);
+        }
+        for (at, v) in [(13, k), (15, k), (16, k), (18, k), (19, k), (21, k), (22, 0.1498), (23, 0.25), (24, 0.6982), (25, 0.7983)] {
+            b[at] = f32::to_bits(v);
+        }
+        for (at, v) in [(27, 0.02931), (28, 0.6), (29, 0.3), (31, 0.3)] {
+            b[at] = f32::to_bits(v);
+        }
+        for on in [BALANCE_ON, 6, 30] {
+            b[on] = 1;
+        }
+        b
+    }
+
     #[test]
-    fn the_white_balance_is_put_on_top_of_the_titles() {
-        let warmer = |k| if k == Knob::Temperature { 100 } else { 0 };
-        let greener = |k| if k == Knob::Tint { -100 } else { 0 };
+    fn temperature_and_tint_go_where_the_title_measures_nothing() {
+        let of = |warmth: i32, tint: i32| {
+            move |k| match k {
+                Knob::Temperature => warmth,
+                Knob::Tint => tint,
+                _ => 0,
+            }
+        };
+        // With that block and a change of the whole picture's numbers (3 and 4) the title's shader
+        // gives the very same picture; with the zones at 9500 K grey gets 1.16 times the
+        // red and 0.73 times the blue, at 3500 K 0.46 and 2.26, with a tint of 0.5 1.32 and 1.34.
+        let own = a_measured_balance();
+        let mut b = own;
+        assert!(grade_balance(&mut b, of(100, -100)));
+        assert_eq!((b[..ZONES[0]].to_vec(), b[ZONES_ON + 1..].to_vec()), (own[..ZONES[0]].to_vec(), own[ZONES_ON + 1..].to_vec()));
+        for zone in ZONES {
+            assert_eq!([0, 1, 2].map(|i| f(b[zone + i])), [9500.0, -0.5, 6500.0]);
+        }
+        assert_eq!((b[ZONES_ON], ZONE_BORDERS.map(f32::to_bits).as_slice()), (1, &b[ZONE_ENDS..][..4]));
+
+        // Zones the title uses itself: on top of each, its borders and neutral temperatures as they are.
+        let mut own = own;
+        own[ZONES_ON] = 1;
+        for (zone, kelvin) in ZONES.into_iter().zip([4000.0f32, 5000.0, 9000.0]) {
+            own[zone..][..3].copy_from_slice(&[kelvin.to_bits(), 0.25f32.to_bits(), 7000.0f32.to_bits()]);
+        }
+        let mut b = own;
+        assert!(grade_balance(&mut b, of(50, 20)));
+        for (zone, kelvin) in ZONES.into_iter().zip([5500.0, 6500.0, 10_500.0]) {
+            assert_eq!([0, 1, 2].map(|i| f(b[zone + i])), [kelvin, 0.35, 7000.0]);
+        }
+        assert_eq!(b[ZONE_ENDS..], own[ZONE_ENDS..]);
+
+        // The title's own off: its whole-picture part is there, but changes nothing.
         let mut b: Balance = [9; 34];
         b[BALANCE_ON] = 0;
-        assert!(grade_balance(&mut b, warmer));
-        assert_eq!((b[BALANCE_ON], f(b[KELVIN]), f(b[TINT]), f(b[KELVIN_NEUTRAL])), (1, 9500.0, 0.0, 6500.0));
-        assert_eq!((b[0], b[1]), (9, 9), "what is before it stays");
-        assert!(b[6..].iter().all(|&v| v == 0));
-        let mut b: Balance = [1.5f32.to_bits(); 34];
-        b[KELVIN] = 4000.0f32.to_bits();
-        assert!(grade_balance(&mut b, greener));
-        assert_eq!((f(b[KELVIN]), f(b[TINT]), f(b[KELVIN_NEUTRAL])), (4000.0, 1.0, 1.5));
+        assert!(grade_balance(&mut b, of(-100, 0)));
+        assert_eq!((b[0], b[1], b[BALANCE_ON], b[ZONES_ON]), (9, 9, 1, 1), "what is before it stays");
+        assert_eq!(b[WHOLE..][..3], NEUTRAL);
+        assert!(b[6..ZONES[0]].iter().chain(&b[ZONES_ON + 1..]).all(|&v| v == 0));
+        assert!(ZONES.iter().all(|&zone| f(b[zone]) == 3500.0));
+
         // The title's own temperature stays with only the tint changed, and within its range.
-        for (own, steps, then) in [(20_000.0f32, 0, 20_000.0f32), (40_000.0, 100, 40_000.0), (2_500.0, -100, 2_500.0), (1_900.0, -1, 1_900.0), (5_000.0, -50, 3_500.0)] {
-            b[KELVIN] = own.to_bits();
-            assert!(grade_balance(&mut b, |k| if k == Knob::Temperature { steps } else { 1 }));
-            assert_eq!(f(b[KELVIN]), then, "{own} {steps}");
+        let mut b = own;
+        for (kelvin, steps, then) in [(20_000.0f32, 0, 20_000.0f32), (40_000.0, 100, 40_000.0), (2_500.0, -100, 2_500.0), (1_900.0, -1, 1_900.0), (5_000.0, -50, 3_500.0)] {
+            b[ZONES[1]] = kelvin.to_bits();
+            assert!(grade_balance(&mut b, of(steps, 1)));
+            assert_eq!(f(b[ZONES[1]]), then, "{kelvin} {steps}");
         }
     }
 
