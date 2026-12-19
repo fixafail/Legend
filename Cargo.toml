@@ -72,17 +72,24 @@ opt-level = 2
 [profile.release]
 debug = "line-tables-only"
 # Across crates: every title call enters `larp-hle` and crosses into
-# `larp-gpu`, and without this nothing is inlined over that line.
-lto = "thin"
+# `larp-gpu`, and without this nothing is inlined over that line. One
+# optimisation over all of it costs some minutes more than "thin" and gave
+# 1 % more frames in four of four measured pairs (city, 720p).
+lto = "fat"
+codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p larp --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+lto = "thin"
+codegen-units = 16
 
 # The profiling build: release code generation plus the `tracy` feature
 # (`cargo build --profile tracy -p larp --features tracy`), in its own
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"
+lto = "thin"
+codegen-units = 16
