@@ -552,8 +552,8 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
     use crate::settings as menu;
     // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
     // Q and E (the tabs of the new look), Space and F (back to the default:
-    // the row, the tab).
-    const KEYS: [(u8, u32); 15] = [
+    // the row, the tab), M (the other style).
+    const KEYS: [(u8, u32); 16] = [
         (0x79, menu::TOGGLE),
         (0x76, menu::FIRST_PERSON),
         (0x26, menu::UP),
@@ -569,6 +569,7 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
         (0x45, menu::NEXT_PAGE),
         (0x20, menu::RESET),
         (0x46, menu::RESET_ALL),
+        (0x4D, menu::STYLE),
     ];
     const BUTTONS: [(u32, u32); 10] = [
         (UP, menu::UP),

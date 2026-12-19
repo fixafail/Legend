@@ -1,6 +1,6 @@
 //! How the performance panels look, from the settings menu (live) or the
 //! start (`LARP_PANEL_*`, set by `larp run` from the menu's file): the corner
-//! the small and medium panels sit in, how dark the shade behind the panels
+//! the panels sit in, how dark the shade behind the panels
 //! is, and which of their parts show.
 
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
@@ -25,10 +25,11 @@ static OPACITY: AtomicU8 = AtomicU8::new(u8::MAX);
 /// The background's colour, an index into [`COLOURS`] (`u8::MAX` unread).
 static COLOUR: AtomicU8 = AtomicU8::new(u8::MAX);
 
-/// The background's colours by their keys in the menu's file, black first (the default); each at
-/// its corners (top left, top right, bottom left, bottom right): a little lighter at the top right.
+/// The background's colours by their keys in the menu's file, black first (the default: the
+/// launcher's obsidian); each at its corners (top left, top right, bottom left, bottom right): a
+/// little lighter at the top right.
 pub const COLOURS: [(&str, [[f32; 3]; 4]); 10] = [
-    ("black", [[12.0, 16.0, 34.0], [24.0, 31.0, 62.0], [8.0, 11.0, 24.0], [15.0, 20.0, 42.0]]),
+    ("black", [[11.0, 12.0, 20.0], [20.0, 23.0, 37.0], [11.0, 12.0, 20.0], [14.0, 16.0, 27.0]]),
     ("plum", [[90.0, 46.0, 99.0], [146.0, 77.0, 138.0], [69.0, 36.0, 86.0], [91.0, 37.0, 101.0]]),
     ("graphite", [[38.0, 40.0, 44.0], [62.0, 65.0, 70.0], [30.0, 32.0, 35.0], [44.0, 46.0, 50.0]]),
     ("navy", [[14.0, 24.0, 58.0], [32.0, 52.0, 104.0], [10.0, 18.0, 44.0], [18.0, 30.0, 70.0]]),
@@ -50,7 +51,6 @@ pub fn background() -> [[f32; 3]; 4] {
     }
     COLOURS[usize::from(i).min(COLOURS.len() - 1)].1
 }
-
 
 fn var(key: &str) -> Option<String> {
     std::env::var(format!("LARP_{}", key.to_ascii_uppercase())).ok().filter(|v| !v.trim().is_empty())
@@ -99,6 +99,12 @@ pub fn sides() -> (bool, bool) {
         CORNER.store(c, Ordering::Relaxed);
     }
     (c & 1 != 0, c & 2 != 0)
+}
+
+/// How solid the panels' ground is for the strength chosen: 0 none, 100 % solid, and at the
+/// default of 50 % glass that small letters read on with the scene still clear behind it.
+pub(crate) fn ground() -> f32 {
+    opacity().powf(0.55)
 }
 
 /// The shade's strength behind the panels, 0 to 1.

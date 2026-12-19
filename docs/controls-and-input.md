@@ -35,9 +35,9 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Phone / D-Pad** | `T` for phone, arrow keys for D-pad | D-Pad Up / Down / Left / Right |
 | **Map** | `M` or `V` | View |
 | **Pause** | `Esc` or `P` | Menu |
-| **Larp Settings Menu** | **`F10`** | `View` + `Menu` (`Create` + `Options` on PlayStation), or `LB` + `RB` + `View` |
+| **Legend Settings Menu** | **`F10`** | `View` + `Menu` (`Create` + `Options` on PlayStation), or `LB` + `RB` + `View` |
 | **First-person view** *(build 1.0.2.1)* | **`F7`** | — |
-| **Larp Performance Overlay** | **`F9`** | — |
+| **Legend Performance Overlay** *(one line, compact, dashboard, off)* | **`F9`** | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 
 ### Controls profiles
@@ -47,6 +47,9 @@ Use `profile = classic`, `profile = modern` or `profile = custom` in `controls.i
 
 ### Sharing `F10` settings (export / import)
 `F10` → Picture → **Export settings** writes every `F10` setting to `larp-settings-export.ini` beside `settings.ini` and shows it in Explorer; **Import settings** (same tab; `F10` → Display → Menu in the new look) reads such a file chosen in the Windows file dialog and applies it through the menu's own save. The file has `[larp-settings]` (`format`, `version = 1`), `[settings]` (the `settings.ini` options), `[menu]` (the menu's own options and start options) and `[controls]` (profile, mouse options, keyboard driving and, for a Custom profile, every binding). Unknown keys are ignored; invalid values are skipped, and the result line says how many were applied, skipped and ignored and whether some wait for the next start. Never exported or imported: folders and paths (`pipeline_cache_dir`, anything `*_dir` / path / DLL / device-like), and the memory budgets (`stream_budget`, `card_budget`), which depend on the machine. An option fixed by an environment variable or the command line is skipped.
+
+### The `F10` menu
+Arrow keys or D-pad pick a row and change its value, `Enter` / `A` opens its list, `Q` / `E` or `LB` / `RB` turn the tabs, `Space` / `X` sets a row back to its default and `F` / `Y` the whole tab. The pill at a row's right says when a change acts: **LIVE** at once, **RESTART** at the next start. `M` switches between this look and the classic text panel at any time.
 
 ### Vehicle Controls
 - **Keyboard driving** (on by default in Classic PC, configurable with `keyboard_driving` in `controls.ini`). At the wheel, `W` / `S` are gas / brake, `A` / `D` steer, `Space` is the handbrake, and `Shift` / `Ctrl` lean.

@@ -165,6 +165,16 @@ pub fn status() -> String {
     }
 }
 
+/// The mode the driver runs in now ([`Mode::Off`] where it refused, for the
+/// performance panel).
+pub(crate) fn running() -> Mode {
+    match GIVEN.load(Relaxed) {
+        _ if !ACTIVE.load(Relaxed) => Mode::Off,
+        given if given == Mode::Boost as u8 => Mode::Boost,
+        _ => Mode::On,
+    }
+}
+
 /// Whether Streamline generates frames now. Loaded alone does not count:
 /// the menu can turn frame generation off while the game runs.
 fn streamline_generates() -> bool {

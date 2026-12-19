@@ -125,14 +125,14 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "perf_overlay",
         store: Store::Menu,
-        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
+        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("compact", "look.perf.compact"), ("1", "look.perf.dashboard")],
         first: Some("LARP_PERF_OVERLAY"),
     },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
     Start {
         key: "panel_shown",
         store: Store::Menu,
-        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
+        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("compact", "look.perf.compact"), ("1", "look.perf.dashboard")],
         first: None,
     },
     Start {
@@ -363,7 +363,7 @@ fn match_first_value(o: &Start, raw: &str) -> Option<usize> {
             _ => None,
         },
         "perf_overlay" => match lower.as_str() {
-            "medium" | "on" | "true" | "yes" => find("1"),
+            "medium" | "full" | "dashboard" | "on" | "true" | "yes" => find("1"),
             "small" => find("mini"),
             "off" | "false" | "no" => find("0"),
             _ => None,
@@ -1011,6 +1011,8 @@ mod tests {
         assert_eq!(val("mfg_unlocker", "true"), Some("1"));
         assert_eq!(val("perf_overlay", "medium"), Some("1"));
         assert_eq!(val("perf_overlay", "small"), Some("mini"));
+        assert_eq!(val("perf_overlay", "compact"), Some("compact"));
+        assert_eq!(val("perf_overlay", "full"), Some("1"));
         assert_eq!(val("panel_scale", "120%"), Some("120"));
         assert_eq!(val("panel_corner", "top_right"), Some("top-right"));
         assert_eq!(val("sensitivity", "1.0"), Some("1"));

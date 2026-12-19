@@ -1,154 +1,99 @@
-//! The small performance panel: sleek Legend Workbench telemetry strip with live
-//! FPS LED, C64 Cyan / Amiga Amber accents, vertical dividers, and color-coded 1% lows.
+// The one-line panel; its first form was the Workbench's author's own, ported from their panels
+// for VIctory and Darner. Redrawn for Legend[FAC]: a glass capsule with a Vice Sunset edge.
+//! The small performance panel: one line. The edge at its left is the signature; the rest is the
+//! rate, the frame time, the 1 % low and whether anything was left out.
 
 use super::super::panels::{self, Part};
-use super::canvas::{Align, Canvas};
-use super::paint::{O_AMBER, O_BORDER, O_CYAN, O_DIVIDER, O_GREEN, O_LABEL, O_RED, O_WHITE, Snapshot};
+use super::canvas::{Align, Canvas, Face, width};
+use super::figures::Figures;
+use super::glass::{Along, CYAN, INPUT_BORDER, LED_ERR, LED_OK, Rgb, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY};
+use super::scale;
 
-/// The reference's height: layouts are drawn for a screen of this many pixels and scaled to the
-/// screen's own.
-const REF_H: f32 = 941.0;
+const HIGH: f32 = 25.0;
+/// The figures' size and their labels'.
+const FIGURE: f32 = 14.0;
+const LABEL: f32 = 10.0;
 
-/// Reference units to pixels for a screen `height` high.
-pub(super) fn scale(height: u32) -> f32 {
-    (height as f32 / REF_H).max(0.5)
+/// A piece of the line: a text, or a line between two groups.
+enum Piece {
+    Figure(String, Rgb),
+    Label(&'static str, Rgb),
+    Between,
+    Light(Rgb),
 }
 
-fn fps_led_color(fps: f64) -> [u8; 3] {
-    if fps >= 58.0 {
-        O_GREEN
-    } else if fps >= 30.0 {
-        O_AMBER
-    } else {
-        O_RED
-    }
-}
-
-fn low1_color(low1_fps: f64) -> [u8; 3] {
-    if low1_fps >= 55.0 {
-        O_GREEN
-    } else if low1_fps >= 30.0 {
-        O_AMBER
-    } else {
-        O_RED
-    }
-}
-
-/// The small panel: sleek Legend telemetry bar with live status LED, subtle dividers,
-/// and top Cyan -> Amber copperbar accent.
-pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
-    let k = scale(height) * panels::scale();
-    // Each entry: (text, weight, color, draw_divider_before).
-    let mut parts: Vec<(String, i32, [u8; 3], bool)> = vec![
-        (format!("{:.0}", s.fps), 600, O_WHITE, false),
-        ("FPS".into(), 400, O_CYAN, false),
-    ];
-    if s.generation.0 > 1 {
-        parts.push(("FG".into(), 400, O_LABEL, true));
-        parts.push((format!("{:.0}", s.screen_fps), 600, O_AMBER, false));
+fn pieces(f: &Figures) -> Vec<Piece> {
+    let rate = |fps: f32| if fps > 0.0 { format!("{fps:.0}") } else { "--".to_owned() };
+    let mut line = vec![Piece::Label("LEGEND", TEXT_MUTED), Piece::Between, Piece::Figure(rate(f.fps), TEXT_PRIMARY)];
+    match f.screen_fps {
+        Some(shown) => {
+            line.push(Piece::Label("->", TEXT_MUTED));
+            line.push(Piece::Figure(rate(shown), TEXT_PRIMARY));
+            line.push(Piece::Label("FG", CYAN));
+        }
+        None => line.push(Piece::Label("FPS", CYAN)),
     }
     if panels::shows(Part::SmallDetail) {
-        parts.push((format!("{:.1}", s.frame_ms), 600, O_WHITE, true));
-        parts.push(("ms".into(), 400, O_LABEL, false));
-        if s.counted {
-            parts.push(("1%".into(), 400, O_LABEL, true));
-            parts.push((format!("{:.0}", s.low1_fps), 600, low1_color(s.low1_fps), false));
+        if f.fps > 0.0 {
+            line.push(Piece::Between);
+            line.push(Piece::Figure(format!("{:.1}", f.frame_ms), TEXT_SECONDARY));
+            line.push(Piece::Label("ms", TEXT_MUTED));
+        }
+        if let Some(minute) = f.minute {
+            line.push(Piece::Between);
+            line.push(Piece::Label("1%", TEXT_MUTED));
+            line.push(Piece::Figure(rate(1000.0 / minute.low1), TEXT_SECONDARY));
         }
     }
-
-    let size = 12.5;
-    let pad_x = 9.0;
-    let top_accent = 1.5;
-    let box_h = 25.0;
-    let h = (box_h * k).ceil() as u32;
-    let mut c = Canvas::new((1200.0 * k).ceil() as u32, h);
-    c.k = k;
-
-    // Live status LED on the far left (green >= 58, amber >= 30, coral-red < 30).
-    let led_x = pad_x + 3.0;
-    let led_y = top_accent + (box_h - top_accent) * 0.5;
-    c.dot(led_x * k, led_y * k, 2.6 * k, fps_led_color(s.fps));
-
-    let mut x = pad_x + 11.0;
-    for (i, (t, weight, colour, divider)) in parts.iter().enumerate() {
-        if *divider {
-            x += 6.5;
-            c.vline(
-                x * k,
-                (top_accent + 5.5) * k,
-                (box_h - 5.5) * k,
-                O_DIVIDER,
-                0.65,
-            );
-            x += 7.0;
-        } else if i > 0 {
-            x += 3.8;
-        }
-
-        let (drawn, lift) = if *weight >= 600 {
-            (size * super::canvas::FIGURES, 1.0)
-        } else {
-            (size, 0.0)
-        };
-        let mid = top_accent + (box_h - top_accent) * 0.5 - lift;
-        x += c.text(
-            x * k,
-            (mid - drawn * 0.62) * k,
-            size * k,
-            *weight,
-            *colour,
-            1.0,
-            Align::Left,
-            t,
-        ) / k;
-    }
-
-    let w = (((x + pad_x) * k).ceil() as u32).min(c.w);
-    let mut out = Canvas::new(w, h);
-    out.k = k;
-    for row in 0..h {
-        let from = (row * c.w * 4) as usize;
-        let to = (row * w * 4) as usize;
-        out.px[to..to + (w * 4) as usize].copy_from_slice(&c.px[from..from + (w * 4) as usize]);
-    }
-    out
+    line.push(Piece::Between);
+    line.push(Piece::Light(if f.drops == 0 { LED_OK } else { LED_ERR }));
+    line.push(Piece::Figure(f.drops.to_string(), if f.drops == 0 { TEXT_SECONDARY } else { LED_ERR }));
+    line.push(Piece::Label("drops", TEXT_MUTED));
+    line
 }
 
-/// Paints the crisp 2px Amiga Copperbar top accent (C64 Cyan -> Amiga Amber) and subtle
-/// 1px steel bevel frame over the shaded telemetry bar.
-pub(super) fn decorate_frame(px: &mut [u8], w: u32, h: u32, scale_k: f32) {
-    if w < 4 || h < 4 {
-        return;
+pub(super) fn paint(f: &Figures, height: u32) -> Canvas {
+    let k = scale(height) * panels::scale();
+    let line = pieces(f);
+    // Where each piece starts, in reference units from the left.
+    let mut x = 11.0;
+    let places: Vec<f32> = line
+        .iter()
+        .enumerate()
+        .map(|(i, piece)| {
+            let at = x;
+            let own = match piece {
+                Piece::Figure(t, _) => width(FIGURE * k, Face::Regular, t) / k,
+                Piece::Label(t, _) => width(LABEL * k, Face::Regular, t) / k,
+                Piece::Between => 0.0,
+                Piece::Light(_) => 5.0,
+            };
+            let next_to_line = matches!(piece, Piece::Between) || matches!(line.get(i + 1), Some(Piece::Between));
+            x += own + if next_to_line { 7.0 } else { 3.5 };
+            at
+        })
+        .collect();
+    let mut c = Canvas::new(((x + 6.0) * k).ceil() as u32, (HIGH * k).ceil() as u32);
+    let (w, h) = (c.w as f32, c.h as f32);
+    c.glass(5.0 * k);
+    // The signature: a fine edge down the left, inside the rounded corners.
+    c.sunset([(2.0 * k).round(), 5.0 * k, (2.0 * k).max(2.0), h - 10.0 * k], k, Along::Down);
+    let base = HIGH * 0.5 * k + FIGURE * k * 0.35;
+    for (piece, at) in line.iter().zip(places) {
+        let x = at * k;
+        match piece {
+            Piece::Figure(t, color) => c.text(x, base, FIGURE * k, Face::Regular, *color, Align::Left, t),
+            Piece::Label(t, color) => c.text(x, base, LABEL * k, Face::Regular, *color, Align::Left, t),
+            Piece::Between => {
+                c.rect([x.round(), 7.0 * k, 1.0, h - 14.0 * k], 0.0, INPUT_BORDER, 0.9);
+                0.0
+            }
+            Piece::Light(color) => {
+                c.led(x + 2.5 * k, h * 0.5, 2.3 * k, *color);
+                0.0
+            }
+        };
     }
-    let top_bar_h = (1.5 * scale_k).round().clamp(1.0, 3.0) as u32;
-    let put_over = |buf: &mut [u8], x: u32, y: u32, [r, g, b]: [u8; 3], alpha: f32| {
-        let idx = ((y * w + x) * 4) as usize;
-        let keep = 1.0 - alpha;
-        buf[idx] = (f32::from(r) * alpha + f32::from(buf[idx]) * keep).round() as u8;
-        buf[idx + 1] = (f32::from(g) * alpha + f32::from(buf[idx + 1]) * keep).round() as u8;
-        buf[idx + 2] = (f32::from(b) * alpha + f32::from(buf[idx + 2]) * keep).round() as u8;
-        buf[idx + 3] = (255.0 * alpha + f32::from(buf[idx + 3]) * keep).round() as u8;
-    };
-
-    // Subtle 1px dark-steel frame on left, right, and bottom edges.
-    for x in 0..w {
-        put_over(px, x, h - 1, O_BORDER, 0.80);
-    }
-    for y in top_bar_h..h {
-        put_over(px, 0, y, O_BORDER, 0.72);
-        put_over(px, w - 1, y, O_BORDER, 0.72);
-    }
-
-    // Crisp horizontal Cyan -> Amber copperbar accent across the top edge.
-    let denom = (w - 1).max(1) as f32;
-    for y in 0..top_bar_h.min(h) {
-        let row_alpha = if y == 0 { 0.96 } else { 0.72 };
-        for x in 0..w {
-            let t = x as f32 / denom;
-            let r = (f32::from(O_CYAN[0]) + (f32::from(O_AMBER[0]) - f32::from(O_CYAN[0])) * t) as u8;
-            let g = (f32::from(O_CYAN[1]) + (f32::from(O_AMBER[1]) - f32::from(O_CYAN[1])) * t) as u8;
-            let b = (f32::from(O_CYAN[2]) + (f32::from(O_AMBER[2]) - f32::from(O_CYAN[2])) * t) as u8;
-            put_over(px, x, y, [r, g, b], row_alpha);
-        }
-    }
+    debug_assert!(w > 0.0);
+    c
 }

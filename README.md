@@ -38,7 +38,7 @@ Legend is designed and tested for both **8 GB VRAM / 16 GB RAM** systems (Series
 ### 4. Tear-Free by Default, Modern Display Features & Built-In HUD
 - **Tear-Free presentation out of the box** (with an explicit **Allow Tearing (Low Latency · VRR)** toggle for G-SYNC / FreeSync users; Frame Generation launches automatically preserve tearing as required).
 - **Upscaling & Display Controls:** Supports DLSS, FSR, DittoSR, Frame Generation (including **3x / 4x DLSS Multi-Frame Generation** on RTX 50 Blackwell GPUs with >8 GB VRAM), NVIDIA Reflex, **HDR10 (+ Paper White nits)**, **Skip Game Intro**, optional **Disable Depth of Field**, and native **21:9 / 32:9 Ultrawide**.
-- **Built-in `Legend` telemetry HUD (`F9`):** Track live FPS, 1% and 0.1% lows, the frametime graph and VRAM pools. The medium panel also shows `drops / misses`, the running totals of dropped work and shader cache misses.
+- **Built-in `Legend` telemetry HUD (`F9`):** Track live FPS, 1% and 0.1% lows, the frametime graph and VRAM pools. `F9` steps through a one-line capsule, a compact column and the full dashboard. The compact panel and the dashboard also show `drops / misses`, the running totals of dropped work and shader cache misses.
 
 ### 5. Safe Savegame Migration & Foreign `settings.ini` Guard
 - **Built-in Importer (`SYSTEM & CACHE` tab):** Safely migrate your savegames, `settings.ini`, and `controls.ini` from another installation with a file-by-file preview.

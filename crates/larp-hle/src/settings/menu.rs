@@ -30,6 +30,8 @@ pub const FIRST_PERSON: u32 = 0x200;
 pub const RESET: u32 = 0x400;
 /// Every option of the tab back to its default, asked first (Y on a pad, F).
 pub const RESET_ALL: u32 = 0x800;
+/// The other style: the new look or the classic panel (M).
+pub const STYLE: u32 = 0x1000;
 
 /// Whether the last press came from a pad (the new look shows its buttons).
 pub fn from_pad(pad: bool) {
@@ -209,9 +211,10 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     }
 }
 
-/// Whether the classic panel is shown: it is unless the menu file asks for the new look.
+/// Whether the classic panel is shown: only if the menu file asks for it (and where the new
+/// look cannot be painted, `show`).
 pub(super) fn classic(s: &State) -> bool {
-    value(s, "style").as_deref() != Some("new")
+    value(s, "style").as_deref() == Some("classic")
 }
 
 /// The console chosen for the next start (true: Series S).
@@ -229,9 +232,9 @@ pub(super) fn console_fixed() -> bool {
 }
 
 /// The see-through choices of the new look's background, in percent.
-pub(super) const SEES: [u8; 9] = [0, 10, 20, 30, 40, 50, 60, 70, 80];
-/// Darner's: a fifth of the game shows through.
-pub(super) const SEE_DEFAULT: u8 = 20;
+pub(super) const SEES: [u8; 10] = [0, 10, 15, 20, 30, 40, 50, 60, 70, 80];
+/// The game is there behind the glass, the text stays easy to read.
+pub(super) const SEE_DEFAULT: u8 = 15;
 
 /// How much of the game shows through the new look, in percent.
 pub(super) fn see(s: &State) -> u8 {
@@ -531,7 +534,11 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
         _ => {}
     }
-    if act != 0 {
+    if act & STYLE != 0 && s.menu.edit.is_none() {
+        s.menu.look.leave();
+        switch_style(s);
+        show(s);
+    } else if act != 0 {
         act_on(s, act);
         if s.menu.open {
             show(s);
@@ -542,7 +549,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
 
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
-    s.menu.look.choosing = None;
+    s.menu.look.leave();
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;
@@ -557,6 +564,7 @@ pub(super) fn close(s: &mut State) {
         &s.menu.last_vks,
         Instant::now(),
     ));
+    super::look::gone();
     overlay::hide();
 }
 
@@ -1243,6 +1251,7 @@ fn show(s: &mut State) {
     if !classic(s) && super::look::show(s) {
         return;
     }
+    super::look::gone();
     show_classic(s);
 }
 

@@ -1,15 +1,16 @@
 //! Panels of text the layer draws over the frame it presents: the settings
 //! menu (`larp_hle::settings`) in the middle, the performance panel
-//! ([`perf`]) in the top left corner, and the pipelines' progress
+//! ([`perf`]) in a corner, and the pipelines' progress
 //! (`crate::pipeline`) in the middle of the top, each shown and hidden on
 //! its own.
 //! Drawn on the host side, at the output size, after the title's frame is
 //! copied into the swap chain's buffer.
 //!
-//! A panel is opaque. It is drawn into pixels on the processor once per
-//! change of its content, into an upload buffer of its own, and each
-//! present while it shows copies that buffer into the back buffer
-//! (`CopyTextureRegion`), on either path a picture reaches the swap chain
+//! A panel is drawn into pixels on the processor once per change of its
+//! content, into an upload buffer of its own, and each present while it
+//! shows blends that buffer over the back buffer on the card (`blend`; a
+//! format nothing can be blended over gets it copied in, solid,
+//! `CopyTextureRegion`), on either path a picture reaches the swap chain
 //! by (`Host::present`, and frame generation's own presents). With none
 //! shown, the present reads one flag and nothing else is done; nothing runs
 //! on the recording threads.
@@ -17,6 +18,7 @@
 mod font;
 pub mod perf;
 mod painted;
+pub use painted::{canvas, glass};
 pub mod panels;
 
 use std::sync::Mutex;
@@ -161,10 +163,22 @@ struct Slot {
     panel: Mutex<Option<(u64, Content)>>,
 }
 
-/// Paints a picture for an output `width` x `height`: its size and its
-/// pixels (RGBA in display values, rows top to bottom; the alpha is how
-/// solid each pixel is over the frame), or none if it does not fit.
-pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<(u32, u32, Vec<[u8; 4]>)> + Send + Sync>;
+/// A picture painted for an output: its size and its pixels (RGBA in
+/// display values, rows top to bottom; the alpha is how solid each pixel is
+/// over the frame). The pixels are shared, not copied: a picture painted on
+/// another thread costs the present only its way into the upload buffer.
+pub struct Painted {
+    pub width: u32,
+    pub height: u32,
+    /// Where its top left corner goes in the output; the place's own spot
+    /// if not said.
+    pub at: Option<(u32, u32)>,
+    pub pixels: std::sync::Arc<Vec<[u8; 4]>>,
+}
+
+/// Gives the picture for an output `width` x `height`, or none if it has
+/// none for that.
+pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<Painted> + Send + Sync>;
 
 /// What a place shows: a panel of text, or a picture painted by its owner.
 #[derive(Clone)]
@@ -220,12 +234,6 @@ pub fn hide() {
 /// Shows in the corner, from the next present on, the picture `painter` paints.
 pub(crate) fn show_painted_in_corner(painter: Painter) {
     put_content(Place::Corner, Content::Painted(painter));
-}
-
-/// Shows `panel` in the top left corner from the next present on, in place
-/// of the one shown there.
-pub(crate) fn show_in_corner(panel: Panel) {
-    put(Place::Corner, panel);
 }
 
 /// Shows no panel in the corner from the next present on.
@@ -290,22 +298,24 @@ impl Look {
     }
 }
 
-const BACKGROUND: [u8; 3] = [16, 18, 24];
-const BORDER: [u8; 3] = [58, 74, 102];
-const TITLE_BAND: [u8; 3] = [26, 32, 46];
-const SELECTED_BAND: [u8; 3] = [36, 54, 86];
-const RULE: [u8; 3] = [46, 54, 70];
-const MARK: [u8; 3] = [238, 241, 246];
+const BACKGROUND: [u8; 3] = glass::CANVAS_BG;
+const BORDER: [u8; 3] = glass::INPUT_BORDER;
+const TITLE_BAND: [u8; 3] = glass::PANEL_RAISED;
+/// The warm wash, a step stronger than on the glass: the classic panel has
+/// no bar beside the row picked.
+const SELECTED_BAND: [u8; 3] = [0x4A, 0x26, 0x2A];
+const RULE: [u8; 3] = glass::PANEL_HOVER;
+const MARK: [u8; 3] = glass::TEXT_PRIMARY;
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
-        Tone::Heading => [238, 241, 246],
-        Tone::Text => [214, 220, 230],
-        Tone::Dim => [128, 138, 152],
-        Tone::Value => [146, 210, 255],
-        Tone::Fixed => [228, 182, 100],
-        Tone::Now => [132, 204, 148],
-        Tone::Later => [212, 170, 112],
+        Tone::Heading => glass::TEXT_PRIMARY,
+        Tone::Text => [214, 218, 232],
+        Tone::Dim => glass::TEXT_MUTED,
+        Tone::Value => [0x7F, 0xD9, 0xF5],
+        Tone::Fixed => [0xF7, 0xB2, 0x45],
+        Tone::Now => [0x5F, 0xD8, 0x8C],
+        Tone::Later => glass::LED_WARN,
         Tone::Rgb(colour) => colour,
     }
 }
@@ -351,7 +361,9 @@ pub(crate) struct Picture {
     pub(crate) pixels: Vec<[u8; 3]>,
     /// A painted picture's own pixels with their alpha: blended over the
     /// frame where the pass for it can be made (`blend`).
-    pub(crate) rgba: Option<Vec<[u8; 4]>>,
+    pub(crate) rgba: Option<std::sync::Arc<Vec<[u8; 4]>>>,
+    /// Where its top left corner goes, if its painter said.
+    pub(crate) at: Option<(u32, u32)>,
 }
 
 /// Draws `panel` as `look` has it. An edge is its place before scaling
@@ -523,6 +535,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         height,
         pixels,
         rgba: None,
+        at: None,
     }
 }
 
@@ -555,7 +568,17 @@ fn half(v: f32) -> u16 {
     ((exp as u16) << 10) | ((bits >> 13) & 0x3FF) as u16
 }
 
+/// A display value made linear (sRGB's curve).
+fn linear_light(v: u8) -> f32 {
+    let c = f32::from(v) / 255.0;
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
 /// Writes `picture` into `to`, rows `pitch` bytes apart, as `texel`s.
+/// Only for a back buffer nothing can be blended over (`blend::ready`):
+/// every panel is otherwise drawn on the card, which makes its colours what
+/// the output takes (linear, or HDR10's).
+///
 /// The colours are display values: stored as they are in the eight- and
 /// ten-bit formats (which the title's frame fills with display values),
 /// made linear for the float one.
@@ -564,14 +587,9 @@ fn half(v: f32) -> u16 {
 /// `to` must be writable for `pitch * picture.height` bytes, and `pitch`
 /// at least `picture.width * texel.bytes()`.
 pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize) {
-    let linear = |v: u8| {
-        let c = f32::from(v) / 255.0;
-        if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    };
+    // (Of the 256 values there are, once: not a power a colour a pixel.)
+    let linear: [u16; 256] =
+        if texel == Texel::Rgba16f { std::array::from_fn(|v| half(linear_light(v as u8))) } else { [0; 256] };
     for y in 0..picture.height as usize {
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
@@ -594,7 +612,7 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                         out.add(4 * x).cast::<u32>().write_unaligned(v);
                     }
                     Texel::Rgba16f => {
-                        let v = [half(linear(r)), half(linear(g)), half(linear(b)), half(1.0)];
+                        let v = [linear[usize::from(r)], linear[usize::from(g)], linear[usize::from(b)], half(1.0)];
                         out.add(8 * x).cast::<[u16; 4]>().write_unaligned(v);
                     }
                 }
@@ -628,13 +646,19 @@ fn picture(
             Some((number, picture, inset))
         }
         Content::Painted(paint) => {
-            let (width, height, pixels) = paint(output.0, output.1)?;
+            let Painted { width, height, at, pixels } = paint(output.0, output.1)?;
             if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
                 return None;
             }
-            let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
-            let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
-            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
+            // The output is squeezed about its middle, and the corner with it.
+            let moved = |v: u32, whole: u32, by: f32| {
+                let middle = whole as f32 / 2.0;
+                (middle + (v as f32 - middle) * by).round().max(0.0) as u32
+            };
+            let (fx, fy) = squeeze_by;
+            let at = at.map(|(x, y)| (moved(x, output.0, fx), moved(y, output.1, fy)));
+            let picture = Picture { width, height, pixels: Vec::new(), rgba: Some(pixels), at };
+            Some((number, squeeze(picture, fx, fy), 0))
         }
     }
 }
@@ -695,12 +719,9 @@ fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
         }
         pixels
     }
-    let rgba = picture.rgba.as_deref().map(|p| resample(p, (w, h), (nw, nh)));
-    let pixels = match &rgba {
-        Some(rgba) => rgba.iter().map(|&[r, g, b, _]| [r, g, b]).collect(),
-        None => resample(&picture.pixels, (w, h), (nw, nh)),
-    };
-    Picture { width: nw as u32, height: nh as u32, pixels, rgba }
+    let rgba = picture.rgba.as_ref().map(|p| std::sync::Arc::new(resample(p, (w, h), (nw, nh))));
+    let pixels = if rgba.is_some() { Vec::new() } else { resample(&picture.pixels, (w, h), (nw, nh)) };
+    Picture { width: nw as u32, height: nh as u32, pixels, rgba, at: picture.at }
 }
 
 /// How much narrower (or lower) a panel is drawn on an output `width` x `height`, so that
@@ -925,6 +946,8 @@ mod copy {
         /// How far the picture stands in from the output's edges (the
         /// corner's panel).
         inset: u32,
+        /// Where its painter wants the picture, if it said.
+        at: Option<(u32, u32)>,
         /// The buffer holds RGBA blended over the frame, not a texture copied.
         blend: bool,
     }
@@ -997,7 +1020,7 @@ mod copy {
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false });
+        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, at: None, blend: false });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let draw = |panel: &Panel| {
             let (picture, inset) = match place {
@@ -1015,8 +1038,16 @@ mod copy {
             };
             Some((squeeze(picture, fx, fy), inset))
         };
-        if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
-            if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
+        if let Some((number, mut picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
+            d.at = picture.at;
+            // A panel of text goes over the frame the same way, solid: the pass on the card
+            // makes its colours what an HDR10 or a linear output takes.
+            let blends = super::blend::ready(host, format);
+            if blends && picture.rgba.is_none() {
+                let solid = picture.pixels.iter().map(|&[r, g, b]| [r, g, b, 255]).collect();
+                picture.rgba = Some(std::sync::Arc::new(solid));
+            }
+            if let Some(rgba) = picture.rgba.as_ref().filter(|_| blends) {
                 let pitch = u64::from(picture.width) * 4;
                 let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
                 // SAFETY: the new buffer, mapped, holds the picture's rows; nothing reads it yet.
@@ -1033,11 +1064,15 @@ mod copy {
                 };
                 d.buffer = Some((resource, footprint));
                 d.number = number;
-                d.inset = 0;
+                d.inset = inset;
                 d.blend = true;
                 return blended(host, list, back, format, width, height, d, place);
             }
             d.blend = false;
+            // (A painted picture where nothing can be blended: solid.)
+            if let Some(rgba) = picture.rgba.take() {
+                picture.pixels = rgba.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
+            }
             let pitch = (picture.width as u64 * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
             let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
@@ -1068,6 +1103,7 @@ mod copy {
             return None;
         }
         let (x, y) = match place {
+            _ if let Some((x, y)) = d.at => (x.min(width - f.Width), y.min(height - f.Height)),
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
             Place::Top => ((width - f.Width) / 2, inset),
@@ -1091,7 +1127,8 @@ mod copy {
         Some(buffer.clone())
     }
 
-    /// The painted picture in `d`, blended over the middle of the output.
+    /// The picture in `d`, blended over its place in the output.
+    #[allow(clippy::too_many_arguments)]
     fn blended(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
@@ -1108,8 +1145,10 @@ mod copy {
             return None;
         }
         let at = match place {
+            _ if let Some((x, y)) = d.at => (x.min(width - f.Width), y.min(height - f.Height)),
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
-            _ => ((width - f.Width) / 2, (height - f.Height) / 2),
+            Place::Top => ((width - f.Width) / 2, d.inset.min(height - f.Height)),
+            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())
@@ -1119,7 +1158,26 @@ mod copy {
 
 #[cfg(test)]
 mod tests {
-    use super::{Band, Panel, Row, Span, Tone};
+    use super::{Band, Panel, Picture, Row, Span, Texel, Tone, encode, half, linear_light};
+
+    /// The table gives each display value what the curve gives it, in the float format; the
+    /// other formats hold the values as they are.
+    #[test]
+    fn a_solid_picture_is_encoded_as_its_values_ask() {
+        let pixels: Vec<[u8; 3]> = (0..=255).map(|v| [v, 255 - v, v / 2]).collect();
+        let picture = Picture { width: 256, height: 1, pixels, rgba: None, at: None };
+        let mut out = vec![0u8; 256 * 8];
+        // SAFETY: a row of 256 texels of at most 8 bytes.
+        unsafe { encode(&picture, Texel::Rgba16f, out.as_mut_ptr(), 256 * 8) };
+        for (texel, &[r, g, b]) in out.chunks_exact(8).zip(&picture.pixels) {
+            let at = |i: usize| u16::from_le_bytes([texel[2 * i], texel[2 * i + 1]]);
+            assert_eq!([at(0), at(1), at(2), at(3)], [half(linear_light(r)), half(linear_light(g)), half(linear_light(b)), half(1.0)]);
+        }
+        // SAFETY: as above.
+        unsafe { encode(&picture, Texel::Rgb10a2, out.as_mut_ptr(), 256 * 4) };
+        let last = u32::from_le_bytes(out[255 * 4..256 * 4].try_into().expect("four bytes"));
+        assert_eq!((last & 1023, last >> 10 & 1023, last >> 20 & 1023, last >> 30), (1023, 0, 127 * 1023 / 255, 3));
+    }
 
     fn row(spans: &[(u16, &str)]) -> Row {
         Row {
