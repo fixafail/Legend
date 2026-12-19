@@ -402,6 +402,7 @@ pub(crate) fn second() {
             Some([own, shared]) => (Some(own[1] >> 20), Some(own[0] >> 20), Some(shared[1] >> 20)),
             None => (None, None, None),
         };
+        let (shader_code_offered_mb, shader_codes_read_again) = crate::pipeline::code::offered();
         tracing::info!(
             ram_mb,
             committed_mb,
@@ -411,6 +412,8 @@ pub(crate) fn second() {
             budget_mb,
             shared_mb,
             pressure = crate::cardmem::pressure_level(),
+            shader_code_offered_mb,
+            shader_codes_read_again,
             "memory summary"
         );
     }

@@ -97,6 +97,26 @@ pub(crate) fn kept() -> [u64; 4] {
     ]
 }
 
+/// The start's pipelines are made: the code nobody reads is offered to the
+/// system from now on ([`code`]).
+pub(super) fn rest_code() {
+    let shaders: Vec<_> = {
+        let shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        shaders.iter().flat_map(|s| s.values().cloned()).collect()
+    };
+    let began = std::time::Instant::now();
+    code::rest();
+    for shader in &shaders {
+        for t in [&shader.translated, &shader.quad, &shader.direct] {
+            if let Some(Some(t)) = t.get() {
+                t.code.offer();
+            }
+        }
+    }
+    let ms = began.elapsed().as_millis() as u64;
+    tracing::info!(mb = code::offered().0, shaders = shaders.len(), ms, "shader code: offered to the system until a pipeline needs it");
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     shader_hashed(stage, bytes, blake3::hash(bytes))
@@ -126,7 +146,10 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
 
 /// A translated shader and the console resources its code reads.
 pub(crate) struct Translated {
+    /// Its `dxil` is in [`Translated::code`] once the translation is kept.
     pub(crate) host: larp_shader::emit::HostShader,
+    /// The host code ([`Shader::code`] reads it).
+    code: code::Code,
     pub(crate) used: Vec<larp_shader::UsedResource>,
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
@@ -146,7 +169,51 @@ pub(crate) struct Translated {
     pub(crate) link_mesh: bool,
 }
 
+impl Translated {
+    /// Its code put where the system may take it, as it is kept for the run.
+    /// A replacement's comes from no translation that could make it again.
+    fn kept(mut self) -> Self {
+        self.code = code::Code::new(std::mem::take(&mut self.host.dxil), !self.replaced);
+        self
+    }
+}
+
 impl Shader {
+    /// The host code of the translation, of its quad mask variant or of its
+    /// direct one, there until the answer is dropped. None where there is no
+    /// such translation.
+    pub(crate) fn code(&self, quad: bool, direct: bool) -> Option<code::Held<'_>> {
+        let t = match (direct, quad) {
+            (true, _) => self.direct_translated(),
+            (_, true) => self.quad_translated(),
+            _ => self.translated(),
+        }?;
+        // As the translation was made, from the same container.
+        let again = || {
+            let host = match (direct, quad) {
+                (true, _) => {
+                    let verify = crate::direct::mode() == crate::direct::Mode::Verify;
+                    crate::shader_cache::host_shader_direct(&self.container, verify)
+                }
+                (_, true) => crate::shader_cache::host_shader_quad_masked(&self.container),
+                _ => crate::shader_cache::host_shader(&self.container),
+            };
+            host.map(|h| h.dxil)
+        };
+        match t.code.hold(again) {
+            Ok(held) => Some(held),
+            Err(e) => {
+                tracing::error!(
+                    stage = self.stage,
+                    hash = %self.hash,
+                    error = %e,
+                    "shader code: not made again, this pipeline is not made"
+                );
+                None
+            }
+        }
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -387,7 +454,7 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
     let mut made_here = false;
     let t = cell.get_or_init(|| {
         made_here = true;
-        init()
+        init().map(Translated::kept)
     });
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
     TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
@@ -418,7 +485,7 @@ fn depth_first(container: &[u8]) -> bool {
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
 pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+    let host = match larp_shader::emit::quad_mask_ps(&first.code(false, false)?) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
@@ -426,8 +493,12 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         }
     };
     let translated = OnceLock::new();
+    let mut host = host;
+    // (Made here from the first stage's code, not by a translation.)
+    let code = code::Code::new(std::mem::take(&mut host.dxil), false);
     let _ = translated.set(Some(Translated {
         host,
+        code,
         used: Vec::new(),
         stores: false,
         stores_by_address: false,
@@ -518,7 +589,8 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
             false
         }
     };
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, link_mesh }
+    let code = code::Code::Own(Vec::new());
+    Translated { host, code, used, stores, stores_by_address, stores_images, threads, replaced: false, link_mesh }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -1057,6 +1129,7 @@ static FUNCTIONS: Table<24> = {
 mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod catalog;
+pub(crate) mod code;
 mod created;
 pub(crate) mod host;
 mod known;
