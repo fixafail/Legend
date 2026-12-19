@@ -22,17 +22,20 @@ enum Step {
     /// loaded and has run for the route's warmup.
     Holding,
     LettingGo,
+    /// The title is the player's; their view is noted for a later still route.
+    Free,
     Done,
 }
 
 pub(super) struct Run {
     step: Step,
     steady: Option<Instant>,
+    noted: Option<(Instant, Vec3, Vec3)>,
 }
 
 impl Default for Run {
     fn default() -> Self {
-        Self { step: Step::Waiting, steady: None }
+        Self { step: Step::Waiting, steady: None, noted: None }
     }
 }
 
@@ -47,7 +50,25 @@ impl Run {
         now.duration_since(since).as_secs_f64() >= seconds
     }
 
-    pub(super) fn tick(&mut self, route: &FlightRoute, now: Instant, base: usize, live: bool) {
+    /// Whether a view is worth a line: another one than the last, a second after it at the least.
+    fn note(&mut self, now: Instant, pos: Vec3, forward: Vec3) -> bool {
+        let new = self.noted.is_none_or(|(at, p, f)| {
+            now.duration_since(at).as_secs_f64() >= 1.0 && (p.dist(pos) > 0.02 || f.dist(forward) > 0.002)
+        });
+        if new {
+            self.noted = Some((now, pos, forward));
+        }
+        new
+    }
+
+    pub(super) fn tick(
+        &mut self,
+        route: &FlightRoute,
+        now: Instant,
+        base: usize,
+        live: bool,
+        (pos, forward, fov): (Vec3, Vec3, f32),
+    ) {
         let Some(place) = route.spawn else { return };
         match self.step {
             Step::Waiting => {
@@ -75,7 +96,17 @@ impl Run {
             Step::LettingGo => {
                 if let Some(valid) = player_flight::ended() {
                     tracing::info!("[bench-flight] PLAY_START route={} valid={valid}", route.name);
-                    self.step = Step::Done;
+                    self.step = Step::Free;
+                }
+            }
+            Step::Free => {
+                if live && pos.is_finite() && forward.is_finite() && self.note(now, pos, forward) {
+                    let yaw = (-forward.x).atan2(forward.y).to_degrees();
+                    let pitch = forward.z.clamp(-1.0, 1.0).asin().to_degrees();
+                    tracing::info!(
+                        "[bench-flight] PLAY_VIEW {:.3} {:.3} {:.3} {yaw:.2} {pitch:.2} fov={fov:.2}",
+                        pos.x, pos.y, pos.z
+                    );
                 }
             }
             Step::Done => {}
@@ -103,6 +134,20 @@ mod tests {
         assert!(!run.steady_for(true, at(6), 5.0));
         assert!(!run.steady_for(true, at(10), 5.0));
         assert!(run.steady_for(true, at(11), 5.0));
+    }
+
+    #[test]
+    fn a_view_is_noted_once_and_again_when_it_moves() {
+        let mut run = Run::default();
+        let t = Instant::now();
+        let at = |ms: u64| t + Duration::from_millis(ms);
+        let (p, f) = (Vec3::new(-410.0, 311.0, 4.0), Vec3::new(0.0, 1.0, 0.0));
+        let moved = Vec3::new(-409.0, 311.0, 4.0);
+        assert!(run.note(at(0), p, f));
+        assert!(!run.note(at(5000), p, f));
+        assert!(run.note(at(6000), moved, f));
+        assert!(!run.note(at(6500), p, f));
+        assert!(run.note(at(7000), p, f));
     }
 
     #[test]

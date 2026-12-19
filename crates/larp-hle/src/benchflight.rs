@@ -1743,7 +1743,7 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
                 if ready {
                     WAITING_FOR_WORLD.store(false, Ordering::Relaxed);
                 }
-                run.tick(route, now, base, ready);
+                run.tick(route, now, base, ready, (live_pos, live_fwd, live_fov));
             }
             Mode::Gameplay { route, run } => {
                 let ready = is_live && (!route.skip_cutscenes || WORLD_CLEAN.load(Ordering::Acquire));
