@@ -29,6 +29,10 @@ const BODY: f32 = 10.2;
 const FINE: f32 = 9.0;
 const FIGURE: f32 = 13.5;
 
+/// No smaller than this: letters go down to 8 pixels, and the lines' places are made for letters
+/// that shrink with them.
+const LEAST: f32 = 0.78;
+
 /// The panel being drawn, in reference units.
 struct Sheet {
     c: Canvas,
@@ -37,7 +41,7 @@ struct Sheet {
 
 impl Sheet {
     fn new(wide: f32, high: f32, height: u32) -> Sheet {
-        let k = scale(height) * panels::scale();
+        let k = (scale(height) * panels::scale()).max(LEAST);
         let mut c = Canvas::new((wide * k).ceil() as u32, (high * k).ceil() as u32);
         c.glass(6.0 * k);
         Sheet { c, k }
@@ -139,18 +143,25 @@ impl Sheet {
         let top = graph_top(usual, sorted[sorted.len() - 1]);
         let (roof, floor) = ((y + 2.0) * k, (y + h - 1.0) * k);
         let at = |ms: f32| floor - (ms / top).min(1.0) * (floor - roof);
-        for (ms, name) in references(top) {
+        for (ms, _) in references(top) {
             self.c.dashes((x + 1.0) * k, (w - 2.0) * k, at(ms), TEXT_MUTED, 0.45);
-            // On the side of its line away from the frames' usual time, so that the trace does not
-            // run through it; without room there, the line stands alone.
-            let base = if ms > usual { at(ms) / k - 2.2 } else { at(ms) / k + 8.6 };
-            if base - 7.0 >= y && base + 1.0 <= y + h {
-                self.right(x + w - 4.0, base, FINE, TEXT_MUTED, name);
-            }
         }
         let slow: Vec<bool> = times.iter().map(|ms| ms.is_some_and(|ms| ms > usual * 1.5 && ms > usual + 3.0)).collect();
         let ys: Vec<Option<f32>> = times.iter().map(|ms| ms.map(at)).collect();
         self.c.trace(left, &ys, (1.1 * k).max(1.2), floor, |i| if slow[i] { AMBER } else { CYAN });
+        // Their names over the trace, each on the side of its line away from the frames' usual
+        // time, where little of it runs; one without room there, or on another's, is left out.
+        let mut last: Option<f32> = None;
+        for (ms, name) in references(top) {
+            let base = if ms > usual { at(ms) / k - 2.2 } else { at(ms) / k + 8.6 };
+            if base - 7.0 < y || base + 1.0 > y + h || last.is_some_and(|l| (l - base).abs() < 10.0) {
+                continue;
+            }
+            last = Some(base);
+            let wide = self.width(FINE, name);
+            self.rect([x + w - 7.0 - wide, base - 7.6, wide + 5.0, 9.6], 2.0, PANEL_RAISED, 0.72);
+            self.right(x + w - 4.0, base, FINE, TEXT_MUTED, name);
+        }
     }
 
     /// A figure over its label.

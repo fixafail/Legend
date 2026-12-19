@@ -1,11 +1,3 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
-// Provenance: LEGEND-FAC-ORIG-2026
-// Repository: https://github.com/fixafail/Legend
-// Community:  https://fluxer.fixafail.dev/
-// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
-// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
-
 //! How the settings menu looks: obsidian glass with a fine Vice Sunset line
 //! under the brand, quiet cards for the list and its explanation, the row
 //! picked in a warm wash with an amber bar, and beside every option a pill
@@ -15,6 +7,10 @@
 //! Most tabs take the whole of it; a tab whose options change the game's
 //! picture takes a panel at the left only, so that the picture stays in
 //! sight beside it.
+//!
+//! The look is Legend[FAC]'s. How a text is broken into lines, where rows
+//! begin and end, how the list scrolls and how the keys stand at the foot
+//! are from the painter there was before, after Darner's F1 menu.
 
 use larp_gpu::overlay::canvas::{Align, Canvas, Face, width};
 use larp_gpu::overlay::glass::{
@@ -135,7 +131,11 @@ impl Sheet {
         // (Segoe UI's capitals are 0.7 of its size high.)
         let base = (self.y(mid) + px * 0.35).round();
         let x = self.x(x);
-        self.c.text(x, base, px, face, color, align, text) / self.k
+        // (The tests lay out a menu of no size: its texts are only measured.)
+        let wide = if cfg!(test) && self.c.w == 1 { width(px, face, text) } else { self.c.text(x, base, px, face, color, align, text) };
+        #[cfg(test)]
+        tests::drawn(text, if align == Align::Right { x - wide } else { x }, base, wide, px);
+        wide / self.k
     }
 
     fn width(&self, size: f32, face: Face, text: &str) -> f32 {
@@ -283,24 +283,29 @@ pub(super) fn paint(v: &View, w: u32, h: u32) -> Option<Picture> {
         let (px, thick) = (s.px(panel), k.round().max(1.0));
         s.c.edge(px, 14.0 * k, thick, INPUT_BORDER, 1.0);
     }
-    head(&mut s, v, frame);
-    tabs(&mut s, v, frame);
+    all(&mut s, v, frame);
+    Some(Picture { canvas: s.c, at })
+}
+
+/// Everything that is on the glass.
+fn all(s: &mut Sheet, v: &View, frame: &Frame) {
+    head(s, v, frame);
+    tabs(s, v, frame);
     // While a value is chosen beside a small explanation, its list takes the rows' place.
     if v.compact && v.choosing.is_some() {
         s.card(frame.list, PANEL_RECESSED, 0.80);
         let [x, y, wide, high] = frame.list;
         let top = y + 34.0;
         s.text(x + INSET, top, frame.sizes[1], Face::Strong, TEXT_PRIMARY, &v.help_title);
-        choices(&mut s, v, [x + INSET, top + 32.0, wide - 2.0 * INSET, y + high - 14.0 - top - 32.0], frame.sizes[1]);
+        choices(s, v, [x + INSET, top + 32.0, wide - 2.0 * INSET, y + high - 14.0 - top - 32.0], frame.sizes[1]);
     } else {
-        list(&mut s, v, frame);
+        list(s, v, frame);
     }
-    help(&mut s, v, frame);
-    foot(&mut s, v, frame);
+    help(s, v, frame);
+    foot(s, v, frame);
     if v.ask_reset {
-        reset(&mut s, v, frame);
+        reset(s, v, frame);
     }
-    Some(Picture { canvas: s.c, at })
 }
 
 /// The brand, large only here: the name, the build, the promise.
@@ -503,10 +508,15 @@ fn slider(s: &mut Sheet, right: f32, mid: f32, at: f32, zero: f32, picked: bool)
     s.rect([place(at) - r, mid - r, 2.0 * r, 2.0 * r], r, if picked { TEXT_PRIMARY } else { TEXT_SECONDARY }, 1.0);
 }
 
+/// From one value to the next.
+fn choice_step(s: &Sheet, size: f32) -> f32 {
+    size * 1.75 * s.text.max(1.0).sqrt()
+}
+
 /// The values of the row picked, as many as fit, around the one it has (or
 /// the one the cursor is on); where they end.
 fn choices(s: &mut Sheet, v: &View, [x, y, wide, high]: [f32; 4], size: f32) -> f32 {
-    let step = size * 1.75 * s.text.max(1.0).sqrt();
+    let step = choice_step(s, size);
     let fit = ((high / step).floor() as usize).max(1);
     let middle = v.choosing.or_else(|| v.options.iter().position(|o| o.1)).unwrap_or(0);
     let first = middle.saturating_sub(fit / 2).min(v.options.len().saturating_sub(fit));
@@ -533,9 +543,23 @@ fn choices(s: &mut Sheet, v: &View, [x, y, wide, high]: [f32; 4], size: f32) -> 
     at - step / 2.0
 }
 
-/// What the row picked does, its values, and when a change acts.
+/// What the row picked does, its values, and when a change acts. A long explanation in large
+/// letters takes smaller ones, as far as it needs to, rather than lose its end.
 fn help(s: &mut Sheet, v: &View, frame: &Frame) {
     s.card(frame.help, PANEL_RECESSED, 0.80);
+    let chosen = s.text;
+    while !explain(s, v, frame, false) && s.text > LEAST_TEXT {
+        s.text = (s.text - 0.1).max(LEAST_TEXT);
+    }
+    explain(s, v, frame, true);
+    s.text = chosen;
+}
+
+/// The smallest scale the explanation and the foot go down to.
+const LEAST_TEXT: f32 = 0.8;
+
+/// Draws the explanation (`draw`), or only says whether all of it has its room.
+fn explain(s: &mut Sheet, v: &View, frame: &Frame, draw: bool) -> bool {
     let [x0, y0, wide, high] = frame.help;
     let (x, room) = (x0 + INSET, wide - 2.0 * INSET);
     let end = y0 + high - 12.0;
@@ -544,16 +568,20 @@ fn help(s: &mut Sheet, v: &View, frame: &Frame) {
     // The title, with the pill beside it.
     let large = size * 1.25;
     let mut y = y0 + if v.compact { 26.0 } else { 40.0 };
-    let mut title_room = room;
-    if let Some(b) = v.badge {
-        let (word, color) = badge(v, b);
-        let from = s.pill(x + room, y, size * 0.70, color, word, 0.0);
-        title_room = from - x - 14.0;
+    if draw {
+        let mut title_room = room;
+        if let Some(b) = v.badge {
+            let (word, color) = badge(v, b);
+            let from = s.pill(x + room, y, size * 0.70, color, word, 0.0);
+            title_room = from - x - 14.0;
+        }
+        let title = s.fitted(&v.help_title, large, Face::Strong, title_room);
+        s.text(x, y, large, Face::Strong, TEXT_PRIMARY, &title);
     }
-    let title = s.fitted(&v.help_title, large, Face::Strong, title_room);
-    s.text(x, y, large, Face::Strong, TEXT_PRIMARY, &title);
     y += large * 0.5 * s.text + if v.compact { 10.0 } else { 16.0 };
-    s.sunset([x, y, room, 2.0], 1.0);
+    if draw {
+        s.sunset([x, y, room, 2.0], 1.0);
+    }
     y += step / 2.0 + if v.compact { 8.0 } else { 16.0 };
     // What is said under the values, measured first: the values get the rest.
     let mut said: Vec<(String, f32, Rgb)> = Vec::new();
@@ -564,14 +592,28 @@ fn help(s: &mut Sheet, v: &View, frame: &Frame) {
             said.extend(s.wrap(part, size * 0.9, Face::Regular, room).into_iter().map(|l| (l, size * 0.9, ink)));
         }
     }
-    for l in s.wrap(&v.help_text, size, Face::Regular, room) {
-        if y > end - step / 2.0 {
-            return;
+    let mut text = s.wrap(&v.help_text, size, Face::Regular, room);
+    let valued = v.options.len() > 1 && !v.compact;
+    // (Of the values at least three, or all.)
+    let rows = if valued { 10.0 + step * 1.25 + 14.0 + v.options.len().min(3) as f32 * choice_step(s, size) } else { 0.0 };
+    let under = rows + if said.is_empty() { 0.0 } else { 8.0 + said.len() as f32 * step };
+    let lines = ((end - under - y) / step + 0.5).floor().max(0.0) as usize;
+    if !draw {
+        return text.len() <= lines;
+    }
+    if text.len() > lines {
+        #[cfg(test)]
+        tests::cut(&v.help_title);
+        text.truncate(lines.max(1));
+        if let Some(last) = text.last_mut() {
+            *last = s.fitted(&format!("{last}\u{2026}"), size, Face::Regular, room);
         }
+    }
+    for l in text {
         s.text(x, y, size, Face::Regular, TEXT_SECONDARY, &l);
         y += step;
     }
-    if v.options.len() > 1 && !v.compact {
+    if valued {
         y += 10.0;
         s.text(x, y, size * 0.75, Face::Strong, TEXT_MUTED, &v.words.options);
         y += step * 0.75;
@@ -588,11 +630,24 @@ fn help(s: &mut Sheet, v: &View, frame: &Frame) {
         s.text(x, y, size, Face::Regular, ink, &l);
         y += step;
     }
+    true
 }
 
 /// The keys and what they do, at the right, over as many lines as they
-/// need; at the left what the menu has to say.
+/// need; at the left what the menu has to say. Smaller than chosen where it would reach into the
+/// cards above.
 fn foot(s: &mut Sheet, v: &View, frame: &Frame) {
+    let chosen = s.text;
+    let cards = (frame.list[1] + frame.list[3]).max(frame.help[1] + frame.help[3]);
+    while foot_top(s, v, frame, false) < cards + 4.0 && s.text > LEAST_TEXT {
+        s.text = (s.text - 0.1).max(LEAST_TEXT);
+    }
+    foot_top(s, v, frame, true);
+    s.text = chosen;
+}
+
+/// Draws the foot (`draw`), or only measures it; where it begins.
+fn foot_top(s: &mut Sheet, v: &View, frame: &Frame, draw: bool) -> f32 {
     let (x0, x1) = (frame.list[0], frame.list[0].max(frame.help[0] + frame.help[2]));
     let size = frame.sizes[3];
     let mut mid = frame.foot;
@@ -605,9 +660,12 @@ fn foot(s: &mut Sheet, v: &View, frame: &Frame) {
             right = x1;
             mid -= size * 2.1 * s.text;
         }
-        button(s, Some(right), mid, size, word, *key, v.pad);
+        if draw {
+            button(s, Some(right), mid, size, word, *key, v.pad);
+        }
         right -= long + size * 1.3;
     }
+    let mut top = mid;
     if let Some(note) = &v.foot_note {
         let word = s.width(size, Face::Regular, note);
         let (at, room) = if !v.compact && word <= right - x0 - 20.0 {
@@ -617,10 +675,15 @@ fn foot(s: &mut Sheet, v: &View, frame: &Frame) {
         } else {
             (frame.foot + 30.0, x1 - x0 - 16.0)
         };
-        s.led(x0 + 6.0, at, 3.5, LED_WARN);
-        let note = s.fitted(note, size, Face::Regular, room);
-        s.text(x0 + 18.0, at, size, Face::Regular, TEXT_PRIMARY, &note);
+        top = top.min(at);
+        if draw {
+            s.led(x0 + 6.0, at, 3.5, LED_WARN);
+            let note = s.fitted(note, size, Face::Regular, room);
+            s.text(x0 + 18.0, at, size, Face::Regular, TEXT_PRIMARY, &note);
+        }
     }
+    // (A key's cap is the highest of it.)
+    top - size * 0.85 * 1.75 / 2.0 * s.text
 }
 
 /// A key and its word, ending at `right` (none: only measured); how long
@@ -680,4 +743,38 @@ fn reset(s: &mut Sheet, v: &View, frame: &Frame) {
     let mut right = x + wide - 32.0;
     right -= button(s, Some(right), foot, size, &v.words.no, 'B', v.pad) + size * 1.6;
     button(s, Some(right), foot, size, &v.words.yes, 'A', v.pad);
+}
+
+/// What was drawn, for the tests: every text with its box, and the explanations that were cut.
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    pub(in super::super) struct Drawn {
+        pub(in super::super) text: String,
+        /// Left, top, right and bottom of its letters (without accents above capitals).
+        pub(in super::super) at: [f32; 4],
+    }
+
+    thread_local! {
+        static DRAWN: RefCell<Vec<Drawn>> = const { RefCell::new(Vec::new()) };
+        static CUT: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn drawn(text: &str, x: f32, base: f32, wide: f32, px: f32) {
+        DRAWN.with_borrow_mut(|d| d.push(Drawn { text: text.to_owned(), at: [x, base - px * 0.72, x + wide, base + px * 0.22] }));
+    }
+
+    pub(super) fn cut(what: &str) {
+        CUT.with_borrow_mut(|c| c.push(what.to_owned()));
+    }
+
+    /// The menu (or only its explanation) laid out at its reference size, with nothing painted:
+    /// its texts, and the explanations that lost their end.
+    pub(in super::super) fn laid_out(v: &View, explanation: bool) -> (Vec<Drawn>, Vec<String>) {
+        let mut s = Sheet { c: Canvas::new(1, 1), k: 1.0, ox: 0.0, oy: 0.0, text: v.text };
+        if explanation { help(&mut s, v, Frame::of(v.compact)) } else { all(&mut s, v, Frame::of(v.compact)) };
+        (DRAWN.take(), CUT.take())
+    }
 }

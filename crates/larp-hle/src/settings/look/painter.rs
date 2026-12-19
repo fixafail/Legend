@@ -11,10 +11,11 @@
 //! changed and only the last of what piled up meanwhile, sleeps in between,
 //! and ends a while after the menu was closed.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use larp_gpu::overlay::{self, Painted, canvas};
+use larp_gpu::overlay::{self, Covered, Painted, canvas};
 
 use super::{View, draw};
 
@@ -34,15 +35,31 @@ struct Wanted {
 static WANTED: Mutex<Wanted> = Mutex::new(Wanted { view: None, output: None, number: 0, running: false });
 static CHANGED: Condvar = Condvar::new();
 
+/// The thread ended in the middle of a picture: the classic panel is shown from then on, so that
+/// the menu never takes the input without being seen.
+static BROKE: AtomicBool = AtomicBool::new(false);
+
+/// Says so if the thread unwinds.
+struct Painting(&'static AtomicBool);
+
+impl Drop for Painting {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::Release);
+            tracing::error!("settings menu: painting it failed, the classic panel is shown instead");
+        }
+    }
+}
+
 fn lock() -> MutexGuard<'static, Wanted> {
     WANTED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Shows `view` as soon as it is painted. False if it cannot be painted
-/// here: no letters from Windows, or no thread.
+/// here: no letters from Windows, no thread, or the last picture broke off.
 pub(super) fn show(view: View) -> bool {
     static READY: OnceLock<bool> = OnceLock::new();
-    if !*READY.get_or_init(|| std::thread::spawn(canvas::ready).join().unwrap_or(false)) {
+    if BROKE.load(Ordering::Acquire) || !*READY.get_or_init(|| std::thread::spawn(canvas::ready).join().unwrap_or(false)) {
         return false;
     }
     let mut wanted = lock();
@@ -53,6 +70,7 @@ pub(super) fn show(view: View) -> bool {
         }
         wanted.running = true;
     }
+    overlay::menu_covers(if view.compact { Covered::Left } else { Covered::All });
     wanted.view = Some(Arc::new(view));
     wanted.number += 1;
     if wanted.output.is_none() {
@@ -67,6 +85,7 @@ pub(super) fn show(view: View) -> bool {
 /// here on is shown.
 pub(super) fn gone() {
     lock().view = None;
+    overlay::menu_covers(Covered::Nothing);
 }
 
 type Picture = (u32, u32, (u32, u32), Arc<Vec<[u8; 4]>>);
@@ -90,6 +109,7 @@ fn gives(picture: Option<Picture>, painted_for: (u32, u32)) -> overlay::Painter 
 }
 
 fn paint_loop() {
+    let _painting = Painting(&BROKE);
     let mut painted = 0;
     loop {
         let (view, output, number) = {
@@ -116,5 +136,23 @@ fn paint_loop() {
         if wanted.view.is_some() && wanted.output == Some(output) {
             overlay::show_painted(gives(Some(picture), output));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A painting thread that breaks off says so; one that ends as it should does not.
+    #[test]
+    fn a_broken_picture_is_noticed() {
+        static BROKEN: AtomicBool = AtomicBool::new(false);
+        std::thread::spawn(|| drop(Painting(&BROKEN))).join().unwrap();
+        assert!(!BROKEN.load(Ordering::Acquire));
+        let broke = std::thread::spawn(|| {
+            let _painting = Painting(&BROKEN);
+            panic!("a test's own");
+        });
+        assert!(broke.join().is_err() && BROKEN.load(Ordering::Acquire));
     }
 }

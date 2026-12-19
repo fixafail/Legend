@@ -37,6 +37,8 @@ pub(super) struct Place {
     pub(super) run: u32,
     /// The folder a look is saved to or loaded from, while that is open.
     browser: Option<browse::Browser>,
+    /// The look being written to its file or read from it.
+    work: Option<browse::Work>,
     /// The game's own picture is shown, to compare.
     comparing: bool,
     /// The last input came from a pad: its buttons are shown at the foot.
@@ -47,7 +49,7 @@ pub(super) struct Place {
 pub(super) fn leave(s: &mut State) {
     s.menu.look.choosing = None;
     s.menu.look.ask_reset = false;
-    s.menu.look.browser = None;
+    (s.menu.look.browser, s.menu.look.work) = (None, None);
     compare(s, false);
 }
 
@@ -116,7 +118,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         ],
     ),
     (
-        "look.tab.hud",
+        PANELS,
         &[
             ("look.section.indicators", &["+advisor"]),
             (
@@ -172,6 +174,8 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
 
 /// The tab whose options change the game's picture: at the side only, and what a look is.
 const COLOURS: &str = "look.tab.colour";
+/// At the side as well: its panels are seen over the game as they change.
+const PANELS: &str = "look.tab.hud";
 
 /// The options a look is made of.
 fn colours(s: &State) -> Vec<usize> {
@@ -491,7 +495,7 @@ fn lut_trouble() -> Option<String> {
     if crate::picture::missing(Knob::LutStrength) {
         return Some(t("status.picture.missing").to_owned());
     }
-    let why = crate::cube::failed().or_else(|| larp_gpu::lut::given_up().map(str::to_owned))?;
+    let why = crate::cube::failed().or_else(larp_gpu::lut::trouble)?;
     Some(larp_core::i18n::format("look.lut.failed", &[&why]))
 }
 
@@ -532,7 +536,15 @@ pub(super) fn news(s: &mut State) -> bool {
         // (The list chosen from may be another one now.)
         s.menu.look.choosing = None;
     }
-    s.menu.look.browser.as_mut().is_some_and(browse::Browser::arrived) || looks
+    let done = match s.menu.look.work.as_ref().and_then(browse::Work::done) {
+        Some(done) => {
+            let file = s.menu.look.work.take().map(|w| w.file).unwrap_or_default();
+            finish(s, &file, done);
+            true
+        }
+        None => false,
+    };
+    s.menu.look.browser.as_mut().is_some_and(browse::Browser::arrived) || looks || done
 }
 
 /// Whether the keyboard writes a name.
@@ -540,55 +552,115 @@ pub(super) fn typing(s: &State) -> bool {
     s.menu.look.browser.as_ref().is_some_and(|b| b.typing)
 }
 
-/// The keys down now, for a name being written; whether it changed.
-pub(super) fn type_into(s: &mut State, keys: &[u8]) -> bool {
+/// The keys down now, for a name being written, or `pad`: one of its buttons that ends it.
+/// Whether it changed.
+pub(super) fn type_into(s: &mut State, keys: &[u8], pad: bool) -> bool {
     match &mut s.menu.look.browser {
+        Some(b) if b.typing && pad => {
+            b.named();
+            true
+        }
         Some(b) if b.typing => b.keys(keys),
         _ => false,
     }
 }
 
-/// The picture's options as they are, written to `file`.
-fn save_look(s: &State, file: &Path) -> Result<(), String> {
-    let entries: Vec<_> = super::share::look_entry(s)
-        .into_iter()
-        .chain(colours(s).into_iter()        .map(|o| {
-            let opt = &s.opts[o];
-            super::share::entry("settings", opt.def.key, opt.wanted.map_or("default", |i| opt.def.choices[i].text))
-        }))
-        .collect();
-    // Only a file like it is written over: another program's `.ini` is no look.
-    if file.exists() {
-        let there = super::presets::read(file).map_err(|e| e.to_string())?;
-        super::share::parse(&super::presets::decode(Some(&there)))?;
-    }
-    super::presets::replace(file, super::share::render(&entries).as_bytes()).map_err(|e| e.to_string())
+/// The picture's options as they are, as a look's file has them.
+fn look_text(s: &State) -> String {
+    let mut entries = vec![super::share::look_entry(s)];
+    entries.extend(colours(s).into_iter().map(|o| {
+        let opt = &s.opts[o];
+        super::share::entry("settings", opt.def.key, opt.wanted.map_or("default", |i| opt.def.choices[i].text))
+    }));
+    super::share::render(&entries)
 }
 
-/// Takes the picture's options from `file`; one it does not name goes back to the game's own.
-fn load_look(s: &mut State, file: &Path) -> Result<(), String> {
+/// The lines of the look in `file`.
+fn read_look(file: &Path) -> Result<browse::Done, String> {
     let bytes = super::presets::read(file).map_err(|e| e.to_string())?;
-    let lines = super::share::parse(&super::presets::decode(Some(&bytes)))?;
-    let plan = super::share::plan(&lines);
+    super::share::parse(&super::presets::decode(Some(&bytes))).map(browse::Done::Read)
+}
+
+/// Writes a look to `file`, over one that is there only if told so (`over`).
+fn write_look(file: &Path, text: &str, over: bool) -> Result<browse::Done, String> {
+    if file.exists() {
+        if !over {
+            return Ok(browse::Done::There);
+        }
+        // Only a file like it is written over: another program's `.ini` is no look.
+        read_look(file)?;
+    }
+    super::presets::replace(file, text.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(browse::Done::Saved)
+}
+
+/// Takes the picture's options from a look's lines; one they do not name goes back to the
+/// game's own.
+fn take_look(s: &mut State, lines: &[super::share::Line]) -> Result<(), String> {
+    let plan = super::share::plan(lines);
     let options = colours(s);
     if !plan.settings.iter().any(|(o, _)| options.contains(o)) {
         return Err(t("look.browse.no_look").to_owned());
     }
+    // (What is loaded is to be seen.)
+    compare(s, false);
+    // (Read by itself: a look of one's own may name a file elsewhere on this PC, an import never does.)
+    let lut = lines.iter().rev().find(|l| l.section == "settings" && l.key == super::LUT_KEY).map(|l| l.value.clone());
+    let lut = lut.filter(|l| crate::cube::can_be(l));
     for o in options {
         if s.opts[o].env.is_none() {
-            let to = plan.settings.iter().find(|(i, _)| *i == o).and_then(|(_, pick)| *pick);
+            let to = match plan.settings.iter().find(|(i, _)| *i == o) {
+                Some((_, pick)) => *pick,
+                // (A table the file says no strength for is meant to be seen.)
+                None if lut.is_some() && s.opts[o].def.key == super::LUT_STRENGTH => s.opts[o].def.choices.len().checked_sub(1),
+                None => None,
+            };
             menu::slide(s, o, to);
         }
     }
-    // (Read by itself: a look of one's own may name a file elsewhere on this PC, an import never does.)
-    let lut = lines.iter().rev().find(|l| l.section == "settings" && l.key == super::LUT_KEY).map(|l| l.value.clone());
-    menu::choose_lut(s, lut.filter(|l| crate::cube::can_be(l)));
+    menu::choose_lut(s, lut);
     menu::settle(s);
     Ok(())
 }
 
+/// The look's file was written or read.
+fn finish(s: &mut State, file: &Path, done: Result<browse::Done, String>) {
+    let (done, key) = match done {
+        Ok(browse::Done::There) => {
+            // It is asked whether to write over it, as for one the list has.
+            if let Some(b) = &mut s.menu.look.browser {
+                b.sure = file.file_name().map(|n| n.to_string_lossy().into_owned());
+            }
+            return;
+        }
+        Ok(browse::Done::Saved) => (Ok(()), "look.browse.saved"),
+        Ok(browse::Done::Read(lines)) => (take_look(s, &lines), "look.browse.loaded"),
+        Err(e) => (Err(e), ""),
+    };
+    say(s, file, done, key);
+}
+
+/// What came of a file picked, for the log and at the menu's foot (`key`: if all is well).
+fn say(s: &mut State, file: &Path, done: Result<(), String>, key: &str) {
+    println!("settings       look: {} {}", file.display(), done.as_ref().map_or_else(|e| format!("not taken ({e})"), |()| key.rsplit('.').next().unwrap_or("").to_owned()));
+    s.menu.note = Some(match done {
+        Ok(()) => {
+            s.menu.look.browser = None;
+            larp_core::i18n::format(key, &[&file.file_stem().unwrap_or_default().to_string_lossy()])
+        }
+        Err(e) => larp_core::i18n::format("look.browse.failed", &[&e]),
+    });
+}
+
 /// A press while the browser is open.
 fn act_in_browser(s: &mut State, act: u32) {
+    if s.menu.look.work.is_some() {
+        // (A file on its way: nothing but leaving. One being written is written all the same.)
+        if act & BACK != 0 {
+            (s.menu.look.browser, s.menu.look.work) = (None, None);
+        }
+        return;
+    }
     let Some(b) = &mut s.menu.look.browser else { return };
     let mut asked = browse::Asked::Nothing;
     if act & UP != 0 {
@@ -613,25 +685,17 @@ fn act_in_browser(s: &mut State, act: u32) {
     match asked {
         browse::Asked::Nothing => {}
         browse::Asked::Close => s.menu.look.browser = None,
-        browse::Asked::Take(file) => {
-            let name = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-            let (done, key) = match purpose {
-                browse::Purpose::SaveLook => (save_look(s, &file), "look.browse.saved"),
-                browse::Purpose::LoadLook => (load_look(s, &file), "look.browse.loaded"),
-                browse::Purpose::PickLut => {
-                    let picked = crate::cube::value_of(&file).map(|look| pick_lut(s, Some(look)));
-                    (picked.ok_or_else(|| file.display().to_string()), "look.lut.picked")
-                }
-            };
-            println!("settings       look: {} {}", file.display(), done.as_ref().map_or_else(|e| format!("not taken ({e})"), |()| key.rsplit('.').next().unwrap_or("").to_owned()));
-            s.menu.note = Some(match done {
-                Ok(()) => {
-                    s.menu.look.browser = None;
-                    larp_core::i18n::format(key, &[&name])
-                }
-                Err(e) => larp_core::i18n::format("look.browse.failed", &[&e]),
-            });
-        }
+        browse::Asked::Take(file, over) => match purpose {
+            browse::Purpose::SaveLook => {
+                let text = look_text(s);
+                s.menu.look.work = Some(browse::Work::begin(file, move |file| write_look(file, &text, over)));
+            }
+            browse::Purpose::LoadLook => s.menu.look.work = Some(browse::Work::begin(file, read_look)),
+            browse::Purpose::PickLut => {
+                let picked = crate::cube::value_of(&file).map(|look| pick_lut(s, Some(look)));
+                say(s, &file, picked.ok_or_else(|| file.display().to_string()), "look.lut.picked");
+            }
+        },
     }
 }
 
@@ -1157,7 +1221,7 @@ fn view(s: &mut State) -> View {
                                 (None, None) if texts == ["off"] => t("menu.choice.original").to_owned(),
                                 _ => with_size(s, opt, opt.wanted, opt.display_text(opt.wanted)),
                             };
-                            Line::Row { label, value, control, dim: unused(s, opt), pending, badge: Some(Badge::of(when)) }
+                            Line::Row { label, value, control, dim: unused(s, opt), pending, badge: out_of_reach(opt).is_none().then(|| Badge::of(when)) }
                         }
                     }
                 }
@@ -1312,7 +1376,7 @@ fn view(s: &mut State) -> View {
             if slider.is_none() {
                 options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
             }
-            let mut notes = Vec::new();
+            let mut notes: Vec<_> = out_of_reach(opt).filter(|key| *key != "status.picture.missing").map(|key| t(key).to_owned()).into_iter().collect();
             if let Some(meant) = slider.and_then(|zero| meaning(opt, zero)) {
                 notes.push(larp_core::i18n::format("look.slider.now", &[&meant]));
             }
@@ -1362,7 +1426,7 @@ fn view(s: &mut State) -> View {
         None => None,
     };
     s.menu.look.scroll.resize(tabs.len(), 0.0);
-    let compact = tabs[tab].name == COLOURS;
+    let compact = matches!(tabs[tab].name, COLOURS | PANELS);
     let frame = draw::Frame::of(compact);
     let mut keys = vec!['Y', 'X', 'T', 'A', 'B'];
     let layout = if let Some(b) = &mut s.menu.look.browser {
@@ -1495,9 +1559,19 @@ fn upscaler_on(s: &State) -> bool {
     opt_of(s, "upscaler").and_then(value_of).is_none_or(|v| v != 0.0)
 }
 
+/// Why an option of the picture does nothing in this run, if so: its message.
+fn out_of_reach(opt: &super::Opt) -> Option<&'static str> {
+    match opt.def.target {
+        Target::Colour(knob) if crate::picture::missing(knob) => Some("status.picture.missing"),
+        Target::Colour(Knob::DepthOfField) if crate::benchflight::depth_of_field_is_off() => Some("look.dof.elsewhere"),
+        _ => None,
+    }
+}
+
 /// Whether the option does nothing as the others stand.
 fn unused(s: &State, opt: &super::Opt) -> bool {
     match opt.def.key {
+        _ if out_of_reach(opt).is_some() => true,
         "scaling_mode" => upscaler_on(s),
         "upscaler_mode" => !upscaler_on(s),
         "color_lut_strength" => s.lut.is_none(),
@@ -1644,6 +1718,54 @@ mod tests {
             }
         }
         assert!(draw::paint(&view(&mut state), 40, 20).is_none(), "too small");
+    }
+
+    /// In every language, at every size of the letters: no row's explanation loses its end, no
+    /// text runs into another, and all of it is on the menu's glass.
+    #[test]
+    fn nothing_is_cut_and_no_text_is_on_another() {
+        let _guard = crate::settings::test_globals();
+        let before = larp_core::i18n::language();
+        let mut wrong = std::collections::BTreeSet::new();
+        for (language, _) in larp_core::i18n::languages() {
+            larp_core::i18n::set_language(Some(language));
+            let mut state = fresh();
+            state.live = true;
+            for tab in 0..tabs(&state).len() {
+                state.menu.look.tab = tab;
+                state.menu.look.row = vec![0; 16];
+                let mut shown = view(&mut state);
+                for (_, _, text) in TEXTS {
+                    for (pad, note) in [(false, None), (true, Some(t("look.pending_restart").to_owned()))] {
+                        (shown.text, shown.pad, shown.foot_note) = (text, pad, note);
+                        let (texts, _) = draw::tests::laid_out(&shown, false);
+                        for (i, a) in texts.iter().enumerate() {
+                            for b in &texts[i + 1..] {
+                                let wide = a.at[2].min(b.at[2]) - a.at[0].max(b.at[0]);
+                                let high = a.at[3].min(b.at[3]) - a.at[1].max(b.at[1]);
+                                if wide > 1.0 && high > 1.0 {
+                                    wrong.insert(format!("{language} tab {tab} at {text}: {:?} on {:?}, {wide:.0} x {high:.0}", a.text, b.text));
+                                }
+                            }
+                            if a.at[0] < 32.0 || a.at[2] > 1888.0 || a.at[1] < 20.0 || a.at[3] > 1076.0 {
+                                wrong.insert(format!("{language} tab {tab} at {text}: {:?} leaves the glass", a.text));
+                            }
+                        }
+                    }
+                }
+                // Every other row's explanation, in the largest letters.
+                let rows = shown.lines.iter().filter(|l| matches!(l, Line::Row { .. })).count();
+                for row in 0..rows {
+                    state.menu.look.row = vec![row; 16];
+                    let shown = View { text: TEXTS.map(|t| t.2).into_iter().fold(1.0, f32::max), ..view(&mut state) };
+                    for cut in draw::tests::laid_out(&shown, true).1 {
+                        wrong.insert(format!("{language} tab {tab}: the explanation of {cut} is cut"));
+                    }
+                }
+            }
+        }
+        larp_core::i18n::set_language(Some(before));
+        assert!(wrong.is_empty(), "{} places:\n{}", wrong.len(), wrong.into_iter().take(60).collect::<Vec<_>>().join("\n"));
     }
 
     /// The whole picture is the menu's ground, as see-through as chosen; a menu at the side
@@ -1821,7 +1943,7 @@ mod tests {
         // It is a settings file: the menu's import takes it as well.
         let plan = super::super::share::plan(&super::super::share::parse(&text).unwrap());
         assert!(plan.skipped.is_empty() && plan.ignored.is_empty());
-        assert_eq!(plan.count(), colours(&s).len());
+        assert_eq!(plan.count(), colours(&s).len() + 1, "and which .cube look, or that there is none");
         // No look is taken from another kind of file, nor another program's file written over.
         let other = dir.join("desktop.ini");
         for text in ["[.ShellClassInfo]\nIcon=1\n", "[legend-settings]\nversion = 1\n[settings]\nresolution = default\n"] {
@@ -1833,6 +1955,16 @@ mod tests {
         assert!(save_look(&s, &other).is_err());
         assert!(std::fs::read_to_string(&other).unwrap().starts_with("[.Shell"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Straight to a look's file and back, as the threads do it.
+    fn save_look(s: &State, file: &Path) -> Result<(), String> {
+        write_look(file, &look_text(s), true).map(|done| assert_eq!(done, browse::Done::Saved))
+    }
+
+    fn load_look(s: &mut State, file: &Path) -> Result<(), String> {
+        let browse::Done::Read(lines) = read_look(file)? else { panic!("read") };
+        take_look(s, &lines)
     }
 
     /// The comparison takes nothing away: every value is the one set once it ends, and it ends
@@ -1867,7 +1999,7 @@ mod tests {
         let row = |s: &State, item: Item| rows(&tabs(s)[tab]).iter().position(|i| *i == item).unwrap();
         let wait = |s: &mut State| {
             let began = std::time::Instant::now();
-            while s.menu.look.browser.as_ref().is_some_and(browse::Browser::is_reading) {
+            while s.menu.look.browser.as_ref().is_some_and(browse::Browser::is_reading) || s.menu.look.work.is_some() {
                 news(s);
                 assert!(began.elapsed().as_secs() < 10);
                 std::thread::sleep(std::time::Duration::from_millis(2));
@@ -1882,15 +2014,31 @@ mod tests {
         assert_eq!(picked(&shown).0, "Look 1");
         assert_eq!(shown.words.buttons.len(), 2);
         act_on(&mut s, CONFIRM);
-        assert!(s.menu.look.browser.is_none() && dir.join("looks").join("Look 1.ini").is_file());
+        wait(&mut s);
+        let file = dir.join("looks").join("Look 1.ini");
+        assert!(s.menu.look.browser.is_none() && file.is_file());
         assert!(s.menu.note.is_some());
+        // Over one that is there only after asking, also before its folder is read.
+        let kept = std::fs::read(&file).unwrap();
+        s.opts[o].wanted = Some(90);
+        browse(&mut s, browse::Purpose::SaveLook);
+        s.menu.look.browser.as_mut().unwrap().name = "Look 1".to_owned();
+        act_on(&mut s, CONFIRM);
+        wait(&mut s);
+        assert_eq!((s.menu.look.browser.as_ref().unwrap().sure.as_deref(), std::fs::read(&file).unwrap() == kept), (Some("Look 1.ini"), true));
+        act_on(&mut s, CONFIRM);
+        wait(&mut s);
+        assert!(s.menu.look.browser.is_none() && std::fs::read(&file).unwrap() != kept);
         s.opts[o].wanted = None;
+        compare(&mut s, true);
         s.menu.look.row[tab] = row(&s, Item::LoadLook);
         act_on(&mut s, CONFIRM);
         wait(&mut s);
         assert_eq!(view(&mut s).picked, 2, "on the look, under the way up");
         act_on(&mut s, CONFIRM);
-        assert_eq!((s.opts[o].wanted, s.menu.look.browser.is_none()), (Some(80), true));
+        wait(&mut s);
+        assert_eq!((s.opts[o].wanted, s.menu.look.browser.is_none()), (Some(90), true));
+        assert!(!s.menu.look.comparing, "what is loaded is seen");
         // Back leaves it, and the tab is as it was.
         act_on(&mut s, CONFIRM);
         act_on(&mut s, BACK);
@@ -1983,7 +2131,15 @@ mod tests {
         assert_eq!(kept().as_deref(), Some("default"));
         load_look(&mut s, &file).unwrap();
         assert_eq!(s.lut.as_deref(), elsewhere.to_str());
-        let without: String = std::fs::read_to_string(&file).unwrap().lines().filter(|l| !l.starts_with("color_lut =")).map(|l| format!("{l}\n")).collect();
+        // (One written by hand, without a strength, is laid on whole.)
+        let text = std::fs::read_to_string(&file).unwrap();
+        let of_strength = |text: &str| text.lines().filter(|l| !l.starts_with("color_lut_strength")).map(|l| format!("{l}\n")).collect::<String>();
+        s.opts[strength].wanted = Some(10);
+        std::fs::write(&file, of_strength(&text)).unwrap();
+        load_look(&mut s, &file).unwrap();
+        assert_eq!(s.opts[strength].wanted, s.opts[strength].def.choices.len().checked_sub(1));
+        std::fs::write(&file, &text).unwrap();
+        let without: String = text.lines().filter(|l| !l.starts_with("color_lut =")).map(|l| format!("{l}\n")).collect();
         std::fs::write(&file, without.replace("default", "0")).unwrap();
         load_look(&mut s, &file).unwrap();
         assert_eq!(s.lut, None);
@@ -2032,8 +2188,22 @@ mod tests {
             assert_eq!((b.name.as_str(), b.typing), ("mfqe 7", false));
             assert!(!menu::classic(s) && s.menu.look.tab == tab && !s.menu.look.ask_reset);
         }
+        // A pad ends the writing with any of its buttons, and stays in the browser.
+        {
+            let mut guard = state();
+            let s = guard.as_mut().unwrap();
+            s.menu.look.browser.as_mut().unwrap().typing = true;
+            assert!(type_into(s, &[], true));
+            let b = s.menu.look.browser.as_ref().unwrap();
+            assert_eq!((b.name.as_str(), b.typing), ("mfqe 7", false));
+        }
         // The next Enter saves it under that name.
         press(CONFIRM, 0x0D);
+        let began = std::time::Instant::now();
+        while state().as_ref().unwrap().menu.look.work.is_some() {
+            assert!(began.elapsed().as_secs() < 10);
+            assert!(input_with_state(0, 0, &[]));
+        }
         assert!(dir.join("looks").join("mfqe 7.ini").is_file());
         input_with_state(menu::TOGGLE, 0, &[0x79]);
         *state() = None;

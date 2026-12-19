@@ -167,6 +167,13 @@ if ($FromPrebuilt -ne "") {
 Write-Host "[3/4] Staging and verifying shader-replace tree..." -ForegroundColor Cyan
 $shaderCount = Swap-ShaderReplaceTree -SourceDir $sourceShaderDir -DestParent $TargetDir -UseReleaseScript $useReleaseScript
 
+# The looks for F10's "Color & LUT" tab. (One built before there were any has none.)
+$lutSource = if ($FromPrebuilt -ne "") { Join-Path $prebuilt "luts" } else { Join-Path $RepoRoot "luts" }
+$looks = @(Get-ChildItem -LiteralPath $lutSource -Filter "*.cube" -File -ErrorAction SilentlyContinue)
+if ($FromPrebuilt -eq "" -and $looks.Count -lt 10) {
+    Fail "Color looks are missing: $($looks.Count) of 10 files in $lutSource"
+}
+
 Write-Host "[4/4] Updating Legend-FAC.exe (preserving data\, cache\, controls.ini, settings)..." -ForegroundColor Cyan
 $destExe = Join-Path $TargetDir "Legend-FAC.exe"
 $tmpExe = Join-Path $TargetDir "Legend-FAC.exe.tmp"
@@ -179,13 +186,12 @@ if ($srcHash -ne $tmpHash) {
 }
 Move-Item -LiteralPath $tmpExe -Destination $destExe -Force
 
-# The looks for F10's "Color & LUT" tab. One's own .cube files in the folder stay.
-$lutSource = if ($FromPrebuilt -ne "") { Join-Path $prebuilt "luts" } else { Join-Path $RepoRoot "luts" }
+# One's own .cube files in the folder stay.
 $lutCount = 0
-if (Test-Path -LiteralPath $lutSource -PathType Container) {
+if ($looks.Count -gt 0) {
     $lutTarget = Join-Path $TargetDir "luts"
     New-Item -ItemType Directory -Path $lutTarget -Force | Out-Null
-    foreach ($look in Get-ChildItem -LiteralPath $lutSource -Filter "*.cube" -File) {
+    foreach ($look in $looks) {
         $copy = Join-Path $lutTarget $look.Name
         Copy-Item -LiteralPath $look.FullName -Destination $copy -Force
         if ((Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $look.FullName -Algorithm SHA256).Hash) {

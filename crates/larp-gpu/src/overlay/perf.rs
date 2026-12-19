@@ -3,7 +3,8 @@
 //! (one column: these with a graph of the last seconds' frame times, the card's load and memory),
 //! the dashboard (two columns: the memory by pool, the processor, the pipelines and what the PC is
 //! made of too) and off. Shown from the start with `LARP_PERF_OVERLAY` (`mini`, `compact`, or `1`,
-//! `medium` or `full` for the dashboard). The settings menu, in the middle, shows beside it.
+//! `medium` or `full` for the dashboard). While the settings menu is at the left, it stands at the
+//! right; under one that takes the whole picture it waits.
 //!
 //! Hidden, a present reads one atomic here (and, at most every 50 ms, F9: [`poll_key`]). Shown,
 //! each of the title's frames at the host's present notes its time, a few plain stores; the

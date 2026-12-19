@@ -62,13 +62,17 @@ fn mix(a: [f32; 3], b: [f32; 3], part: f32) -> [f32; 3] {
     std::array::from_fn(|i| a[i] + (b[i] - a[i]) * part)
 }
 
+/// As the title's settings come.
+const AS_IT_COMES: Holds = Holds::Screen { gamma: 2.4 };
+
 /// What the program makes of a table's entry.
 fn expected(look: &Look, strength: f32, holds: Holds, white: f32, colour: [f32; 3]) -> [f32; 3] {
     match holds {
-        Holds::Screen => {
+        Holds::Screen { gamma } => {
             let screen = colour.map(|v| v.clamp(0.0, 1.0));
-            let mixed = mix(screen, looked_up(look, screen), strength);
-            std::array::from_fn(|i| mixed[i] + colour[i] - screen[i])
+            let made_for = screen.map(|v| v.powf(gamma / 2.4));
+            let mixed = mix(made_for, looked_up(look, made_for), strength);
+            std::array::from_fn(|i| mixed[i].max(0.0).powf(2.4 / gamma) + colour[i] - screen[i])
         }
         Holds::Light => {
             let shown = colour.map(|v| v.max(0.0));
@@ -121,7 +125,12 @@ fn the_program_gets_the_look_as_it_is() {
     let a = Asked::of(&l, 0.25, Holds::Light, 64);
     assert_eq!((a.strength, a.light, a.side, a.edge), (0.25, 1, 64, 33));
     assert_eq!((a.low, a.per), ([-0.5, 0.0, 0.0], [0.5, 1.0, 0.25]));
-    assert_eq!(Asked::of(&l, 1.0, Holds::Screen, 64).light, 0);
+    let screen = |gamma: f32| Asked::of(&l, 1.0, Holds::Screen { gamma }, 64);
+    assert_eq!((screen(2.4).light, screen(2.4).to_look, a.to_look), (0, 1.0, 1.0), "nothing to take there and back");
+    assert_eq!((screen(1.6).to_look, screen(3.2).to_look), (1.6 / 2.4, 3.2 / 2.4));
+    for no_gamma in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        assert_eq!(screen(no_gamma).to_look, 1.0, "{no_gamma}");
+    }
     // The shader's own layout: three rows of 16 bytes.
     assert_eq!((std::mem::offset_of!(Asked, low), std::mem::offset_of!(Asked, per)), (16, 32));
 }
@@ -134,11 +143,54 @@ fn the_program_compiles() {
 #[test]
 fn a_look_that_changes_nothing_changes_nothing() {
     let same = look(33, |c| c);
-    for holds in [Holds::Screen, Holds::Light] {
+    for holds in [AS_IT_COMES, Holds::Screen { gamma: 1.8 }, Holds::Light] {
         for colour in [[0.0; 3], [0.2, 0.5, 0.9], [1.0; 3], [4.0, 0.1, 0.0], [-0.1, 0.3, 1.2]] {
             let out = expected(&same, 1.0, holds, 1.5, colour);
             assert!((0..3).all(|i| (out[i] - colour[i]).abs() < 2e-5 * colour[i].abs().max(1.0)), "{holds:?} {colour:?} {out:?}");
         }
+    }
+}
+
+/// The look is the same light on the screen with any gamma of the title's settings.
+#[test]
+fn a_look_does_not_hang_on_the_titles_gamma() {
+    let l = bent(33);
+    let light = [0.03f32, 0.2, 0.7];
+    let shown = |gamma: f32| expected(&l, 0.7, Holds::Screen { gamma }, 0.0, light.map(|v| v.powf(1.0 / gamma))).map(|v| v.powf(gamma));
+    let as_it_comes = shown(2.4);
+    for gamma in [1.6, 2.0, 2.8, 3.2] {
+        let other = shown(gamma);
+        assert!((0..3).all(|i| (other[i] - as_it_comes[i]).abs() < 1e-4), "{gamma}: {other:?} {as_it_comes:?}");
+    }
+}
+
+/// Entries that do not reach the card are sent for again, a few times; then it is said why.
+#[test]
+fn a_look_lost_on_its_way_is_sent_again_and_then_given_up() {
+    let c = Chosen::new(look(2, |c| c));
+    for n in 1..=TRIES {
+        assert!(c.lost.get().is_none());
+        c.asked.store(true, Relaxed);
+        c.failed(format!("no memory {n}"));
+        assert_eq!(c.asked.load(Relaxed), n == TRIES, "{n}");
+    }
+    assert_eq!(c.lost.get().unwrap(), "no memory 3");
+}
+
+/// Only a cube of entries is taken for the tone table.
+#[test]
+fn another_texture_is_let_by() {
+    let cube = |w: u64, h: u32, d: u16| D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        Width: w,
+        Height: h,
+        DepthOrArraySize: d,
+        ..Default::default()
+    };
+    assert!(a_table(&cube(64, 64, 64)) && a_table(&cube(33, 33, 33)));
+    let flat = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, ..cube(64, 64, 64) };
+    for other in [cube(160, 90, 64), cube(64, 64, 1), cube(1, 1, 1), cube(512, 512, 512), flat] {
+        assert!(!a_table(&other));
     }
 }
 
@@ -380,11 +432,14 @@ fn a_look_is_laid_over_a_table_on_a_device() {
             continue;
         }
         for (what, look, part, holds, values, passes) in [
-            ("a look, SDR", bent(33), 1.0, Holds::Screen, &screen, 1),
-            ("half a look, SDR, twice", bent(17), 0.5, Holds::Screen, &screen, 2),
+            ("a look, SDR", bent(33), 1.0, AS_IT_COMES, &screen, 1),
+            ("half a look, SDR, twice", bent(17), 0.5, AS_IT_COMES, &screen, 2),
+            ("a look, SDR, gamma 1.8", bent(33), 1.0, Holds::Screen { gamma: 1.8 }, &screen, 1),
+            ("half a look, SDR, gamma 3", bent(17), 0.5, Holds::Screen { gamma: 3.0 }, &screen, 2),
+            ("no change, SDR, gamma 2", look(33, |c| c), 1.0, Holds::Screen { gamma: 2.0 }, &screen, 1),
             ("a look, HDR10", bent(33), 1.0, Holds::Light, &light, 1),
             ("half a look, HDR10, three times", bent(65), 0.5, Holds::Light, &light, 3),
-            ("no change, SDR", look(33, |c| c), 1.0, Holds::Screen, &screen, 1),
+            ("no change, SDR", look(33, |c| c), 1.0, AS_IT_COMES, &screen, 1),
             ("no change, HDR10", look(33, |c| c), 1.0, Holds::Light, &light, 1),
         ] {
             let got = on_a_device(&device, &look, part, holds, values, passes);

@@ -500,7 +500,9 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     if s.menu.open {
         // A folder was read, or a name is being written for a look.
         let news = super::look::news(s);
-        let typed = pressed & TOGGLE == 0 && super::look::type_into(s, raw_vks);
+        // (Enter and Esc are keys a name is written with; without them it is the pad's A or B.)
+        let by_pad = pressed & (CONFIRM | BACK) != 0 && !raw_vks.iter().any(|vk| matches!(vk, 0x0D | 0x1B));
+        let typed = pressed & TOGGLE == 0 && super::look::type_into(s, raw_vks, by_pad);
         if news || typed {
             show(s);
         }

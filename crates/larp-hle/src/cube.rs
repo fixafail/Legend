@@ -70,8 +70,22 @@ fn on_a_drive(value: &str) -> bool {
     b.len() > 3 && b[0].is_ascii_alphabetic() && &b[1..3] == b":\\"
 }
 
+/// Whether Windows keeps `name` for a device, whatever ending it has: opened, such a "file" may
+/// never answer.
+pub fn is_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+        return true;
+    }
+    let port = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"));
+    port.is_some_and(|n| n.chars().count() == 1 && n.chars().all(|c| c.is_ascii_digit() || matches!(c, '\u{b9}' | '\u{b2}' | '\u{b3}')))
+}
+
 /// The file a kept value stands for, if it can be one.
 fn file_of(folder: &Path, value: &str) -> Option<PathBuf> {
+    if value.split(['\\', '/']).any(is_device) {
+        return None;
+    }
     if on_a_drive(value) {
         let file = PathBuf::from(value);
         return is_cube(&file).then_some(file);

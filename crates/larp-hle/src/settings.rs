@@ -31,7 +31,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, LUT_KEY, SETTINGS, Setting, Target, When, size, size_of};
+use larp_game::settings::{BLOCK_SIZE, Kind, LUT_KEY, LUT_STRENGTH, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, STYLE, TOGGLE, UP, from_pad,
@@ -797,6 +797,13 @@ pub fn load(path: PathBuf) {
                 file::values(o.def)
             ),
         }
+    }
+    // (A look the file says no strength for, written by hand, is meant to be seen.)
+    if lut.is_some()
+        && !file.entries().any(|e| e.key == LUT_STRENGTH)
+        && let Some(o) = opts.iter_mut().find(|o| o.def.key == LUT_STRENGTH)
+    {
+        o.wanted = o.def.choices.len().checked_sub(1);
     }
     for o in &mut opts {
         o.running = o.wanted;

@@ -16,7 +16,7 @@
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::hostmem::{Place, Pool};
 
@@ -122,7 +122,7 @@ impl Minute {
 pub(super) enum Bound {
     Gpu,
     Cpu,
-    /// The card waits and the rate sits at one of the title's caps.
+    /// The card waits and the rate sits at one of the title's caps or a screen's.
     Cap,
 }
 
@@ -135,20 +135,48 @@ impl Bound {
         }
     }
 
-    /// `busy`: the card's busy share of the last second in percent.
-    fn of(busy: Option<f32>, fps: f32) -> Option<Bound> {
+    /// `busy`: the card's busy share of the last second in percent; `screens`: how often a second
+    /// the screens there are show a picture.
+    fn of(busy: Option<f32>, fps: f32, screens: &[f32]) -> Option<Bound> {
         let busy = busy?;
         if fps <= 0.0 {
             return None;
         }
         Some(if busy >= 95.0 {
             Bound::Gpu
-        } else if [30.0f32, 40.0, 60.0].iter().any(|cap| (fps - cap).abs() <= cap * 0.015) {
+        } else if [30.0f32, 40.0, 60.0].into_iter().chain(screens.iter().flat_map(|&hz| caps(hz))).any(|cap| (fps - cap).abs() <= cap * 0.015) {
             Bound::Cap
         } else {
             Bound::Cpu
         })
     }
+}
+
+/// Where a screen of `hz` holds the rate: at its own with vertical sync, at half of it when a
+/// frame misses its turn, and a little under it with Reflex (hz - hz² / 3600).
+fn caps(hz: f32) -> [f32; 3] {
+    [hz, hz / 2.0, hz - hz * hz / 3600.0]
+}
+
+/// How often a second each screen in use shows a picture.
+fn screens() -> Vec<f32> {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    let mut rates = Vec::new();
+    // SAFETY: plain questions answered into structures that say their size.
+    unsafe {
+        let mut device = DISPLAY_DEVICEW { cb: size_of::<DISPLAY_DEVICEW>() as u32, ..std::mem::zeroed() };
+        let mut n = 0;
+        while n < 16 && EnumDisplayDevicesW(std::ptr::null(), n, &mut device, 0) != 0 {
+            n += 1;
+            let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..std::mem::zeroed() };
+            let used = device.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP != 0;
+            // (0 and 1 stand for a rate Windows does not know.)
+            if used && EnumDisplaySettingsW(device.DeviceName.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) != 0 && mode.dmDisplayFrequency > 1 {
+                rates.push(mode.dmDisplayFrequency as f32);
+            }
+        }
+    }
+    rates
 }
 
 /// One part of the card's memory in the pools' bar.
@@ -232,12 +260,21 @@ pub(super) struct Specs {
     pub(super) build: String,
 }
 
+/// The least time a rate is figured over.
+const LEAST: Duration = Duration::from_millis(250);
+
 /// Reads the figures, keeping what rates are figured from.
 #[derive(Default)]
 pub(super) struct Reader {
     /// The presents' count and when it was read.
     presents: Option<(Instant, u64)>,
+    /// The presents a second there were then.
+    shown: Option<f32>,
     processor: Option<Processor>,
+    /// The processor's load there was then: the game's part and the whole, 0 to 1.
+    load: Option<[f32; 2]>,
+    /// [`screens`], asked again every few seconds.
+    screens: Option<(Instant, Vec<f32>)>,
 }
 
 /// The processor time spent so far, in 100 ns: by the game, by the whole
@@ -299,17 +336,25 @@ impl Reader {
         let (each, name, _, streamline) = perf::generation();
         let presents = perf::presents();
         let now = Instant::now();
-        let before = self.presents.replace((now, presents));
-        let screen_fps = match before {
+        // (A rate over a few milliseconds, as when the size was just changed, is not one: the
+        // last one stands.)
+        match self.presents {
+            Some((at, _)) if now.duration_since(at) < LEAST => {}
+            before => {
+                self.shown = before.map(|(at, count)| presents.saturating_sub(count) as f32 / now.duration_since(at).as_secs_f32());
+                self.presents = Some((now, presents));
+            }
+        }
+        let screen_fps = match self.shown {
             _ if each < 2 || fps <= 0.0 => None,
             // (Through Streamline our presents are the title's: the generated ones are its own.)
             _ if streamline => Some(fps * each as f32),
-            Some((at, count)) if now > at => {
-                Some(presents.saturating_sub(count) as f32 / now.duration_since(at).as_secs_f32())
-            }
-            _ => None,
+            shown => shown,
         };
         let [busy, copied_mb] = perf::card_second();
+        if self.screens.as_ref().is_none_or(|s| s.0.elapsed() > Duration::from_secs(10)) {
+            self.screens = Some((now, screens()));
+        }
         let mut f = Figures {
             fps,
             frame_ms,
@@ -319,11 +364,11 @@ impl Reader {
             misses: crate::shader_cache::counts().1,
             busy,
             copied_mb,
-            bound: Bound::of(busy, fps),
+            bound: Bound::of(busy, fps, &self.screens.as_ref().expect("asked above").1),
             ..Figures::default()
         };
         if !detail {
-            self.processor = None;
+            (self.processor, self.load) = (None, None);
             return f;
         }
         f.graph = within(newest(first), GRAPH_OVER_MS);
@@ -333,9 +378,12 @@ impl Reader {
     }
 
     fn detail(&mut self, each: u32, generator: &str) -> Detail {
-        let processor = Processor::now();
-        let before = std::mem::replace(&mut self.processor, processor);
-        let cpu = processor.zip(before).and_then(|(now, before)| now.since(before));
+        if self.processor.as_ref().is_none_or(|p| p.at.elapsed() >= LEAST) {
+            let processor = Processor::now();
+            let before = std::mem::replace(&mut self.processor, processor);
+            self.load = processor.zip(before).and_then(|(now, before)| now.since(before));
+        }
+        let cpu = self.load;
         let [made, loaded, making, waiting] = crate::pipeline::host_counts();
         let mut badges = Vec::new();
         let upscaler = crate::dlss::upscaler();
@@ -581,6 +629,22 @@ mod tests {
         assert_eq!(newest(FIRST.load(Relaxed)).collect::<Vec<_>>(), [10.0]);
     }
 
+    /// Painted again at once, as when the size was changed, the panel keeps the load it had: none
+    /// is figured over a few milliseconds.
+    #[test]
+    fn no_rate_is_over_a_few_milliseconds() {
+        let mut reader = Reader::default();
+        reader.detail(1, "");
+        let first = reader.processor.expect("Windows says").at;
+        reader.load = Some([31.0, 38.0]);
+        assert_eq!(reader.detail(1, "").cpu, Some([31.0, 38.0]));
+        assert_eq!(reader.processor.unwrap().at, first);
+        reader.presents = Some((Instant::now(), 0));
+        reader.shown = Some(174.0);
+        reader.read(false);
+        assert_eq!(reader.shown, Some(174.0));
+    }
+
     #[test]
     fn the_ring_keeps_the_newest_when_it_goes_round() {
         let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
@@ -621,12 +685,17 @@ mod tests {
 
     #[test]
     fn what_holds_the_rate_back_follows_the_cards_idle_time() {
-        assert_eq!(Bound::of(None, 90.0), None, "no card clock, no claim");
-        assert_eq!(Bound::of(Some(99.0), 0.0), None);
-        assert_eq!(Bound::of(Some(98.0), 60.0), Some(Bound::Gpu));
-        assert_eq!(Bound::of(Some(70.0), 59.9), Some(Bound::Cap));
-        assert_eq!(Bound::of(Some(70.0), 30.1), Some(Bound::Cap));
-        assert_eq!(Bound::of(Some(70.0), 87.0), Some(Bound::Cpu));
+        assert_eq!(Bound::of(None, 90.0, &[]), None, "no card clock, no claim");
+        assert_eq!(Bound::of(Some(99.0), 0.0, &[]), None);
+        assert_eq!(Bound::of(Some(98.0), 60.0, &[]), Some(Bound::Gpu));
+        assert_eq!(Bound::of(Some(70.0), 59.9, &[]), Some(Bound::Cap));
+        assert_eq!(Bound::of(Some(70.0), 30.1, &[]), Some(Bound::Cap));
+        assert_eq!(Bound::of(Some(70.0), 87.0, &[]), Some(Bound::Cpu));
+        assert_eq!(Bound::of(Some(70.0), 87.0, &[60.0, 144.0]), Some(Bound::Cpu));
+        // A screen's own rate, half of it, and what Reflex leaves below it.
+        for at_the_screen in [144.0, 72.0, 138.2] {
+            assert_eq!(Bound::of(Some(70.0), at_the_screen, &[144.0]), Some(Bound::Cap), "{at_the_screen}");
+        }
     }
 
     #[test]

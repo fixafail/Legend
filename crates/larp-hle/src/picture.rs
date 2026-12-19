@@ -40,6 +40,8 @@ const PACKET_CALL: (usize, usize) = (0x0163_04A1, 0x00CA_40B0);
 const TABLE_CALL: (usize, usize) = (0x017B_DA73, 0x0101_C9E0);
 const TABLE_DONE: (usize, usize) = (0x017B_DA78, 0x04EC_8B40);
 const TABLE_FOR: usize = 0x12C;
+/// In the same block: the gamma an ordinary screen's table is written with (2.4, or as set).
+const TABLE_GAMMA: usize = 0x124;
 
 /// The render packets, their size, and which of them is being filled.
 const PACKETS: usize = 0x0918_8CD0;
@@ -88,6 +90,8 @@ static TRIED: AtomicBool = AtomicBool::new(false);
 static FLARES: AtomicU32 = AtomicU32::new(0);
 static LOCAL: AtomicU32 = AtomicU32::new(0);
 static DOF_MODE: AtomicI32 = AtomicI32::new(0);
+/// Where that mode was read: it is given back to no other manager.
+static DOF_OF: AtomicUsize = AtomicUsize::new(0);
 
 fn value(knob: Knob) -> i32 {
     VALUES[knob as usize].load(Ordering::Relaxed)
@@ -132,6 +136,9 @@ fn bit(knob: Knob) -> u32 {
 }
 
 fn refresh() {
+    // (The menu and the thread that reads a look both come here: the last one is to see all.)
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let wanted = if COMPARING.load(Ordering::Relaxed) {
         0
     } else {
@@ -165,8 +172,7 @@ fn times(steps: i32) -> f32 {
     1.0 + steps as f32 / 100.0
 }
 
-/// Of the dark, middle or bright parts. No mix of the three turns a darker tone into a
-/// brighter one up to this range (computed with the title's own shader, with `BORDERS`).
+/// Of the dark, middle or bright parts, as far as [`put_tones`] lets them go.
 fn zone_ev(steps: i32) -> f32 {
     0.6 * steps as f32 / 100.0
 }
@@ -207,9 +213,13 @@ pub fn meaning(knob: Knob, steps: i32) -> Option<String> {
 type Tones = [u32; 101];
 const GROUP: usize = 24;
 const OFFSET: usize = 3;
+const GAMMA: usize = 7;
 const GAIN: usize = 11;
 const SATURATION: usize = 15;
 const CONTRAST: usize = 19;
+const PIVOT: usize = 20;
+/// The borders, after the groups.
+const ENDS: usize = 96;
 const TONES_ON: usize = 100;
 /// Where shadows end and highlights begin when the title's own block is off (scene light;
 /// middle grey is 0.18).
@@ -223,6 +233,8 @@ const KELVIN: usize = 3;
 const TINT: usize = 4;
 const KELVIN_NEUTRAL: usize = 5;
 const NEUTRAL_KELVIN: f32 = 6500.0;
+/// What the title itself lets the temperature be.
+const KELVINS: [f32; 2] = [2_500.0, 40_000.0];
 
 /// The block that changes nothing.
 fn neutral_tones() -> Tones {
@@ -231,12 +243,112 @@ fn neutral_tones() -> Tones {
         for i in 4..20 {
             tones[group * GROUP + i] = 1.0f32.to_bits();
         }
-        tones[group * GROUP + 20] = 0.18f32.to_bits();
+        tones[group * GROUP + PIVOT] = 0.18f32.to_bits();
     }
     for (i, border) in BORDERS.iter().enumerate() {
-        tones[96 + i] = border.to_bits();
+        tones[ENDS + i] = border.to_bits();
     }
     tones
+}
+
+/// The scene light of the steps a block is followed along: those of the title's own table (33
+/// over 14 stops) that a picture's tones lie in, and between each two another.
+const STEPS: usize = 49;
+
+fn step_light(step: usize) -> f32 {
+    0.18 * (((step + 12) as f32 / 64.0 - 0.418_38) * 14.0).exp2()
+}
+
+/// Per step, per colour, per zone: see [`parts_of`].
+type Parts = [[[f32; 3]; 3]; STEPS];
+
+/// What a block makes of grey of those steps: for each, what its shadows, midtones and
+/// highlights give it, in each of red, green and blue. (The title's own formula, compared with
+/// its shader for blocks of random numbers: within 0.002 %.)
+fn parts_of(tones: &Tones) -> Box<Parts> {
+    let f = |at: usize| f32::from_bits(tones[at]);
+    // A number of the group for all tones and the zone's, for one colour and for all of them.
+    let of = |group: usize, all: usize, colour: usize| [f(all - 3 + colour), f(all), f(group * GROUP + all - 3 + colour), f(group * GROUP + all)];
+    let times = |n: [f32; 4]| n.iter().product::<f32>();
+    let smooth = |from: f32, to: f32, v: f32| {
+        let t = ((v - from) / (to - from)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let mut parts = Box::new([[[0.0; 3]; 3]; STEPS]);
+    for (step, colours) in parts.iter_mut().enumerate() {
+        let light = step_light(step);
+        let dark = 1.0 - smooth(0.0, f(ENDS), light);
+        let bright = smooth(f(ENDS + 1), f(ENDS + 2), light);
+        for (colour, zones) in colours.iter_mut().enumerate() {
+            for (zone, (part, weight)) in zones.iter_mut().zip([dark, 1.0 - dark - bright, bright]).enumerate() {
+                let group = zone + 1;
+                let pivot = f(group * GROUP + PIVOT);
+                let contrasted = pivot * (light / pivot).powf(times(of(group, CONTRAST, colour)));
+                let raised = contrasted + of(group, OFFSET, colour).iter().sum::<f32>();
+                *part = weight * raised.max(0.0).powf(1.0 / times(of(group, GAMMA, colour))) * times(of(group, GAIN, colour));
+            }
+        }
+    }
+    parts
+}
+
+/// Whether no tone of `parts`, its zones taken `gains` times, comes out darker than one below
+/// it, and each that rose `before` keeps half of that, up to `least`. Where the tones fell
+/// before (that is the title's own picture), they fall no further.
+fn in_order(parts: &Parts, gains: [f32; 3], before: &Parts, least: f32) -> bool {
+    let shown = |of: &Parts, step: usize, colour: usize, gains: [f32; 3]| of[step][colour].iter().zip(gains).map(|(p, g)| p * g).sum::<f32>();
+    (1..STEPS).all(|step| {
+        (0..3).all(|colour| {
+            let [below, above] = [step - 1, step].map(|s| shown(parts, s, colour, gains));
+            let [below0, above0] = [step - 1, step].map(|s| shown(before, s, colour, [1.0; 3]));
+            let rise = if below0 > 0.0 { above0 / below0 - 1.0 } else { 0.0 };
+            above >= below * (1.0 + if rise > 0.0 { (rise / 2.0).min(least) } else { rise })
+        })
+    })
+}
+
+/// The most of a change, up to 1, that `keeps` the tones' order.
+fn share(keeps: impl Fn(f32) -> bool) -> f32 {
+    if keeps(1.0) {
+        return 1.0;
+    }
+    let (mut takes, mut not) = (0.0, 1.0);
+    for _ in 0..7 {
+        let half = (takes + not) / 2.0;
+        *(if keeps(half) { &mut takes } else { &mut not }) = half;
+    }
+    takes
+}
+
+/// From one of those steps to the next (0.22 stops) a tone stays at least this much brighter
+/// with the zones changed, if it was twice that.
+const LEAST_RISE: f32 = 0.01;
+
+/// The changes of the tones put on the title's block, as far as brighter stays brighter. Tones
+/// turn over where neighbours go opposite ways by more than lies between them: in a bright sky
+/// with flat contrast and the zones pulled apart, or in the dark once it is lifted.
+fn put_tones(tones: &mut Tones, lift: f32, contrast: f32, evs: [f32; 3]) {
+    let own = *tones;
+    let flat = |share: f32| {
+        let mut t = own;
+        with(&mut t[OFFSET], |v| v + lift * share);
+        with(&mut t[CONTRAST], |v| v * (1.0 + (contrast - 1.0) * share));
+        t
+    };
+    // (Steeper ones cannot.)
+    if lift > 0.0 || contrast < 1.0 {
+        let before = parts_of(&own);
+        *tones = flat(share(|share| in_order(&parts_of(&flat(share)), [1.0; 3], &before, 0.0)));
+    } else {
+        *tones = flat(1.0);
+    }
+    if evs != [0.0; 3] {
+        let parts = parts_of(tones);
+        let share = share(|share| in_order(&parts, evs.map(|ev| (ev * share).exp2()), &parts, LEAST_RISE));
+        for (group, ev) in evs.into_iter().enumerate() {
+            with(&mut tones[(group + 1) * GROUP + GAIN], |v| v * (ev * share).exp2());
+        }
+    }
 }
 
 fn with(at: &mut u32, change: impl Fn(f32) -> f32) {
@@ -252,12 +364,22 @@ fn grade_tones(tones: &mut Tones, of: impl Fn(Knob) -> i32) -> bool {
     if tones[TONES_ON] & 0xFF == 0 {
         *tones = neutral_tones();
     }
-    with(&mut tones[OFFSET], |v| v + lift(of(Brightness)));
-    with(&mut tones[CONTRAST], |v| v * times(of(Contrast)));
-    with(&mut tones[SATURATION], |v| v * times(of(Saturation)));
-    for (group, knob) in [Shadows, Midtones, Highlights].into_iter().enumerate() {
-        with(&mut tones[(group + 1) * GROUP + GAIN], |v| v * zone_ev(of(knob)).exp2());
+    let changes = (lift(of(Brightness)), times(of(Contrast)), [Shadows, Midtones, Highlights].map(|knob| zone_ev(of(knob))));
+    if changes != (0.0, 1.0, [0.0; 3]) {
+        // (The title's block is the same for many frames: what was worked out for it stands.)
+        thread_local! {
+            static LAST: std::cell::Cell<Option<(Tones, (f32, f32, [f32; 3]), Tones)>> = const { std::cell::Cell::new(None) };
+        }
+        let own = *tones;
+        match LAST.get().filter(|l| (l.0, l.1) == (own, changes)) {
+            Some((.., then)) => *tones = then,
+            None => {
+                put_tones(tones, changes.0, changes.1, changes.2);
+                LAST.set(Some((own, changes, *tones)));
+            }
+        }
     }
+    with(&mut tones[SATURATION], |v| v * times(of(Saturation)));
     tones[TONES_ON] = tones[TONES_ON] & !0xFF | 1;
     true
 }
@@ -273,7 +395,10 @@ fn grade_balance(balance: &mut Balance, of: impl Fn(Knob) -> i32) -> bool {
         balance[KELVIN_NEUTRAL] = NEUTRAL_KELVIN.to_bits();
         balance[BALANCE_ON] = 1;
     }
-    with(&mut balance[KELVIN], |v| (v + warmer).clamp(1_700.0, 15_000.0));
+    if warmer != 0.0 {
+        // (Within the title's own range, or where it is already outside of it.)
+        with(&mut balance[KELVIN], |v| (v + warmer).clamp(KELVINS[0].min(v), KELVINS[1].max(v)));
+    }
     with(&mut balance[TINT], |v| v + tinted);
     true
 }
@@ -352,11 +477,11 @@ unsafe fn change_packet(packet: *mut u8, of: impl Fn(Knob) -> i32) {
 }
 
 /// One of the title's switches held off while `to_do` has the bit `off`, its own value kept
-/// (`kept`) and given back afterwards.
+/// (`kept`) and given back afterwards, unless the effect is gone meanwhile (`there`).
 ///
 /// # Safety
 /// `at` is the title's byte.
-unsafe fn hold_off(at: *mut u8, to_do: &AtomicU32, off: u32, kept: u32, own: &AtomicU32) {
+unsafe fn hold_off(at: *mut u8, to_do: &AtomicU32, off: u32, kept: u32, own: &AtomicU32, there: impl Fn() -> bool) {
     let work = to_do.load(Ordering::Relaxed);
     // SAFETY: the caller's byte.
     unsafe {
@@ -368,7 +493,7 @@ unsafe fn hold_off(at: *mut u8, to_do: &AtomicU32, off: u32, kept: u32, own: &At
                 at.write_volatile(0);
             }
         } else if work & kept != 0 {
-            if now == 0 {
+            if now == 0 && there() {
                 at.write_volatile(own.load(Ordering::Relaxed) as u8);
             }
             to_do.fetch_and(!kept, Ordering::Relaxed);
@@ -385,8 +510,11 @@ unsafe extern "C" fn before_packet(regs: *mut Regs) {
     let base = BASE.load(Ordering::Relaxed);
     // SAFETY: places of the title's image, whose build was compared (`install`); its packet.
     unsafe {
-        hold_off((base + LENS_FLARES) as *mut u8, &WORK, NO_FLARES, FLARES_KEPT, &FLARES);
-        hold_off((base + LOCAL_EXPOSURE) as *mut u8, &WORK, NO_LOCAL, LOCAL_KEPT, &LOCAL);
+        // (The title writes nothing but a one to the first.)
+        hold_off((base + LENS_FLARES) as *mut u8, &WORK, NO_FLARES, FLARES_KEPT, &FLARES, || true);
+        // (It writes the second with the byte behind it, both 0 once its textures are gone.)
+        let there = || ((base + LOCAL_EXPOSURE + 1) as *const u8).read_volatile() != 0;
+        hold_off((base + LOCAL_EXPOSURE) as *mut u8, &WORK, NO_LOCAL, LOCAL_KEPT, &LOCAL, there);
         let packet = (*regs).rcx as usize;
         let index = ((base + PACKET_INDEX) as *const i32).read_volatile();
         if work & PACKET != 0 && (0..8).contains(&index) && packet == base + PACKETS + index as usize * PACKET_SIZE {
@@ -407,16 +535,21 @@ pub(crate) unsafe fn camera_frame(base: usize, frame: *mut u8) {
     }
     // SAFETY: the caller's.
     unsafe {
-        let Some(mode) = crate::benchflight::depth_of_field_mode(base) else { return };
+        let Some(mode) = crate::benchflight::depth_of_field_mode(base) else {
+            // (The title took its manager away, and what was kept of it counts no longer.)
+            WORK.fetch_and(!DOF_KEPT, Ordering::Relaxed);
+            return;
+        };
         let now = mode.read_unaligned();
         if work & NO_DOF != 0 {
             if now != 0 {
                 DOF_MODE.store(now, Ordering::Relaxed);
+                DOF_OF.store(mode as usize, Ordering::Relaxed);
                 WORK.fetch_or(DOF_KEPT, Ordering::Relaxed);
             }
             crate::benchflight::disable_depth_of_field(base, frame);
         } else {
-            if now == 0 {
+            if now == 0 && work & DOF_KEPT != 0 && DOF_OF.load(Ordering::Relaxed) == mode as usize {
                 mode.write_unaligned(DOF_MODE.load(Ordering::Relaxed));
             }
             WORK.fetch_and(!DOF_KEPT, Ordering::Relaxed);
@@ -439,10 +572,11 @@ unsafe extern "C" fn before_camera_frame(regs: *mut Regs) {
 
 /// What the tone table about to be made holds, by the block the title makes it from; none for
 /// a kind of screen no look is made for (the title then keeps its own picture).
-fn table_for(mode: u32) -> Option<Holds> {
+fn table_for(mode: u32, gamma: f32) -> Option<Holds> {
     match mode {
-        // Rec.709 with gamma 2.4, and linear light in Rec.709 for HDR10: the two it uses here.
-        0 => Some(Holds::Screen),
+        // Rec.709 with the gamma of its settings, and linear light in Rec.709 for HDR10: the two
+        // it uses here.
+        0 => Some(Holds::Screen { gamma }),
         4 => Some(Holds::Light),
         _ => None,
     }
@@ -454,17 +588,16 @@ unsafe extern "C" fn before_table(regs: *mut Regs) {
         return;
     }
     // SAFETY: the thunk's registers; the title's block, which the call reads further than that.
-    let mode = unsafe { (((*regs).rdx as usize + TABLE_FOR) as *const u32).read_unaligned() };
-    if let Some(holds) = table_for(mode) {
+    let [mode, gamma] = unsafe { [TABLE_FOR, TABLE_GAMMA].map(|at| (((*regs).rdx as usize + at) as *const u32).read_unaligned()) };
+    if let Some(holds) = table_for(mode, f32::from_bits(gamma)) {
         larp_gpu::lut::next_is_the_table(holds);
     }
 }
 
 /// After it, before the title's next call.
 unsafe extern "C" fn after_table(_regs: *mut Regs) {
-    if larp_gpu::lut::wanted() {
-        larp_gpu::lut::table_done();
-    }
+    // (Always: the look may have gone off since `before_table`.)
+    larp_gpu::lut::table_done();
 }
 
 /// Puts the hooks in, each only if the title's bytes there are the ones known; without one its
@@ -564,8 +697,8 @@ mod tests {
     #[test]
     fn the_tones_are_put_on_top_of_the_titles() {
         let of = |k| match k {
-            Knob::Brightness => 50,
-            Knob::Contrast => -25,
+            Knob::Brightness => 20,
+            Knob::Contrast => 25,
             Knob::Saturation => 30,
             Knob::Shadows => 100,
             Knob::Highlights => -100,
@@ -574,22 +707,84 @@ mod tests {
         // The title's block is off: on top of the one that changes nothing.
         let mut t = some_tones(0);
         assert!(grade_tones(&mut t, of));
-        near(f(t[OFFSET]), 0.0625);
-        near(f(t[CONTRAST]), 0.75);
+        near(f(t[OFFSET]), 0.01);
+        near(f(t[CONTRAST]), 1.25);
         near(f(t[SATURATION]), 1.3);
         near(f(t[GROUP + GAIN]), 0.6f32.exp2());
         near(f(t[2 * GROUP + GAIN]), 1.0);
         near(f(t[3 * GROUP + GAIN]), (-0.6f32).exp2());
-        assert_eq!([f(t[96]), f(t[97]), f(t[98])], BORDERS);
+        assert_eq!([f(t[ENDS]), f(t[ENDS + 1]), f(t[ENDS + 2])], BORDERS);
         assert_eq!(t[TONES_ON] & 0xFF, 1);
-        // It is on: its numbers, changed, and everything else as it was.
-        let own = some_tones(1);
+        // It is on: its numbers, changed, and everything else as it was. (Near the neutral one:
+        // what the three zones may do hangs on the block.)
+        let mut own = some_tones(1);
+        for (own, neutral) in own.iter_mut().zip(neutral_tones()).take(TONES_ON) {
+            *own = (f(neutral) + f(*own) * 0.01).to_bits();
+        }
         let mut t = own;
         assert!(grade_tones(&mut t, of));
-        near(f(t[OFFSET]), f(own[OFFSET]) + 0.0625);
-        near(f(t[CONTRAST]), f(own[CONTRAST]) * 0.75);
+        near(f(t[OFFSET]), f(own[OFFSET]) + 0.01);
+        near(f(t[CONTRAST]), f(own[CONTRAST]) * 1.25);
         let changed: Vec<usize> = (0..101).filter(|&i| t[i] != own[i]).collect();
         assert_eq!(changed, [OFFSET, SATURATION, CONTRAST, GROUP + GAIN, 3 * GROUP + GAIN]);
+    }
+
+    /// What a block makes of the table's steps, and the steps where a tone turns over.
+    fn turned_over(tones: &Tones) -> Vec<usize> {
+        let shown: Vec<[f32; 3]> = parts_of(tones).iter().map(|colours| colours.map(|zones| zones.iter().sum())).collect();
+        (1..STEPS).filter(|&i| (0..3).any(|c| shown[i][c] < shown[i - 1][c])).collect()
+    }
+
+    /// No mix of the controls makes a tone darker than one below it, on the neutral block and on
+    /// one of the title's; a mix that cannot do so is left alone.
+    #[test]
+    fn no_mix_turns_tones_over() {
+        let mut own = neutral_tones();
+        own[TONES_ON] = 1;
+        for (at, v) in [(0, 0.004f32), (GAMMA - 2, 0.9), (GAIN - 1, 1.2), (CONTRAST, 1.15), (GROUP + GAIN, 1.2), (2 * GROUP + CONTRAST - 1, 0.9), (3 * GROUP + GAIN, 0.8)] {
+            own[at] = v.to_bits();
+        }
+        assert!(turned_over(&own).is_empty());
+        let mut held_back = 0;
+        for block in [neutral_tones(), own] {
+            for (contrast, brightness) in (0..25).map(|n| (n / 5 * 25 - 50, n % 5 * 50 - 100)) {
+                for mix in 0..125 {
+                    let [shadows, midtones, highlights] = [mix / 25, mix / 5 % 5, mix % 5].map(|n| n * 50 - 100);
+                    let of = |k| match k {
+                        Knob::Contrast => contrast,
+                        Knob::Brightness => brightness,
+                        Knob::Shadows => shadows,
+                        Knob::Midtones => midtones,
+                        Knob::Highlights => highlights,
+                        _ => 0,
+                    };
+                    let mut t = block;
+                    grade_tones(&mut t, of);
+                    assert_eq!(turned_over(&t), [0usize; 0], "contrast {contrast}, brightness {brightness}, {shadows} {midtones} {highlights}");
+                    let mut plain = block;
+                    grade_tones(&mut plain, |k| match k {
+                        Knob::Contrast => contrast,
+                        Knob::Brightness => brightness,
+                        _ => 0,
+                    });
+                    let shadows_ev = (f(t[GROUP + GAIN]) / f(plain[GROUP + GAIN])).log2();
+                    held_back += usize::from(shadows != 0 && (shadows_ev - zone_ev(shadows)).abs() > 1e-4);
+                }
+            }
+        }
+        // (Most mixes do all they say.)
+        println!("{held_back} of {} mixes held back", 2 * 25 * 125);
+        assert!((1..2 * 25 * 125 / 2).contains(&held_back), "{held_back}");
+        // The same three by hand, as the title's own shader gives them.
+        let mut t = neutral_tones();
+        with(&mut t[CONTRAST], |v| v * 0.5);
+        with(&mut t[2 * GROUP + GAIN], |v| v * 0.6f32.exp2());
+        with(&mut t[3 * GROUP + GAIN], |v| v * (-0.6f32).exp2());
+        let shown = |step: usize| parts_of(&t)[step][1].iter().sum::<f32>();
+        for (node, by_the_shader) in [(19, 0.4919), (20, 0.4527), (21, 0.3915)] {
+            assert!((shown(2 * node - 12) - by_the_shader).abs() < 3e-3, "{node}: {}", shown(2 * node - 12));
+        }
+        assert!(!turned_over(&t).is_empty());
     }
 
     #[test]
@@ -606,6 +801,12 @@ mod tests {
         b[KELVIN] = 4000.0f32.to_bits();
         assert!(grade_balance(&mut b, greener));
         assert_eq!((f(b[KELVIN]), f(b[TINT]), f(b[KELVIN_NEUTRAL])), (4000.0, 1.0, 1.5));
+        // The title's own temperature stays with only the tint changed, and within its range.
+        for (own, steps, then) in [(20_000.0f32, 0, 20_000.0f32), (40_000.0, 100, 40_000.0), (2_500.0, -100, 2_500.0), (1_900.0, -1, 1_900.0), (5_000.0, -50, 3_500.0)] {
+            b[KELVIN] = own.to_bits();
+            assert!(grade_balance(&mut b, |k| if k == Knob::Temperature { steps } else { 1 }));
+            assert_eq!(f(b[KELVIN]), then, "{own} {steps}");
+        }
     }
 
     #[test]
@@ -652,7 +853,7 @@ mod tests {
             let (mut byte, to_do, kept) = (own, AtomicU32::new(NO_FLARES | GRADE), AtomicU32::new(9));
             // SAFETY: our byte.
             let mut frame = || unsafe {
-                hold_off(&raw mut byte, &to_do, NO_FLARES, FLARES_KEPT, &kept);
+                hold_off(&raw mut byte, &to_do, NO_FLARES, FLARES_KEPT, &kept, || true);
                 byte
             };
             assert_eq!((frame(), frame()), (0, 0));
@@ -665,14 +866,22 @@ mod tests {
         let (mut byte, to_do, kept) = (0u8, AtomicU32::new(NO_LOCAL), AtomicU32::new(0));
         // SAFETY: our byte.
         unsafe {
-            hold_off(&raw mut byte, &to_do, NO_LOCAL, LOCAL_KEPT, &kept);
+            let frame = |byte: &mut u8, there: bool| hold_off(&raw mut *byte, &to_do, NO_LOCAL, LOCAL_KEPT, &kept, || there);
+            frame(&mut byte, true);
             byte = 1;
-            hold_off(&raw mut byte, &to_do, NO_LOCAL, LOCAL_KEPT, &kept);
+            frame(&mut byte, true);
             assert_eq!(byte, 0);
             to_do.fetch_and(!NO_LOCAL, Ordering::Relaxed);
-            hold_off(&raw mut byte, &to_do, NO_LOCAL, LOCAL_KEPT, &kept);
+            frame(&mut byte, true);
+            assert_eq!(byte, 1);
+            // Gone meanwhile: the title's 0 stays, and nothing is kept any longer.
+            to_do.fetch_or(NO_LOCAL, Ordering::Relaxed);
+            frame(&mut byte, true);
+            to_do.fetch_and(!NO_LOCAL, Ordering::Relaxed);
+            frame(&mut byte, false);
+            frame(&mut byte, true);
         }
-        assert_eq!(byte, 1);
+        assert_eq!((byte, to_do.load(Ordering::Relaxed)), (0, 0));
     }
 
     /// The places against the title's own file (read only): `LARP_TITLE_FILE`, build 1.0.2.1.
@@ -710,7 +919,7 @@ mod tests {
         assert_eq!(read(TABLE_CALL.1, 13), [0x80, 0x3D, 0x61, 0x91, 0xB7, 0x06, 0x01, 0x0F, 0x84, 0x03, 0, 0, 0]);
         // The two kinds of screen it has a block for here (60 bytes each): gamma 2.4 and linear.
         let mut mode = |block: usize| u32::from_le_bytes(read(0x062F_ECC0 + 0x3C * block + 0x24, 4).try_into().unwrap());
-        assert_eq!([mode(0), mode(2)].map(table_for), [Some(Holds::Screen), Some(Holds::Light)]);
+        assert_eq!([mode(0), mode(2)].map(|m| table_for(m, 2.4)), [Some(Holds::Screen { gamma: 2.4 }), Some(Holds::Light)]);
         let grade = read(GRADE_CALL.1, 0xE0);
         assert_eq!(grade[..7], [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20]);
         let copies = |size: u32| grade.windows(6).filter(|w| w[..2] == [0x41, 0xB8] && w[2..] == size.to_le_bytes()).count();

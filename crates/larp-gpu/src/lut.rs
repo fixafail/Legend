@@ -24,7 +24,8 @@
 //! choice comes by; until they are there (a few milliseconds) the picture stays
 //! as it was. The title's table is copied, and the look is worked out from the
 //! copy back into it (`lut/lut.hlsl`). It stands in the layout the title's own
-//! dispatch just wrote it in and is left in that layout.
+//! dispatch just wrote it in and is left in that layout. What keeps a look from
+//! the picture for good, [`trouble`] says.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -52,10 +53,11 @@ pub struct Look {
 }
 
 /// What the title's table holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Holds {
-    /// Rec.709 with gamma 2.4, for an ordinary screen.
-    Screen,
+    /// Rec.709 with this gamma (that of the title's settings, 2.4 as they come), for an ordinary
+    /// screen.
+    Screen { gamma: f32 },
     /// Linear light in Rec.709, for an HDR10 screen.
     Light,
 }
@@ -68,6 +70,13 @@ static CHOSEN: Mutex<[Option<Arc<Chosen>>; 2]> = Mutex::new([None, None]);
 /// A look was laid over a table since the start.
 static LAID: AtomicBool = AtomicBool::new(false);
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
+/// The title's calls in a row in which no table was found.
+static MISSED: AtomicU32 = AtomicU32::new(0);
+/// So many are none of those in which the title rightly makes none (while it loads): it has none
+/// this layer knows.
+const TOO_MANY: u32 = 600;
+/// How often the entries of a look are sent for.
+const TRIES: u32 = 3;
 
 thread_local! {
     /// The title is in its call that makes the table on this thread.
@@ -76,9 +85,28 @@ thread_local! {
 
 struct Chosen {
     look: Look,
+    /// The entries are sent for, and how often that has failed.
     asked: AtomicBool,
-    /// The entries on the card, once they are there.
+    tried: AtomicU32,
+    /// The entries on the card, once they are there, or why they are not going to be.
     card: OnceLock<ID3D12Resource>,
+    lost: OnceLock<String>,
+}
+
+impl Chosen {
+    fn new(look: Look) -> Chosen {
+        Chosen { look, asked: AtomicBool::new(false), tried: AtomicU32::new(0), card: OnceLock::new(), lost: OnceLock::new() }
+    }
+
+    /// The entries did not get there: the next table sends for them again, a few times.
+    fn failed(&self, why: String) {
+        tracing::warn!(look = self.look.name, "look: its entries did not reach the card ({why})");
+        if self.tried.fetch_add(1, Relaxed) + 1 < TRIES {
+            self.asked.store(false, Relaxed);
+        } else {
+            let _ = self.lost.set(why);
+        }
+    }
 }
 
 /// Whether a look is asked at all.
@@ -97,9 +125,7 @@ pub fn strength(part: f32) {
 /// The look from now on, or none.
 pub fn show(look: Option<Look>) {
     let fits = |l: &Look| l.edge >= 2 && l.entries.len() as u64 == u64::from(l.edge).pow(3);
-    let chosen = look.filter(fits).map(|look| {
-        Arc::new(Chosen { look, asked: AtomicBool::new(false), card: OnceLock::new() })
-    });
+    let chosen = look.filter(fits).map(|look| Arc::new(Chosen::new(look)));
     let mut now = CHOSEN.lock().unwrap_or_else(|e| e.into_inner());
     if chosen.is_none() {
         now[1] = None;
@@ -112,9 +138,11 @@ pub fn next_is_the_table(holds: Holds) {
     MAKING.set(Some(holds));
 }
 
-/// The title's call that makes the table is over.
+/// The title's call that makes the table is over, whether or not one was seen.
 pub fn table_done() {
-    MAKING.set(None);
+    if MAKING.take().is_some() && wanted() && MISSED.fetch_add(1, Relaxed) + 1 == TOO_MANY {
+        tracing::warn!("look: the title makes no tone table this layer knows, the picture stays the title's");
+    }
 }
 
 /// Whether the title is in that call on this thread.
@@ -122,9 +150,11 @@ pub(crate) fn making() -> bool {
     MAKING.get().is_some()
 }
 
-/// Why no look can be laid over the picture on this PC, if so.
-pub fn given_up() -> Option<&'static str> {
-    GIVEN_UP.get().map(String::as_str)
+/// What keeps the look chosen from the picture, if something does and it will not pass.
+pub fn trouble() -> Option<String> {
+    let lost = || CHOSEN.lock().unwrap_or_else(|e| e.into_inner())[0].as_ref().and_then(|c| c.lost.get().cloned());
+    let missed = || (MISSED.load(Relaxed) >= TOO_MANY).then(|| "the game's tone table was not found".to_owned());
+    GIVEN_UP.get().cloned().or_else(lost).or_else(missed)
 }
 
 fn give_up(why: String) {
@@ -133,12 +163,23 @@ fn give_up(why: String) {
     }
 }
 
+/// Whether a texture of this kind can be a table of colours: a cube of entries.
+fn a_table(desc: &D3D12_RESOURCE_DESC) -> bool {
+    let side = desc.Height;
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+        && desc.Width == u64::from(side)
+        && u32::from(desc.DepthOrArraySize) == side
+        && (2..=256).contains(&side)
+}
+
 /// A dispatch of the title's was recorded; `stored` gives the texture it wrote. If it made the
-/// tone table, the look is laid over it.
+/// tone table, the look is laid over it; another one is let by.
 #[cold]
 pub(crate) fn after(list: &HostList, state: &mut crate::draw::State, stored: Option<&ID3D12Resource>) {
-    let Some(holds) = MAKING.take() else { return };
-    let (Some(table), Some(host)) = (stored, crate::host::host()) else { return };
+    // SAFETY: a live resource.
+    let Some(table) = stored.filter(|t| a_table(&unsafe { t.GetDesc() })) else { return };
+    let (Some(holds), Some(host)) = (MAKING.take(), crate::host::host()) else { return };
+    MISSED.store(0, Relaxed);
     if GIVEN_UP.get().is_some() {
         return;
     }
@@ -193,7 +234,7 @@ fn bring(device: &ID3D12Device, chosen: Arc<Chosen>) {
                 crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap_of(D3D12_HEAP_TYPE_DEFAULT), &card);
                 let _ = chosen.card.set(card);
             }
-            Err(e) => tracing::warn!(look = chosen.look.name, error = %e, "look: its entries did not reach the card"),
+            Err(e) => chosen.failed(e.to_string()),
         }
     };
     if let Err(e) = std::thread::Builder::new().name("legend-look".to_owned()).spawn(work) {
@@ -270,7 +311,7 @@ struct Asked {
     side: u32,
     edge: u32,
     low: [f32; 3],
-    unused0: f32,
+    to_look: f32,
     per: [f32; 3],
     unused1: f32,
 }
@@ -278,15 +319,23 @@ struct Asked {
 const ASKED: u32 = (size_of::<Asked>() / 4) as u32;
 const _: () = assert!(ASKED == 12);
 
+/// The gamma looks are made for.
+const LOOKS: f32 = 2.4;
+
 impl Asked {
     fn of(look: &Look, strength: f32, holds: Holds, side: u32) -> Asked {
+        let gamma = match holds {
+            // (1.6 and up in the title's settings.)
+            Holds::Screen { gamma } if (1.0..=4.0).contains(&gamma) => gamma,
+            _ => LOOKS,
+        };
         Asked {
             strength,
             light: u32::from(holds == Holds::Light),
             side,
             edge: look.edge,
             low: look.low,
-            unused0: 0.0,
+            to_look: gamma / LOOKS,
             per: std::array::from_fn(|i| 1.0 / (look.high[i] - look.low[i])),
             unused1: 0.0,
         }
@@ -366,7 +415,7 @@ impl Pass {
     }
 
     /// The copy of a table like `desc`: the one there is, if it is like it, else a new one; an
-    /// error for a texture that is no table of colours.
+    /// error for a format shaders cannot read and write here.
     fn copy(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Result<ID3D12Resource> {
         let mut copy = self.copy.lock().unwrap_or_else(|e| e.into_inner());
         let like = |c: &&ID3D12Resource| {
@@ -377,14 +426,9 @@ impl Pass {
         if let Some(c) = copy.as_ref().filter(like) {
             return Ok(c.clone());
         }
-        let side = desc.Height;
-        let a_cube = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
-            && desc.Width == u64::from(side)
-            && u32::from(desc.DepthOrArraySize) == side
-            && (2..=256).contains(&side);
-        if !a_cube || !can(device, desc.Format) {
-            let size = format!("{}x{}x{}, format {}", desc.Width, desc.Height, desc.DepthOrArraySize, desc.Format.0);
-            return Err(Error::new(DXGI_ERROR_UNSUPPORTED, format!("the title's table is not one it knows ({size})")));
+        if !can(device, desc.Format) {
+            let why = format!("the card cannot read and write a tone table of format {}", desc.Format.0);
+            return Err(Error::new(DXGI_ERROR_UNSUPPORTED, why));
         }
         let wanted = D3D12_RESOURCE_DESC {
             Alignment: 0,

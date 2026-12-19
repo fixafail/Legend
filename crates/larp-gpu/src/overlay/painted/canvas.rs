@@ -12,6 +12,9 @@ pub struct Canvas {
     pub w: u32,
     pub h: u32,
     pub px: Vec<u8>,
+    /// Every text drawn, with the left, top, right and bottom of its letters.
+    #[cfg(test)]
+    pub texts: Vec<(String, [f32; 4])>,
 }
 
 /// A text's face: Segoe UI in three weights (the plain one where Windows has not got the others).
@@ -84,7 +87,13 @@ struct Mask {
 
 impl Canvas {
     pub fn new(w: u32, h: u32) -> Canvas {
-        Canvas { w, h, px: vec![0; (w * h * 4) as usize] }
+        Canvas {
+            w,
+            h,
+            px: vec![0; (w * h * 4) as usize],
+            #[cfg(test)]
+            texts: Vec::new(),
+        }
     }
 
     /// The whole picture in one colour.
@@ -141,6 +150,8 @@ impl Canvas {
             Align::Left => x,
             Align::Right => x - found.advance,
         };
+        #[cfg(test)]
+        self.texts.push((text.to_owned(), [left, y - size * 0.72, left + found.advance, y + size * 0.22]));
         let (x0, y0) = (left.round() as i32 - 1, y.round() as i32 - found.base);
         // One soft shadow under the letters, so that they read over a bright scene through the glass.
         let off = (size / 16.0).round().max(1.0) as i32;
@@ -158,18 +169,22 @@ impl Canvas {
     }
 }
 
-/// How wide `text` is, in pixels.
+/// How wide `text` is, in pixels: only measured, not drawn.
 pub fn width(size: f32, face: Face, text: &str) -> f32 {
-    mask(size, face, text).map_or(0.0, |m| m.advance)
+    gdi(face, |g| g.advance(fitted(size), text))
 }
 
 fn mask(size: f32, face: Face, text: &str) -> Option<std::rc::Rc<Mask>> {
+    gdi(face, |g| g.cached(size, text))
+}
+
+fn gdi<T>(face: Face, f: impl FnOnce(&mut Gdi) -> T) -> T {
     GDI.with(|g| {
         let mut g = g.borrow_mut();
         let g = g.get_or_insert_with(Gdi::new);
         g.speak(Script::shown());
         g.choose(face);
-        g.cached(size, text)
+        f(g)
     })
 }
 
@@ -364,6 +379,25 @@ impl Gdi {
             })
             .collect();
         (places, x)
+    }
+
+    /// The advance [`Gdi::draw`] gives a text.
+    fn advance(&mut self, size: u32, text: &str) -> f32 {
+        if self.dc.is_null() || self.bits.is_null() || text.is_empty() {
+            return 0.0;
+        }
+        let times = self.times(size);
+        self.font(size * times);
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let long = if tabular(self.face, &wide) {
+            self.places(&wide).1
+        } else {
+            let mut sz = windows_sys::Win32::Foundation::SIZE::default();
+            // SAFETY: our DC, the string and its length.
+            unsafe { windows_sys::Win32::Graphics::Gdi::GetTextExtentPoint32W(self.dc, wide.as_ptr(), wide.len() as i32, &mut sz) };
+            sz.cx
+        };
+        long as f32 / times as f32
     }
 
     /// [`Gdi::draw`], kept: a text drawn before is not drawn again.

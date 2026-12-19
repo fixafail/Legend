@@ -8,8 +8,10 @@
 
 // A look (a .cube table) laid over every entry of the title's finished tone
 // table. A look is made for a picture in Rec.709 with gamma 2.4, 0 to 1. That
-// is what the table holds for an ordinary screen. For an HDR10 screen it holds
-// linear light, which is taken to that form and back (`light`).
+// is what the table holds for an ordinary screen, with the gamma of the title's
+// settings (`to_look`, so that a look stays the same with any of them). For an
+// HDR10 screen it holds linear light, which is taken to that form and back
+// (`light`).
 
 cbuffer Asked : register(b0)
 {
@@ -18,7 +20,7 @@ cbuffer Asked : register(b0)
     uint side;      // entries of the title's table along one axis
     uint edge;      // entries of the look along one axis
     float3 low;     // the look's first entry stands for this colour
-    float unused0;
+    float to_look;  // the table's gamma / 2.4
     float3 per;     // 1 / (the last entry's colour - the first one's)
     float unused1;
 };
@@ -83,7 +85,14 @@ void main(uint3 at : SV_DispatchThreadID)
     else
     {
         float3 screen = saturate(colour);
-        colour = lerp(screen, looked_up(screen), strength) + (colour - screen);
+        if (to_look == 1)
+            colour = lerp(screen, looked_up(screen), strength) + (colour - screen);
+        else
+        {
+            float3 made_for = pow(screen, to_look);
+            float3 mixed = max(lerp(made_for, looked_up(made_for), strength), 0);
+            colour = pow(mixed, 1 / to_look) + (colour - screen);
+        }
     }
     table[at] = float4(colour, was.a);
 }

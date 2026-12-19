@@ -356,6 +356,8 @@ pub const RENAMED_KEYS: &[(&str, &str)] = &[
 /// The settings file's key of the look chosen for the picture (a `.cube` file), by its name in
 /// the folder of looks or its path; no option of [`SETTINGS`], for its values are files.
 pub const LUT_KEY: &str = "color_lut";
+/// The option that says how much of it.
+pub const LUT_STRENGTH: &str = "color_lut_strength";
 
 /// The current key of a renamed option's old key; none for any other key.
 pub fn renamed_key(key: &str) -> Option<&'static str> {
@@ -680,7 +682,7 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     // The title's own colours and lens effects, worked out before its HUD (`larp_hle::picture`).
-    colour("color_lut_strength", Knob::LutStrength, "LUT strength", "How much of the look chosen (color_lut) is laid over the picture, in percent: 0 is the title's own picture.", MORE),
+    colour(LUT_STRENGTH, Knob::LutStrength, "LUT strength", "How much of the look chosen (color_lut) is laid over the picture, in percent: 0 is the title's own picture.", MORE),
     colour("color_exposure", Knob::Exposure, "Scene exposure", "Light of the scene before the title's own film curve: 50 steps are one stop (EV).", BOTH_WAYS),
     colour("color_brightness", Knob::Brightness, "Brightness", "Lifts or lowers the dark end of the picture.", BOTH_WAYS),
     colour("color_contrast", Knob::Contrast, "Contrast", "Contrast around middle grey.", HALF_WAYS),

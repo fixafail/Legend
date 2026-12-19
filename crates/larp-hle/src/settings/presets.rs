@@ -17,7 +17,7 @@ use super::{
     share::{self, Entry, MenuSet, Plan, entry},
 };
 use crate::modules::gameinput::mouse::{self, Profile};
-use larp_game::settings::{Page, SETTINGS};
+use larp_game::settings::{LUT_KEY, Page, SETTINGS};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -93,8 +93,14 @@ pub(super) fn checked_plan(path: &Path, vram: u64) -> Result<(Plan, usize), Stri
     Ok((p, guarded))
 }
 
-// Serialize only values reconstructed from table indices, parsed scalars and
-// canonical key names. A preset can never carry a raw line from a player's INI.
+/// What stands for a look in a file. (The plan has checked it: a name, never a path.)
+fn lut_text(lut: &Option<String>) -> &str {
+    lut.as_deref().unwrap_or(crate::cube::NONE)
+}
+
+// Serialize only values reconstructed from table indices, parsed scalars, the
+// checked name of a look and canonical key names. A preset can never carry a
+// raw line from a player's INI.
 fn canonical(p: &Plan) -> Vec<Entry> {
     let mut out = Vec::new();
     for &(i, pick) in &p.settings {
@@ -104,6 +110,9 @@ fn canonical(p: &Plan) -> Vec<Entry> {
             d.key,
             pick.map_or("default", |n| d.choices[n].text),
         ));
+    }
+    if let Some(lut) = &p.lut {
+        out.push(entry("settings", LUT_KEY, lut_text(lut)));
     }
     for m in &p.menu {
         out.push(match *m {
@@ -381,7 +390,7 @@ pub(super) fn backup(settings: &Path, controls: &Path) -> Result<PathBuf, String
 }
 
 fn merged(p: &Plan, s: &Snapshot) -> [Option<String>; 3] {
-    let settings = (!p.settings.is_empty()).then(|| {
+    let settings = (!p.settings.is_empty() || p.lut.is_some()).then(|| {
         let text = s.before[0]
             .as_deref()
             .map_or_else(file::default_text, |bytes| decode(Some(bytes)));
@@ -389,6 +398,9 @@ fn merged(p: &Plan, s: &Snapshot) -> [Option<String>; 3] {
         for &(i, pick) in &p.settings {
             let d = &SETTINGS[i];
             f.set(d.key, pick.map_or("default", |n| d.choices[n].text), d.page);
+        }
+        if let Some(lut) = &p.lut {
+            f.set(LUT_KEY, lut_text(lut), Page::Picture);
         }
         f.text()
     });
@@ -505,6 +517,25 @@ mod tests {
                 .unwrap(),
             backup
         );
+    }
+
+    /// The look goes along by its name, from the export into another player's file, and takes the
+    /// place of theirs; one that is a path on this PC does not.
+    #[test]
+    fn a_color_look_goes_along_by_its_name() {
+        let d = Files::new();
+        let (s, c, x) = (d.0.join("settings.ini"), d.0.join("controls.ini"), d.0.join("export.ini"));
+        export_preset(&x, &s, &c, "[picture]\ncolor_lut = 04-Forest-45\ncolor_lut_strength = 60\n").unwrap();
+        fs::write(&s, "[picture]\ncolor_lut = 07-Moody-40\ncolor_lut_strength = 20\n").unwrap();
+        assert_eq!(import_preset(&x, &s, &c, 16 << 30).unwrap().applied, 2);
+        let text = fs::read_to_string(&s).unwrap();
+        assert!(text.contains("color_lut = 04-Forest-45") && text.contains("color_lut_strength = 60") && !text.contains("Moody"), "{text}");
+        // None is one too.
+        export_preset(&x, &s, &c, "[picture]\ncolor_lut = none\n").unwrap();
+        import_preset(&x, &s, &c, 16 << 30).unwrap();
+        assert!(!fs::read_to_string(&s).unwrap().contains("Forest"));
+        export_preset(&x, &s, &c, "[picture]\ncolor_lut = C:\\Users\\HiddenUser\\my.cube\ncolor_lut_strength = 60\n").unwrap();
+        assert!(!fs::read_to_string(&x).unwrap().contains("HiddenUser"));
     }
 
     #[test]

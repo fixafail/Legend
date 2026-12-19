@@ -117,6 +117,19 @@ fn a_look_is_kept_by_its_name_or_where_it_is() {
     assert_eq!(name_of(r"D:\Looks\film.x.cube"), "film.x");
 }
 
+/// A "file" of a device's name may never answer: it is not even asked for.
+#[test]
+fn a_device_is_no_look() {
+    for name in ["con", "AUX", "nul.cube", "Com1", "lpt9.x", "COM\u{b2}", "PRN ", "CONIN$"] {
+        assert!(is_device(name), "{name}");
+    }
+    for name in ["", "cold", "COM", "COM10", "comx", "nullify", "auxiliary", "04-Forest-45", "my.con"] {
+        assert!(!is_device(name), "{name}");
+    }
+    assert!(!can_be("aux") && !can_be("C:\\looks\\nul.cube") && !can_be("C:\\con\\x.cube"));
+    assert!(can_be("04-Forest-45") && can_be("C:\\looks\\x.cube"));
+}
+
 /// Chosen one after the other, the last one counts; one that cannot be read says why and leaves
 /// the title's own picture, as none does.
 #[test]

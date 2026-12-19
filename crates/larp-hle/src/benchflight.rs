@@ -1697,6 +1697,12 @@ unsafe extern "C" fn on_scr_thread_update_all_after(_rax: u64, ret_slot: *mut u6
     });
 }
 
+/// Whether depth of field is off for the whole run (`LARP_DISABLE_DOF`, the launcher's option):
+/// the settings menu's own switch then does nothing.
+pub fn depth_of_field_is_off() -> bool {
+    FORCE_DOF_OFF.load(Ordering::Relaxed)
+}
+
 fn reject_player_flight(now: Instant, pos: Vec3, fwd: Vec3) -> FlightPhase {
     player_flight::stop(true);
     tracing::error!("[bench-flight] player flight rejected, requesting restoration");

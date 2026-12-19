@@ -22,7 +22,7 @@ pub use painted::{canvas, glass};
 pub mod panels;
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 /// The colour of a span of text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,6 +250,32 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+/// What of the output the settings menu covers while it shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Covered {
+    Nothing = 0,
+    /// A panel at the left: what stands in a left corner stands in the right one meanwhile.
+    Left = 1,
+    /// All of it: the corner's panel waits.
+    All = 2,
+}
+
+static COVERED: AtomicU8 = AtomicU8::new(0);
+
+/// Says what the settings menu covers from the next present on.
+pub fn menu_covers(what: Covered) {
+    COVERED.store(what as u8, Ordering::Release);
+}
+
+/// Whether the corner's panel is to the right, wherever it was put: the menu is at the left.
+fn left_is_taken() -> bool {
+    COVERED.load(Ordering::Acquire) == Covered::Left as u8
+}
+
+fn corner_waits() -> bool {
+    COVERED.load(Ordering::Acquire) == Covered::All as u8
 }
 
 /// Whether a panel is to be drawn.
@@ -997,6 +1023,7 @@ mod copy {
         let buffers: Vec<ID3D12Resource> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
+            .filter(|&&place| place != Place::Corner || !super::corner_waits())
             .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
             .collect();
         (!buffers.is_empty()).then_some(buffers)
@@ -1158,7 +1185,20 @@ mod copy {
 
 #[cfg(test)]
 mod tests {
-    use super::{Band, Panel, Picture, Row, Span, Texel, Tone, encode, half, linear_light};
+    use super::{Band, Covered, Panel, Picture, Row, Span, Texel, Tone, corner_waits, encode, half, linear_light, menu_covers, panels};
+
+    /// The corner's panel and the settings menu are never on each other: beside a menu at the
+    /// left it stands at the right, under one that takes the picture it waits.
+    #[test]
+    fn the_corners_panel_makes_room_for_the_menu() {
+        let at = || panels::place((300, 200), (1920, 1080), 16);
+        let own = at();
+        for (covers, right, waits) in [(Covered::Left, true, false), (Covered::All, false, true), (Covered::Nothing, false, false)] {
+            menu_covers(covers);
+            assert_eq!(corner_waits(), waits, "{covers:?}");
+            assert_eq!(at(), if right { (1920 - 300 - 16, own.1) } else { own }, "{covers:?}");
+        }
+    }
 
     /// The table gives each display value what the curve gives it, in the float format; the
     /// other formats hold the values as they are.

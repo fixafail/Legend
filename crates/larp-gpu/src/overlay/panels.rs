@@ -153,9 +153,11 @@ pub fn set(key: &str, value: &str) -> bool {
 }
 
 /// Where a box `(w, h)` goes in an output `(width, height)`: in the corner,
-/// `margin` from its edges (at the edge where it does not fit).
+/// `margin` from its edges (at the edge where it does not fit); at the right one of the two
+/// corners while the settings menu is at the left (`left_is_taken`).
 pub(crate) fn place((w, h): (u32, u32), (width, height): (u32, u32), margin: u32) -> (u32, u32) {
     let (right, bottom) = sides();
+    let right = right || super::left_is_taken();
     let (room_x, room_y) = (width.saturating_sub(w), height.saturating_sub(h));
     let x = if right { room_x.saturating_sub(margin) } else { margin.min(room_x) };
     let y = if bottom { room_y.saturating_sub(margin) } else { margin.min(room_y) };

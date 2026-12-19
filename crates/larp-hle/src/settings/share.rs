@@ -88,7 +88,7 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
         let text = o.wanted.map_or("default", |i| o.def.choices[i].text);
         out.push(entry(SETTINGS_SECTION, o.def.key, text));
     }
-    out.extend(look_entry(s).filter(|e| !looks_like_path(&e.value)));
+    out.extend(Some(look_entry(s)).filter(|e| !looks_like_path(&e.value)));
     out.push(entry(MENU_SECTION, "style", if menu::classic(s) { "classic" } else { "new" }));
     out.push(entry(MENU_SECTION, "see", menu::see(s).to_string()));
     out.push(entry(MENU_SECTION, "text", look::text_name(s)));
@@ -121,10 +121,11 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
     out
 }
 
-/// The look chosen for the picture; one's own from elsewhere is its path, which only a look
-/// saved on this PC keeps.
-pub(super) fn look_entry(s: &State) -> Option<Entry> {
-    Some(entry(SETTINGS_SECTION, LUT_KEY, s.lut.as_deref()?))
+/// The look chosen for the picture, or that there is none: who takes the file over is then not
+/// left with one of their own. One from elsewhere is its path, which only a look saved on this
+/// PC keeps.
+pub(super) fn look_entry(s: &State) -> Entry {
+    entry(SETTINGS_SECTION, LUT_KEY, s.lut.as_deref().unwrap_or(crate::cube::NONE))
 }
 
 /// The export's text.
@@ -140,7 +141,7 @@ pub(super) fn render(entries: &[Entry]) -> String {
 }
 
 /// A line of an import file: its number, section, key and value.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Line {
     pub(super) number: usize,
     pub(super) section: String,

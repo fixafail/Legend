@@ -111,6 +111,8 @@ fn shows(strip: Strip, painted_for: (u32, u32)) -> super::Painter {
 mod tests {
     use super::figures::{Bound, Detail, Figures, Minute, Part, Ram, Specs, Vram};
     use super::*;
+    use crate::hostmem::Pool;
+    use larp_core::i18n::text as said;
 
     const GB: u64 = 1 << 30;
     const MB: u64 = 1 << 20;
@@ -142,16 +144,16 @@ mod tests {
                     budget: 14_900 * MB,
                     card: 16 * GB,
                     parts: vec![
-                        part("streamed textures", 4_310, [0xE2, 0x5D, 0x1D]),
-                        part("texture objects", 2_870, [0x45, 0xA9, 0xCC]),
-                        part("geometry pieces", 640, [0x96, 0x57, 0x26]),
-                        part("ray tracing", 910, [0x88, 0x96, 0xDC]),
-                        part("title memory copies", 1_120, [0xB0, 0x9B, 0x49]),
-                        part("fed graphics heap", 180, [0x42, 0xA3, 0xEC]),
-                        part("frame generation", 310, [0x3A, 0x74, 0xE3]),
-                        part("the smaller ones", 264, figures::SMALLER),
-                        part("heaps' free space", 420, [0x8E, 0x96, 0xB0]),
-                        part("named by no pool", 650, [0x66, 0x6E, 0x8A]),
+                        part(Pool::Streamed.name(), 4_310, [0xE2, 0x5D, 0x1D]),
+                        part(Pool::Textures.name(), 2_870, [0x45, 0xA9, 0xCC]),
+                        part(Pool::Geometry.name(), 640, [0x96, 0x57, 0x26]),
+                        part(Pool::RayTracing.name(), 910, [0x88, 0x96, 0xDC]),
+                        part(Pool::Copies.name(), 1_120, [0xB0, 0x9B, 0x49]),
+                        part(Pool::FedHeap.name(), 180, [0x42, 0xA3, 0xEC]),
+                        part(Pool::FrameGen.name(), 310, [0x3A, 0x74, 0xE3]),
+                        part(said("perf.smaller_pools"), 264, figures::SMALLER),
+                        part(said("perf.heaps_free"), 420, [0x8E, 0x96, 0xB0]),
+                        part(said("perf.unnamed_vram"), 650, [0x66, 0x6E, 0x8A]),
                     ],
                 }),
                 ram: Some(Ram { game: 13 * GB, commit: 22 * GB + 512 * MB, used: 35 * GB, total: 64 * GB }),
@@ -188,6 +190,56 @@ mod tests {
             within(Size::Compact, 0.15, 0.22);
             within(Size::Dashboard, 0.35, 0.29);
         }
+    }
+
+    /// In every language, at every size the panels come in, no text runs into another or off its
+    /// panel. (In a process of its own: the language is the whole process's.)
+    #[test]
+    fn no_text_is_on_another() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--ignored", "--exact", "overlay::painted::tests::no_text_is_on_another_in_any_language", "--nocapture"]);
+        let out = child.output().unwrap();
+        assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"), "the test is not called that any more");
+    }
+
+    #[test]
+    #[ignore = "changes the process's language; run by no_text_is_on_another"]
+    fn no_text_is_on_another_in_any_language() {
+        let mut wrong = std::collections::BTreeSet::new();
+        for (language, _) in larp_core::i18n::languages() {
+            larp_core::i18n::set_language(Some(language));
+            let mut busy = figures(true, 12);
+            busy.misses = 140;
+            busy.detail.pipelines = [7_155, 18, 1_240];
+            busy.detail.badges.push("RR".to_owned());
+            let shown = [
+                ("compact", Size::Compact, figures(true, 0)),
+                ("compact, busy", Size::Compact, busy.clone()),
+                ("dashboard", Size::Dashboard, figures(false, 0)),
+                ("dashboard, busy", Size::Dashboard, busy),
+            ];
+            // (A panel set to 50 % on 1080 lines is one on 540. Letters take whole pixels: it is the
+            // small panels where they may not keep to their places.)
+            for height in [360u32, 540, 720, 800, 900, 1080, 1260, 1440] {
+                for (what, size, f) in &shown {
+                    let c = paint(*size, f, &specs(), height);
+                    for (i, (a, at)) in c.texts.iter().enumerate() {
+                        for (b, other) in &c.texts[i + 1..] {
+                            let wide = at[2].min(other[2]) - at[0].max(other[0]);
+                            let high = at[3].min(other[3]) - at[1].max(other[1]);
+                            if wide > 1.0 && high > 1.5 {
+                                wrong.insert(format!("{what} {language} at {height}: {a:?} on {b:?}, {wide:.1} x {high:.1}"));
+                            }
+                        }
+                        if at[0] < 0.0 || at[1] < 0.0 || at[2] > c.w as f32 || at[3] > c.h as f32 {
+                            wrong.insert(format!("{what} {language} at {height}: {a:?} leaves its panel"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} places:\n{}", wrong.len(), wrong.into_iter().take(80).collect::<Vec<_>>().join("\n"));
     }
 
     /// The ground lets the scene through: at the default setting no pixel of it is solid, and

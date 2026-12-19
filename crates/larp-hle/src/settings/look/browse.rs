@@ -7,12 +7,15 @@
 // please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
 
 //! Folders and files inside the settings menu: where a look of one's own is
-//! saved to and loaded from, and where a `.cube` file is picked. A folder is read once when it is opened, by a
-//! thread of its own, so neither the title nor the menu waits for a disk;
+//! saved to and loaded from, and where a `.cube` file is picked. A folder is
+//! read once when it is opened, and a look is written or read ([`Work`]), by
+//! threads of their own, so neither the title nor the menu waits for a disk;
 //! closed, nothing of this is there.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+
+use super::super::share::Line;
 
 /// What the file is picked for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -78,8 +81,43 @@ pub(super) struct Browser {
 pub(super) enum Asked {
     Nothing,
     Close,
-    /// This file was picked.
-    Take(PathBuf),
+    /// This file was picked; whether one that is there may be written over.
+    Take(PathBuf, bool),
+}
+
+/// What came of a look's file.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(super) enum Done {
+    Saved,
+    /// One of that name is there, and nobody said to write over it.
+    There,
+    /// The lines in it.
+    Read(Vec<Line>),
+}
+
+/// A look on its way to or from its file.
+pub(super) struct Work {
+    pub(super) file: PathBuf,
+    came: Arc<OnceLock<Result<Done, String>>>,
+}
+
+impl Work {
+    pub(super) fn begin(file: PathBuf, work: impl FnOnce(&Path) -> Result<Done, String> + Send + 'static) -> Work {
+        let came = Arc::new(OnceLock::new());
+        let (to, at) = (came.clone(), file.clone());
+        let run = move || {
+            let _ = to.set(work(&at));
+        };
+        if let Err(e) = std::thread::Builder::new().name("legend-look-file".into()).spawn(run) {
+            let _ = came.set(Err(e.to_string()));
+        }
+        Work { file, came }
+    }
+
+    /// What came of it, once something has.
+    pub(super) fn done(&self) -> Option<Result<Done, String>> {
+        self.came.get().cloned()
+    }
 }
 
 impl Browser {
@@ -191,10 +229,8 @@ impl Browser {
                 if name.is_empty() {
                     return Asked::Nothing;
                 }
-                // (Windows keeps some names for devices, with any ending.)
-                let device = ["CON", "PRN", "AUX", "NUL"].iter().any(|d| name.eq_ignore_ascii_case(d))
-                    || name.len() == 4 && matches!(name[..3].to_ascii_uppercase().as_str(), "COM" | "LPT") && name.ends_with(|c: char| c.is_ascii_digit());
-                let file = format!("{name}{}.{}", if device { "_" } else { "" }, self.purpose.ending());
+                let file = format!("{name}{}.{}", if crate::cube::is_device(name) { "_" } else { "" }, self.purpose.ending());
+                // (One the list does not have, or not yet, is found when it is to be written.)
                 let there = self.entries.iter().any(|e| matches!(e, Entry::File(f) if f.eq_ignore_ascii_case(&file)));
                 return take(&mut self.sure, folder, file, there);
             }
@@ -221,8 +257,7 @@ impl Browser {
                     continue;
                 }
                 ENTER | ESCAPE => {
-                    self.typing = false;
-                    self.at = 0;
+                    self.named();
                     changed = true;
                     break;
                 }
@@ -243,6 +278,12 @@ impl Browser {
         changed
     }
 
+    /// The name is written (Enter, or A or B on a pad): on to the row that saves.
+    pub(super) fn named(&mut self) {
+        self.typing = false;
+        self.at = 0;
+    }
+
     /// Typing begins with `down` held (the Enter that asked for it): those are not letters.
     pub(super) fn held(&mut self, down: &[u8]) {
         self.down = down.to_vec();
@@ -256,7 +297,7 @@ fn take(sure: &mut Option<String>, folder: &Path, file: String, over: bool) -> A
         return Asked::Nothing;
     }
     *sure = None;
-    Asked::Take(folder.join(file))
+    Asked::Take(folder.join(file), over)
 }
 
 /// "Look 1" or the next that is not there.
@@ -358,7 +399,7 @@ mod tests {
         read(&mut b);
         assert_eq!(b.entries, [Entry::Up, folder("Older"), file("Beach.INI"), file("Look 1.ini"), file("night.ini")]);
         assert_eq!(b.at, 2, "on the first file");
-        assert_eq!(b.enter(), Asked::Take(dir.join("Beach.INI")));
+        assert_eq!(b.enter(), Asked::Take(dir.join("Beach.INI"), false));
         // Into a folder and up again, round the list's end.
         b.step(false);
         assert_eq!(b.enter(), Asked::Nothing);
@@ -387,9 +428,9 @@ mod tests {
         read(&mut b);
         assert_eq!(b.entries[..3], [Entry::Save, Entry::Name, Entry::Up]);
         assert_eq!(b.name, "Look 2", "Look 1 is there");
-        assert_eq!(b.enter(), Asked::Take(dir.join("Look 2.ini")));
+        assert_eq!(b.enter(), Asked::Take(dir.join("Look 2.ini"), false));
         b.name = "com7".into();
-        assert_eq!(b.enter(), Asked::Take(dir.join("com7_.ini")), "a device's name");
+        assert_eq!(b.enter(), Asked::Take(dir.join("com7_.ini"), false), "a device's name");
         // A name that is there is asked for twice, and another row in between asks anew.
         b.name = "NIGHT".into();
         assert_eq!(b.enter(), Asked::Nothing);
@@ -397,10 +438,10 @@ mod tests {
         b.step(true);
         b.step(false);
         assert_eq!(b.enter(), Asked::Nothing);
-        assert_eq!(b.enter(), Asked::Take(dir.join("NIGHT.ini")));
+        assert_eq!(b.enter(), Asked::Take(dir.join("NIGHT.ini"), true));
         b.at = b.entries.iter().position(|e| *e == file("Beach.INI")).unwrap();
         assert_eq!(b.enter(), Asked::Nothing);
-        assert_eq!(b.enter(), Asked::Take(dir.join("Beach.INI")));
+        assert_eq!(b.enter(), Asked::Take(dir.join("Beach.INI"), true));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
