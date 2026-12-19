@@ -1,0 +1,8 @@
+# Free play at night in the city: the player is set down once on the pavement, the clock set once to 22:00.
+# Nothing is measured and nothing ends the run; the title's own camera, weather and controls from PLAY_START on.
+mode play
+name play_night_city
+spawn -410.0 311.0 4.0
+time_of_day 22:00
+warmup_s 5.0
+menu_auto_continue true

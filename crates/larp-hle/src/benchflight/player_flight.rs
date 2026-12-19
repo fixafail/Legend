@@ -120,6 +120,21 @@ impl Run {
         Ok(())
     }
 
+    /// Leaves the Ped where it is, its collision as it began.
+    fn release(&mut self, world: &impl World) -> bool {
+        let Some(saved) = self.saved.take() else {
+            return false;
+        };
+        let same = || world.snapshot().filter(|s| s.ped == saved.ped);
+        if same().is_none() {
+            return false;
+        }
+        if saved.disabled == 0 {
+            world.collide(saved.ped, true);
+        }
+        same().is_some_and(|s| s.disabled == saved.disabled)
+    }
+
     fn restore(&mut self, world: &impl World) -> bool {
         let Some(saved) = self.saved.take() else {
             return false;
@@ -151,6 +166,8 @@ impl Run {
 struct Commands {
     next: Option<Vec3>,
     stop: bool,
+    /// Stop where the Ped is instead of taking it back.
+    stay: bool,
     failed: bool,
     result: Option<bool>,
     samples: u64,
@@ -241,6 +258,28 @@ pub(super) fn aim(camera: Vec3, forward: Vec3, measure: bool) -> bool {
     true
 }
 
+/// Holds the Ped at `place`, without collision, until [`let_go`] or [`stop`].
+pub(super) fn hold(place: Vec3) {
+    if let Some(c) = CONTROL.get() {
+        c.commands.lock().unwrap_or_else(|e| e.into_inner()).next = Some(place);
+    }
+}
+
+/// Ends [`hold`] with the Ped left where it is.
+pub(super) fn let_go() {
+    if let Some(c) = CONTROL.get() {
+        let mut cmd = c.commands.lock().unwrap_or_else(|e| e.into_inner());
+        cmd.stay = true;
+        cmd.stop = true;
+    }
+}
+
+/// How a run ended: the Ped's collision is as it began, or is not.
+pub(super) fn ended() -> Option<bool> {
+    let cmd = CONTROL.get()?.commands.lock().unwrap_or_else(|e| e.into_inner());
+    cmd.result.map(|ok| ok && !cmd.failed)
+}
+
 pub(super) fn stop(failed: bool) {
     if let Some(c) = CONTROL.get() {
         let mut cmd = c.commands.lock().unwrap_or_else(|e| e.into_inner());
@@ -279,6 +318,16 @@ pub(super) fn script_tick() {
             }
         }
     } else if !c.commands.lock().unwrap_or_else(|e| e.into_inner()).stop {
+        return;
+    }
+    let stay = {
+        let cmd = c.commands.lock().unwrap_or_else(|e| e.into_inner());
+        cmd.stay && !cmd.failed
+    };
+    if stay {
+        let released = run.release(&c.title);
+        c.commands.lock().unwrap_or_else(|e| e.into_inner()).result = Some(released);
+        tracing::info!("[bench-flight] PLAYER_RELEASED valid={released} updates={}", run.updates);
         return;
     }
     let restored = run.restore(&c.title);
@@ -354,6 +403,26 @@ mod tests {
             assert_eq!(world.state.get().position, start.position);
             assert_eq!(world.state.get().disabled, bits);
         }
+    }
+
+    #[test]
+    fn a_released_player_stays_where_it_was_set_down_with_its_collision() {
+        for bits in [0, 3] {
+            let world = TestWorld::at_start(bits);
+            let mut run = Run::default();
+            let place = Vec3::new(-410.0, 311.0, 4.0);
+            run.follow(&world, place).unwrap();
+            assert_eq!(world.state.get().disabled, 3);
+            assert!(run.release(&world));
+            assert_eq!(world.state.get().position, place);
+            assert_eq!(world.state.get().disabled, bits);
+            assert!(!run.release(&world));
+        }
+        let world = TestWorld::at_start(0);
+        let mut run = Run::default();
+        run.follow(&world, Vec3::new(1.0, 2.0, 3.0)).unwrap();
+        world.state.set(Snapshot { ped: Ped(0x10000, 0x460001), ..world.state.get() });
+        assert!(!run.release(&world));
     }
 
     #[test]

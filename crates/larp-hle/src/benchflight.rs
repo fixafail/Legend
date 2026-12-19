@@ -29,11 +29,14 @@
 //! In gameplay mode the title owns the camera, simulation and environment.
 //! Measurement starts after the gameplay director settles. Controller inputs
 //! come through GameInput and movement is measured on the local player.
+//! In play mode the player is set down once at `spawn` and the title is
+//! then left alone: no camera, no measurement, no exit.
 
 #[cfg(feature = "diagnostics")]
 pub mod diagnostics;
 mod gameplay;
 mod observation;
+mod play;
 mod player_flight;
 
 use std::cell::RefCell;
@@ -179,6 +182,8 @@ static DOF_DISABLED_LOGGED: AtomicBool = AtomicBool::new(false);
 static HAS_CLOCK_SET_TIME: AtomicBool = AtomicBool::new(false);
 static HAS_WEATHER_NATIVES: AtomicBool = AtomicBool::new(false);
 static CLOCK_LOCK_HM: AtomicU32 = AtomicU32::new(u32::MAX);
+/// A time of day to set once, the clock running on from it (play mode).
+static CLOCK_START_HM: AtomicU32 = AtomicU32::new(u32::MAX);
 static WEATHER_LOCK_HASH: AtomicU32 = AtomicU32::new(0);
 static WEATHER_LOCK_DRY: AtomicBool = AtomicBool::new(false);
 static WEATHER_LOCK_NAME: OnceLock<String> = OnceLock::new();
@@ -379,6 +384,7 @@ pub struct HoverSpot {
 enum NativeMode {
     Walk,
     Orbit,
+    Play,
 }
 
 #[derive(Clone, Debug)]
@@ -398,6 +404,8 @@ pub struct FlightRoute {
     pub trace_positions: bool,
     native: Option<NativeMode>,
     pub player_flight: bool,
+    /// Where play mode sets the player down.
+    pub spawn: Option<Vec3>,
     pub min_travel_m: f32,
     pub disable_dof: bool,
     pub capture_interval_s: f64,
@@ -424,6 +432,7 @@ impl FlightRoute {
             trace_positions: false,
             native: None,
             player_flight: false,
+            spawn: None,
             min_travel_m: 5.0,
             disable_dof: false,
             capture_interval_s: 5.0,
@@ -470,6 +479,7 @@ impl FlightRoute {
                 ["mode", mode] if !route.player_flight && route.native.is_none() => match *mode {
                     "gameplay" => route.native = Some(NativeMode::Walk),
                     "orbit" => route.native = Some(NativeMode::Orbit),
+                    "play" => route.native = Some(NativeMode::Play),
                     "player_flight" => route.player_flight = true,
                     _ => return Err(format!("line {line_no}: unknown mode {mode}")),
                 },
@@ -479,6 +489,9 @@ impl FlightRoute {
                         return Err(format!("line {line_no}: min_travel_m must be positive"));
                     }
                     movement_requested = true;
+                }
+                ["spawn", x, y, z] => {
+                    route.spawn = Some(Vec3::new(parse_f32(x)?, parse_f32(y)?, parse_f32(z)?));
                 }
                 ["name", v] => route.name = (*v).to_string(),
                 ["warmup_s", v] => {
@@ -590,6 +603,21 @@ impl FlightRoute {
         }
         if movement_requested && route.native != Some(NativeMode::Walk) {
             return Err("min_travel_m requires mode gameplay".to_owned());
+        }
+        let play = route.native == Some(NativeMode::Play);
+        if play != route.spawn.is_some() {
+            return Err("mode play and spawn belong together".to_owned());
+        }
+        if play {
+            if camera_only || route.weather.is_some() || route.disable_dof || route.warmup_s < 1.0 {
+                return Err("play uses the native camera, weather and depth of field, and needs at least 1 s warmup".to_owned());
+            }
+            if skip_selected && !route.skip_cutscenes {
+                return Err("play sets the player down after the startup skip".to_owned());
+            }
+            route.fov_deg = None;
+            route.auto_exit = false;
+            return Ok(route);
         }
         if route.native.is_some() {
             if camera_only || route.time_of_day.is_some() || route.weather.is_some() || route.disable_dof {
@@ -737,6 +765,10 @@ fn catmull_rom_centripetal(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, u: f32) -> Ve
 }
 
 enum Mode {
+    Play {
+        route: FlightRoute,
+        run: play::Run,
+    },
     Gameplay {
         route: FlightRoute,
         run: gameplay::Run,
@@ -1131,6 +1163,19 @@ fn is_dry_weather_name(name: &str) -> bool {
 /// inside `on_scr_thread_update_all_after`, strictly serialized with
 /// `CClock::Update` and `CWeather::Update`.
 unsafe fn apply_clock_and_weather_locks(base: usize) {
+    let start = CLOCK_START_HM.load(Ordering::Acquire);
+    if start != u32::MAX && HAS_CLOCK_SET_TIME.load(Ordering::Acquire) {
+        CLOCK_START_HM.store(u32::MAX, Ordering::Release);
+        let (h, m) = ((start >> 8 & 0xFF) as i32, (start & 0xFF) as i32);
+        // SAFETY: Main/Update thread, prologue verified at install.
+        unsafe {
+            type SetTimeFn = unsafe extern "C" fn(i32, i32, i32);
+            let set_time: SetTimeFn = std::mem::transmute(base + CLOCK_SET_TIME_IMPL);
+            set_time(h, m, 0);
+            *((base + CLOCK_TIME_CHANGED_THIS_FRAME) as *mut u8) = 1;
+        }
+        tracing::info!("[bench-flight] clock set once to {h:02}:{m:02}, running on");
+    }
     let hm = CLOCK_LOCK_HM.load(Ordering::Acquire);
     if hm != u32::MAX && HAS_CLOCK_SET_TIME.load(Ordering::Acquire) {
         let h = ((hm >> 8) & 0xFF) as i32;
@@ -1567,6 +1612,7 @@ unsafe extern "C" fn on_scr_thread_update_all_after(_rax: u64, ret_slot: *mut u6
         let base = BASE.load(Ordering::Acquire);
         let skip_cutscenes = SKIP_CUTSCENES.load(Ordering::Acquire);
         let env_lock_wanted = CLOCK_LOCK_HM.load(Ordering::Acquire) != u32::MAX
+            || CLOCK_START_HM.load(Ordering::Acquire) != u32::MAX
             || WEATHER_LOCK_HASH.load(Ordering::Acquire) != 0;
         if base == 0 || (!skip_cutscenes && !env_lock_wanted) {
             return;
@@ -1686,6 +1732,13 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
         #[cfg(feature = "diagnostics")]
         engine.recent.seen(now);
         match &mut engine.mode {
+            Mode::Play { route, run } => {
+                let ready = is_live && WORLD_CLEAN.load(Ordering::Acquire);
+                if ready {
+                    WAITING_FOR_WORLD.store(false, Ordering::Relaxed);
+                }
+                run.tick(route, now, base, ready);
+            }
             Mode::Gameplay { route, run } => {
                 let ready = is_live && (!route.skip_cutscenes || WORLD_CLEAN.load(Ordering::Acquire));
                 if ready {
@@ -2141,7 +2194,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
                 return;
             }
         };
-        if route.player_flight && !player_flight::configure(base) {
+        if (route.player_flight || route.spawn.is_some()) && !player_flight::configure(base) {
             tracing::error!("bench-flight: unsupported player flight build or native entry");
             return;
         }
@@ -2171,7 +2224,13 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         MENU_AUTO_CONTINUE.store(route.menu_auto_continue, Ordering::Release);
         SKIP_CUTSCENES.store(route.skip_cutscenes, Ordering::Release);
         WAITING_FOR_WORLD.store(true, Ordering::Release);
-        if route.native.is_some() {
+        if let Some(spawn) = route.spawn {
+            if let Some((h, m)) = route.time_of_day {
+                CLOCK_START_HM.store(((h as u32) << 8) | (m as u32), Ordering::Release);
+            }
+            tracing::info!(path = %path.display(), route = %route.name, ?spawn, "bench-flight: play start");
+            Mode::Play { route, run: play::Run::default() }
+        } else if route.native.is_some() {
             tracing::info!(
                 path = %path.display(),
                 route = %route.name,
@@ -2721,6 +2780,28 @@ mod tests {
             "speed_kmh 100", "time_of_day 15:00", "weather sunny", "min_travel_m 0",
         ] {
             assert!(FlightRoute::parse(&format!("{control}\n{setting}")).is_err());
+        }
+    }
+
+    #[test]
+    fn play_needs_a_place_and_leaves_the_rest_to_the_title() {
+        let text = "mode play\nname n\nspawn -410 311 4\ntime_of_day 22:00\n";
+        let route = FlightRoute::parse(text).unwrap();
+        assert_eq!(route.spawn, Some(Vec3::new(-410.0, 311.0, 4.0)));
+        assert_eq!(route.time_of_day, Some((22, 0)));
+        assert!(!route.auto_exit && route.skip_cutscenes && route.fov_deg.is_none());
+        assert!(!route.player_flight && route.waypoints.is_empty());
+        for bad in [
+            "mode play\n",
+            "spawn 1 2 3\nhover a 1 2 3 0 0 1\n",
+            "mode gameplay\nspawn 1 2 3\n",
+            "mode play\nspawn 1 2 3\nwp 1 2 3\n",
+            "mode play\nspawn 1 2 3\nweather am_clear\n",
+            "mode play\nspawn 1 2 3\nskip_cutscenes false\n",
+            "mode play\nspawn 1 2 3\nwarmup_s 0\n",
+            "mode play\nspawn 1 2 nan\n",
+        ] {
+            assert!(FlightRoute::parse(bad).is_err(), "{bad}");
         }
     }
 

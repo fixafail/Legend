@@ -86,6 +86,20 @@ Bei `player_flight` folgen Eingaben wie `b24s` und `b25s` der zuletzt gesetzten 
 
 Bei einer reinen Streaming-Pause hält die Fluguhr bis einschließlich 2.000 ms an. Erst ein wieder aktiver Spielzustand innerhalb dieser Frist erlaubt die Fortsetzung oder den Abschluss am Ziel. Ein langer Frame bewegt die Kamera um höchstens 250 ms weiter. Die FPS-Messung zählt die tatsächlichen Framezeiten einschließlich der Pause. Für direkte FPS-Vergleiche die im Log gemeldeten Pausen und begrenzten Schritte getrennt ausweisen und Läufe ohne Eingriff der Fluguhr miteinander vergleichen.
 
+### Selbst spielen ab einem festen Ort (nachts in der Stadt)
+
+~~~powershell
+  --bench-flight tools\bench\routes\play_night_city.flight `
+  --timeout 3600 `
+~~~
+
+`mode play` misst nichts und beendet nichts. Die Route bestätigt das Startmenü, beendet die beiden
+Eröffnungsskripte, stellt die Figur einmal an `spawn` ab (Position der Figur, nicht der Kamera) und die Uhr
+einmal auf `time_of_day`. Bis die Umgebung geladen ist und `warmup_s` lang ohne Unterbrechung lief, hält sie die
+Figur dort ohne Kollision fest. Ab `PLAY_START` im Log gehören Kamera, Uhr, Wetter und Steuerung wieder dem Spiel.
+Ohne `--input-script` starten, sonst steuert die Eingabedatei mit. Nur mit einer Kopie der Spielstände in einem
+eigenen `LARP_DATA_DIR` verwenden, denn das Spiel kann dort speichern.
+
 ### Kameradrehung am Haus (44 s)
 
 `--bench-flight` ohne Pfad wählt die Terrassenroute mit der passenden Pad-Datei. Explizit entspricht das diesen Optionen.
