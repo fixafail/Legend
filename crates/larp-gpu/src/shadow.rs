@@ -77,8 +77,9 @@ pub(crate) struct Shadow {
     pending: Mutex<Pending>,
     /// Serializes `owned_upload` / `first_sends` snapshots of this single
     /// `Shadow` so `read_title` can run completely outside global `OWNED_SENDS`
-    /// while preserving strict same-buffer monotonicity (F3).
-    upload_lock: Mutex<()>,
+    /// while preserving strict same-buffer monotonicity (F3). Holds what the
+    /// card has of a buffer object's bytes ([`owned_upload_unlocked`]).
+    upload_lock: Mutex<crate::changed::Last>,
     /// How many submissions not yet copied back declared each range of `pending` ([`Flights`]). Locked inside `pending`'s
     /// lock.
     flights: Mutex<Flights>,
@@ -2230,7 +2231,7 @@ impl Shadow {
             copied: Mutex::new(vec![0; pages as usize]),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
-            upload_lock: Mutex::new(()),
+            upload_lock: Mutex::default(),
             flights: Mutex::default(),
             before: Mutex::default(),
             used: AtomicU64::new(crate::host::moment()),
@@ -4113,14 +4114,16 @@ pub(crate) enum Upload {
 }
 
 /// An upload of title memory to a copy in the card's memory, waiting for
-/// the next submission ([`owned_sends`]): the caller copies `len` bytes
-/// from `offset` in `upload` to the start of `copy` ahead of the
-/// submission's lists.
+/// the next submission ([`owned_sends`]): the caller copies `parts` of the
+/// `len` bytes at `offset` in `upload` to the same places in `copy` ahead of
+/// the submission's lists.
 pub(crate) struct OwnedSend {
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
     pub(crate) len: u64,
+    /// All of it, or of a buffer object the pages that changed.
+    pub(crate) parts: crate::changed::Parts,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
     arena: Option<usize>,
@@ -4130,6 +4133,11 @@ impl OwnedSend {
     /// Whether `upload` is a buffer of its own (retired by the caller).
     pub(crate) fn own_buffer(&self) -> bool {
         self.arena.is_none()
+    }
+
+    /// How many bytes go to the card.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.parts.iter().map(|&(_, len)| len).sum()
     }
 }
 
@@ -4167,6 +4175,12 @@ impl InFlightUploadGuard {
         if sends.in_flight == 0 {
             OWNED_IN_FLIGHT_DONE.notify_all();
         }
+    }
+
+    /// The card has the bytes already: nothing goes up, and the piece cut
+    /// from `arena` is free again.
+    fn nothing(self, arena: Option<usize>) {
+        OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()).staging.taken(arena, 0);
     }
 }
 
@@ -4249,7 +4263,7 @@ fn first_sends(
 /// monotonicity while `read_title` runs completely outside global [`OWNED_SENDS`]
 /// so recording threads and `BUFFERS.write()` never convoy on multi-MB copies (F3).
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) -> bool {
-    let _per_shadow = shadow.upload_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut per_shadow = shadow.upload_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut made: Option<crate::staging::Made> = None;
     let (piece, ticket) = loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -4273,8 +4287,8 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) -> bool {
             }
         }
     };
-    owned_upload_unlocked(piece, ticket, shadow, why);
-    drop(_per_shadow);
+    owned_upload_unlocked(piece, ticket, shadow, &mut per_shadow, why);
+    drop(per_shadow);
     // (Made for another length: dropped unlocked.)
     drop(made);
     true
@@ -4306,16 +4320,24 @@ fn no_upload(shadow: &Shadow) {
 /// Runs `read_title` completely outside global [`OWNED_SENDS`] (under the
 /// caller's per-`Shadow` `upload_lock`), then publishes the completed
 /// [`OwnedSend`] and releases its [`InFlightUploadGuard`].
+///
+/// Of a buffer object only the pages go up that differ from `last`, what the
+/// uploads before put on the card. No shader writes its copy and no copy of
+/// the title's lands there (it leaves the class, and gets another copy), so
+/// the card has the same bytes as after the whole. A taken buffer's go up
+/// whole: shaders rewrite it in place.
 fn owned_upload_unlocked(
     piece: crate::staging::Piece,
     ticket: InFlightUploadGuard,
     shadow: &Arc<Shadow>,
+    last: &mut crate::changed::Last,
     why: Upload,
 ) {
     let len = shadow.len;
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     // SAFETY: the upload memory's mapping, `len` bytes at least.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
+    let mut parts = vec![(0, len)];
     match &shadow.uploaded {
         Some(object) => {
             let why = match why {
@@ -4330,14 +4352,17 @@ fn owned_upload_unlocked(
                 if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
                     beside.fill(0);
                 }
-                into.copy_from_slice(&beside);
+                parts = last.take(into, |at, to| to.copy_from_slice(&beside[at..at + to.len()]));
                 crate::bufobj::sent(object, why, &beside);
             }
             #[cfg(not(feature = "diagnostics"))]
             {
-                if !crate::host::read_title(shadow.start as *const u8, into) {
-                    into.fill(0);
-                }
+                parts = last.take(into, |at, to| {
+                    // A page not readable reads as zeros.
+                    if !crate::host::read_title((shadow.start as usize + at) as *const u8, to) {
+                        to.fill(0);
+                    }
+                });
                 crate::bufobj::sent(object, why, into);
             }
         }
@@ -4362,7 +4387,11 @@ fn owned_upload_unlocked(
             }
         }
     }
-    ticket.finish(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    if parts.is_empty() {
+        ticket.nothing(arena);
+        return;
+    }
+    ticket.finish(OwnedSend { copy: shadow.clone(), upload, offset, len, parts, arena });
 }
 
 /// Whether uploads of taken buffers or buffer objects wait for a
@@ -5024,7 +5053,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // submission, queued before another thread can find the copy
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
-            let copy_upload_lock = if first && !no_memory {
+            let mut copy_upload_lock = if first && !no_memory {
                 Some(copy.upload_lock.lock().unwrap_or_else(|e| e.into_inner()))
             } else {
                 None
@@ -5062,10 +5091,10 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             }
             entry.shadow = Some(copy.clone());
             drop(map);
-            match sends {
-                Some((piece, ticket)) => owned_upload_unlocked(piece, ticket, &copy, Upload::First),
-                None if first => no_upload(&copy),
-                None => {}
+            match (sends, &mut copy_upload_lock) {
+                (Some((piece, ticket)), Some(last)) => owned_upload_unlocked(piece, ticket, &copy, last, Upload::First),
+                _ if first => no_upload(&copy),
+                _ => {}
             }
             drop(copy_upload_lock);
             if let Some(old) = old {

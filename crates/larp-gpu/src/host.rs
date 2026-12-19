@@ -9091,14 +9091,14 @@ impl Host {
         if split_for_tiles {
             let mut independent: Vec<CopyRef<'_>> = Vec::with_capacity(independent_n);
             for send in &up {
-                independent.push(CopyRef {
+                independent.extend(send.parts.iter().map(|&(at, len)| CopyRef {
                     class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
                     to: &send.copy.buffer,
                     from: &send.upload,
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
-                });
+                    offset: send.offset + at,
+                    at,
+                    len,
+                }));
             }
             if let Some((ref queued, ref buffer)) = heap {
                 for q in queued {
@@ -9145,14 +9145,14 @@ impl Host {
                 });
             }
             for send in &up {
-                copies.push(CopyRef {
+                copies.extend(send.parts.iter().map(|&(at, len)| CopyRef {
                     class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
                     to: &send.copy.buffer,
                     from: &send.upload,
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
-                });
+                    offset: send.offset + at,
+                    at,
+                    len,
+                }));
             }
             if let Some((ref queued, ref buffer)) = heap {
                 for q in queued {
@@ -9285,13 +9285,14 @@ impl Host {
         if !up.is_empty() {
             let copies: Vec<CopyUp> = up
                 .iter()
-                .map(|send| CopyUp {
+                .flat_map(|send| send.parts.iter().map(move |part| (send, part)))
+                .map(|(send, &(at, len))| CopyUp {
                     class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
                     to: send.copy.buffer.clone(),
                     from: send.upload.clone(),
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
+                    offset: send.offset + at,
+                    at,
+                    len,
                 })
                 .collect();
             self.copy_send(number, &copies);
@@ -12523,7 +12524,7 @@ impl Host {
                 && self.is_discrete_nvidia()
                 && self.adapter_memory() > 12 << 30
                 && !on_wine()
-                && copy_stream::bulk_upload(early_up.iter().map(|s| s.len));
+                && copy_stream::bulk_upload(early_up.iter().map(crate::shadow::OwnedSend::bytes));
             let pieces = bulk.then(take_pieces);
             let mut sent = false;
             if pieces.as_ref().is_some_and(Vec::is_empty) {

@@ -54,6 +54,7 @@ pub mod pieces;
 pub mod mips;
 mod detile_gpu;
 mod bufobj;
+mod changed;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
 /// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
