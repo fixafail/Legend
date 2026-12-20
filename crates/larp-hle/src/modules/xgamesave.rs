@@ -25,7 +25,8 @@
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -79,6 +80,43 @@ static SAVES: Mutex<()> = Mutex::new(());
 
 fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The saves the title has handed over and that are not on the disk yet
+/// (those that wait for [`SAVES`] too).
+static WRITING: Writing = Writing { open: Mutex::new(0), done: Condvar::new() };
+
+struct Writing {
+    open: Mutex<usize>,
+    done: Condvar,
+}
+
+impl Writing {
+    /// One more, until the guard is dropped.
+    fn one(&self) -> impl Drop + '_ {
+        struct Open<'a>(&'a Writing);
+        impl Drop for Open<'_> {
+            fn drop(&mut self) {
+                *self.0.open.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+                self.0.done.notify_all();
+            }
+        }
+        *self.open.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        Open(self)
+    }
+
+    /// Whether none is open, waited for `limit` at most.
+    fn all_done(&self, limit: Duration) -> bool {
+        let open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        let (open, _) = self.done.wait_timeout_while(open, limit, |open| *open != 0).unwrap_or_else(|e| e.into_inner());
+        *open == 0
+    }
+}
+
+/// Whether every save the title has handed over is on the disk; waits for
+/// them, `limit` at most. For the end of the process.
+pub(crate) fn all_written(limit: Duration) -> bool {
+    WRITING.all_done(limit)
 }
 
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
@@ -487,6 +525,7 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
+        let _open = WRITING.one();
         let _saves = saves_lock();
         let current = match current(&self.dir) {
             Ok(v) => v,
@@ -1253,6 +1292,41 @@ mod crash_tests {
         let blobs = read(&c, None).unwrap();
         let text = |(n, d): (String, Vec<u8>)| (n, String::from_utf8(d).unwrap());
         Some((display, blobs.into_iter().map(text).collect()))
+    }
+
+    /// The end of the process waits for a save that is on its way, also one that waits behind
+    /// another operation, but not for ever.
+    #[test]
+    fn the_end_waits_for_a_save_the_title_has_handed_over() {
+        let writing = Writing { open: Mutex::new(0), done: Condvar::new() };
+        let (soon, never) = (Duration::from_millis(30), Duration::from_secs(60));
+        assert!(writing.all_done(Duration::ZERO), "nothing to wait for");
+        let (one, two) = (writing.one(), writing.one());
+        assert!(!writing.all_done(soon));
+        std::thread::scope(|s| {
+            let end = s.spawn(|| writing.all_done(never));
+            drop(one);
+            std::thread::sleep(soon);
+            assert!(!end.is_finished(), "one is still open");
+            drop(two);
+            assert!(end.join().unwrap());
+        });
+
+        // A submit counts from before it waits for the saves' lock.
+        let root = scratch("handed-over");
+        let held = saves_lock();
+        std::thread::scope(|s| {
+            let save = s.spawn(|| update(&root, "one", &[("a", Some("new"))]));
+            let deadline = std::time::Instant::now() + never;
+            while all_written(Duration::ZERO) {
+                assert!(std::time::Instant::now() < deadline, "the save is not counted");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(held);
+            assert_eq!(save.join().unwrap(), S_OK);
+        });
+        assert_eq!(state(&root), Some(("one".into(), vec![("a".into(), "new".into())])));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn old_state() -> Option<(String, Vec<(String, String)>)> {

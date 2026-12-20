@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex};
 use std::thread::ThreadId;
 use std::time::Duration;
@@ -367,21 +367,49 @@ extern "system" fn window_proc(
     }
 }
 
-static ENDING: AtomicBool = AtomicBool::new(false);
+/// Who ends the title: one only, whoever asks first (the menu, the window's close button, the title
+/// itself). What goes before the end, a new run's start, is part of the same turn: nobody else can
+/// end the title or start another run in between.
+struct Gate {
+    turn: Mutex<()>,
+    taken: AtomicBool,
+}
+
+impl Gate {
+    const fn new() -> Self {
+        Self { turn: Mutex::new(()), taken: AtomicBool::new(false) }
+    }
+
+    /// Runs `first` and takes the end of the title; `Ok(true)` for the one who has it now. Without
+    /// running `first`, `Ok(false)` if somebody has it. If `first` fails, the end stays free. Waits
+    /// for another's `first`.
+    fn take_after<E>(&self, first: impl FnOnce() -> Result<(), E>) -> Result<bool, E> {
+        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        if self.taken.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        first()?;
+        self.taken.store(true, Ordering::Release);
+        Ok(true)
+    }
+}
+
+static GATE: Gate = Gate::new();
 
 /// Whether final shutdown has started, including the title's suspend callbacks.
 pub fn title_ending() -> bool {
-    ENDING.load(Ordering::Acquire)
+    GATE.taken.load(Ordering::Acquire)
 }
 
 /// What is left to do once the title is suspended.
 type Then = Box<dyn FnOnce() + Send>;
 
 /// How long `then` and our own clean-up may take before the process is cut
-/// off. Longer than their own limits together (2 s for the pipeline records,
-/// about 2 s for the GPU to go idle), shorter than the 30 s a relaunched
-/// `larp` waits for this process ([`wait_for_previous`]).
-const FINISH_DEADLINE: Duration = Duration::from_secs(10);
+/// off. Longer than their own limits together (5 s for a save on its way to
+/// the disk, 2 s for the pipeline records, about 2 s for the GPU to go idle),
+/// shorter than the 30 s a relaunched `larp` waits for this process
+/// ([`wait_for_previous`]).
+const FINISH_DEADLINE: Duration = Duration::from_secs(12);
 
 enum Stage {
     /// The title's suspend routines run.
@@ -474,9 +502,24 @@ impl Ending {
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
 pub(crate) fn end_title(why: &'static str, then: Then) {
-    if ENDING.swap(true, Ordering::SeqCst) {
-        return;
+    if GATE.take_after(|| Ok::<(), std::convert::Infallible>(())) == Ok(true) {
+        suspend_and_end(why, then);
     }
+}
+
+/// Starts a new run with `start`, then ends the title as [`end_title`] does. Nothing is started if
+/// the title is ending already (the menu still takes presses then), and a start that fails leaves
+/// the title as it is: that must not cost the player the game.
+#[cfg(not(test))]
+pub(crate) fn restart_title(why: &'static str, start: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+    if GATE.take_after(start)? {
+        suspend_and_end(why, Box::new(|| {}));
+    }
+    Ok(())
+}
+
+/// For the one who has the [`GATE`].
+fn suspend_and_end(why: &'static str, then: Then) {
     tracing::info!("title: constraining then suspending ({why})");
     Ending::run(
         then,
@@ -486,8 +529,15 @@ pub(crate) fn end_title(why: &'static str, then: Then) {
         },
         std::sync::Arc::new(end),
         || {
-            tracing::warn!("title: the clean-up did not end in {} s; the process is cut off", FINISH_DEADLINE.as_secs());
-            terminate();
+            // On a thread of its own: the log itself may be what hangs.
+            std::thread::spawn(|| {
+                tracing::error!(
+                    "title: the clean-up did not end in {} s; the process is cut off (exit code {EXIT_CUT_OFF})",
+                    FINISH_DEADLINE.as_secs()
+                );
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            terminate(EXIT_CUT_OFF);
         },
         SUSPEND_DEADLINE,
         FINISH_DEADLINE,
@@ -504,23 +554,21 @@ fn relaunch_command(
     exe: std::path::PathBuf,
     args: &[std::ffi::OsString],
     without: &[&str],
-    from: Option<usize>,
+    from: usize,
 ) -> std::process::Command {
     let mut command = std::process::Command::new(exe);
     command.args(args);
     for name in without {
         command.env_remove(name);
     }
-    if let Some(handle) = from {
-        command.env(RELAUNCHED_FROM, handle.to_string());
-    }
+    command.env(RELAUNCHED_FROM, from.to_string());
     command
 }
 
 /// Starts `larp` again with `args` and without the environment variables
 /// `without`; the new process waits until this one has ended
 /// ([`wait_for_previous`]), so it may be started before the title is
-/// suspended.
+/// suspended. Nothing is started that could not wait.
 pub(crate) fn relaunch(args: &[std::ffi::OsString], without: &[&str]) -> std::io::Result<()> {
     use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
     let mut me: HANDLE = std::ptr::null_mut();
@@ -536,12 +584,14 @@ pub(crate) fn relaunch(args: &[std::ffi::OsString], without: &[&str]) -> std::io
             DUPLICATE_SAME_ACCESS,
         )
     } != 0;
-    let spawned = std::env::current_exe()
-        .and_then(|exe| relaunch_command(exe, args, without, duplicated.then_some(me as usize)).spawn());
-    if duplicated {
-        // SAFETY: our own duplicate; a child that started has its own by now.
-        unsafe { CloseHandle(me) };
+    if !duplicated {
+        let e = std::io::Error::last_os_error();
+        tracing::warn!(%e, "relaunch: not started, without a handle of this process it could not wait for its end");
+        return Err(e);
     }
+    let spawned = std::env::current_exe().and_then(|exe| relaunch_command(exe, args, without, me as usize).spawn());
+    // SAFETY: our own duplicate; a child that started has its own by now.
+    unsafe { CloseHandle(me) };
     match spawned {
         Ok(child) => {
             tracing::info!(pid = child.id(), ?args, "relaunch: started");
@@ -554,40 +604,84 @@ pub(crate) fn relaunch(args: &[std::ffi::OsString], without: &[&str]) -> std::io
     }
 }
 
-/// In a relaunched `larp`: waits (30 s at most) for the process it
-/// replaces to be gone, so the two never share the title's files.
-pub fn wait_for_previous() {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::System::Threading::WaitForSingleObject;
-    let Some(handle) = std::env::var(RELAUNCHED_FROM)
-        .ok()
-        .and_then(|h| h.parse::<usize>().ok())
-    else {
-        return;
-    };
+/// How long a relaunched `larp` waits for the process it replaces: longer
+/// than that one takes at most ([`SUSPEND_DEADLINE`], [`FINISH_DEADLINE`]).
+const PREVIOUS_DEADLINE: Duration = Duration::from_secs(30);
+
+/// In a relaunched `larp`: waits for the process it replaces to be gone, so
+/// the two never share the title's files. An error if that is not certain:
+/// this run must not go on then. A run that replaces none does not wait.
+pub fn wait_for_previous() -> Result<(), String> {
+    let Some(handle) = std::env::var_os(RELAUNCHED_FROM) else { return Ok(()) };
     // SAFETY: removing our own variable before any other thread reads it.
     unsafe { std::env::remove_var(RELAUNCHED_FROM) };
+    previous_handle(&handle)
+        .and_then(|handle| wait_for_end(handle, PREVIOUS_DEADLINE))
+        .map_err(|e| format!("Not started again: {e}. Two runs at once would share the saves; please start the game again."))
+}
+
+/// The process handle in [`RELAUNCHED_FROM`]'s value.
+fn previous_handle(value: &std::ffi::OsStr) -> Result<usize, String> {
+    let handle = value.to_str().and_then(|v| v.parse().ok()).filter(|&h| h != 0);
+    handle.ok_or_else(|| format!("{RELAUNCHED_FROM}={value:?} names no process"))
+}
+
+/// Waits for the process `handle` to end, `limit` at most, and closes the handle.
+fn wait_for_end(handle: usize, limit: Duration) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
     let handle = handle as HANDLE;
-    // SAFETY: the inherited process handle the previous process gave us.
-    unsafe {
-        WaitForSingleObject(handle, 30_000);
-        CloseHandle(handle);
+    // SAFETY: a process handle this process inherited; one that is none fails the wait.
+    match unsafe { WaitForSingleObject(handle, limit.as_millis() as u32) } {
+        waited @ (WAIT_OBJECT_0 | WAIT_TIMEOUT) => {
+            // SAFETY: a handle of ours, as the wait says, used here only.
+            unsafe { CloseHandle(handle) };
+            if waited == WAIT_OBJECT_0 {
+                Ok(())
+            } else {
+                Err(format!("the game before this one is still running after {} s", limit.as_secs()))
+            }
+        }
+        _ => Err(format!("waiting for the game before this one failed ({})", std::io::Error::last_os_error())),
     }
 }
 
+/// The process' exit code at [`end`].
+static EXIT_CODE: AtomicU32 = AtomicU32::new(0);
+/// The exit code of a run that could not start the one that was to follow it.
+pub(crate) const EXIT_NO_RELAUNCH: u32 = 79;
+/// The exit code of a process that was cut off in its clean-up.
+const EXIT_CUT_OFF: u32 = 80;
+
+/// Has the process end with `code`.
+pub(crate) fn end_with(code: u32) {
+    EXIT_CODE.store(code, Ordering::Relaxed);
+}
+
+/// How long the end waits for a save the title has handed over. With the rest of [`end`] inside
+/// [`FINISH_DEADLINE`].
+const SAVE_DEADLINE: Duration = Duration::from_secs(5);
+
 fn end() {
+    // The routines may have been left behind at their deadline, with a save on its way to the disk.
+    if !super::xgamesave::all_written(SAVE_DEADLINE) {
+        tracing::error!(
+            "title: a save was still being written after {} s and is lost; the one before it is whole",
+            SAVE_DEADLINE.as_secs()
+        );
+    }
     // Release any stiff DualSense triggers and stop pad rumble before terminating.
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
     // Cleanly shut down NVIDIA NGX and Streamline before terminating the process.
     larp_gpu::shutdown_nvidia();
-    terminate();
+    terminate(EXIT_CODE.load(Ordering::Relaxed));
 }
 
-fn terminate() {
+fn terminate(code: u32) {
     // SAFETY: ends this process, as the console ends a suspended title.
-    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    unsafe { TerminateProcess(GetCurrentProcess(), code) };
 }
 
 pub(crate) fn module() -> HleModule {
@@ -688,14 +782,113 @@ mod ending_tests {
     fn a_relaunch_leaves_out_the_menus_variables_and_names_the_old_process() {
         use std::ffi::{OsStr, OsString};
         let args: Vec<OsString> = vec!["run".into(), "a b.exe".into()];
-        let command = relaunch_command("larp.exe".into(), &args, &["LARP_A", "LARP_B"], Some(77));
+        let command = relaunch_command("larp.exe".into(), &args, &["LARP_A", "LARP_B"], 77);
         assert_eq!(command.get_args().collect::<Vec<_>>(), args);
         let envs: HashMap<_, _> = command.get_envs().collect();
         assert_eq!(envs.len(), 3);
         assert_eq!(envs[OsStr::new("LARP_A")], None);
         assert_eq!(envs[OsStr::new("LARP_B")], None);
         assert_eq!(envs[OsStr::new(RELAUNCHED_FROM)], Some(OsStr::new("77")));
-        assert_eq!(relaunch_command("larp.exe".into(), &[], &[], None).get_envs().count(), 0);
+    }
+
+    /// A new run that cannot be started leaves the end to the next who asks; one that was started
+    /// takes it, and after it nobody starts or ends anything.
+    #[test]
+    fn the_end_is_taken_once_and_only_with_the_new_run_started() {
+        let gate = Gate::new();
+        assert_eq!(gate.take_after(|| Err("no such file")), Err("no such file"));
+        assert_eq!(gate.take_after(|| Ok::<(), ()>(())), Ok(true));
+        assert_eq!(gate.take_after(|| -> Result<(), ()> { panic!("a second new run") }), Ok(false));
+    }
+
+    /// Two at once, the second while the first one's new run is still being started: the second
+    /// waits for how that comes out. It starts nothing if it came out well and has its turn if not.
+    #[test]
+    fn who_asks_while_a_new_run_is_started_waits_for_it() {
+        for started in [true, false] {
+            let gate = Gate::new();
+            let (starting, starts) = channel();
+            let (go_on, waits) = channel::<()>();
+            let second_started = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                let first = s.spawn(|| {
+                    gate.take_after(move || {
+                        starting.send(()).unwrap();
+                        waits.recv().unwrap();
+                        if started { Ok(()) } else { Err(()) }
+                    })
+                });
+                starts.recv().unwrap();
+                let second = s.spawn(|| {
+                    gate.take_after(|| {
+                        second_started.store(true, Ordering::SeqCst);
+                        Ok::<(), ()>(())
+                    })
+                });
+                std::thread::sleep(SOON);
+                assert!(!second.is_finished() && !second_started.load(Ordering::SeqCst), "in the other's turn");
+                go_on.send(()).unwrap();
+                assert_eq!(first.join().unwrap(), if started { Ok(true) } else { Err(()) });
+                assert_eq!(second.join().unwrap(), Ok(!started));
+                assert_eq!(second_started.load(Ordering::SeqCst), !started);
+            });
+        }
+    }
+
+    /// Many at once, as the menu, the window and the title might: one new run, one end.
+    #[test]
+    fn of_many_at_once_one_has_the_end() {
+        let gate = Gate::new();
+        let runs = AtomicUsize::new(0);
+        let together = std::sync::Barrier::new(16);
+        let ends = std::thread::scope(|s| {
+            let all: Vec<_> = (0..16)
+                .map(|_| {
+                    s.spawn(|| {
+                        together.wait();
+                        gate.take_after(|| {
+                            runs.fetch_add(1, Ordering::SeqCst);
+                            Ok::<(), ()>(())
+                        })
+                    })
+                })
+                .collect();
+            all.into_iter().map(|t| t.join().unwrap()).filter(|r| *r == Ok(true)).count()
+        });
+        assert_eq!((runs.into_inner(), ends), (1, 1));
+    }
+
+    /// Only an end that was seen lets the new run go on.
+    #[test]
+    fn a_new_run_goes_on_only_after_the_old_process_has_ended() {
+        use std::ffi::OsStr;
+        use std::os::windows::io::IntoRawHandle;
+        assert_eq!(previous_handle(OsStr::new("77")), Ok(77));
+        for wrong in ["", " ", "0", "-1", "x", "77 "] {
+            assert!(previous_handle(OsStr::new(wrong)).unwrap_err().contains("names no process"), "{wrong:?}");
+        }
+        let process = |line: &[&str]| {
+            let mut command = std::process::Command::new("cmd.exe");
+            command.args(line).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null());
+            command.spawn().unwrap()
+        };
+        // Waits for a line from us.
+        let mut old = process(&["/d", "/c", "set /p x="]);
+        let another = || {
+            use std::os::windows::io::AsHandle;
+            old.as_handle().try_clone_to_owned().unwrap().into_raw_handle() as usize
+        };
+        let (first, second, third) = (another(), another(), another());
+        assert!(wait_for_end(first, SOON).unwrap_err().contains("still running"));
+        let waits = std::thread::spawn(move || wait_for_end(second, NEVER));
+        std::thread::sleep(SOON);
+        assert!(!waits.is_finished());
+        drop(old.stdin.take());
+        assert_eq!(waits.join().unwrap(), Ok(()));
+        old.wait().unwrap();
+        assert_eq!(wait_for_end(third, SOON), Ok(()), "one that is gone already");
+        // No handle of this process: the wait fails, and that is no end.
+        assert!(wait_for_end(0x7fff_fffc, SOON).unwrap_err().contains("failed"));
     }
 }
 

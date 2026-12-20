@@ -632,11 +632,7 @@ pub(super) fn toggle_performance_preset(s: &mut State) {
 #[cfg(not(test))]
 pub(super) fn restart() -> bool {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    restart_with(
-        lifecycle::title_ending(),
-        || lifecycle::relaunch(&args, &menu_variables()),
-        || lifecycle::end_title("menu: restarting", Box::new(|| {})),
-    )
+    restart_with(|| lifecycle::restart_title("menu: restarting", || lifecycle::relaunch(&args, &menu_variables())))
 }
 
 #[cfg(test)]
@@ -644,20 +640,9 @@ pub(super) fn restart() -> bool {
     panic!("a test asked to end the process")
 }
 
-/// The new run is started first: it waits for this one to be gone, and a
-/// start that fails must not cost the player the game. Nothing is started
-/// while the title is `ending` already: the menu still takes presses then,
-/// and two new runs would both go on once this one is gone.
-fn restart_with(ending: bool, start: impl FnOnce() -> std::io::Result<()>, end: impl FnOnce()) -> bool {
-    if ending {
-        return true;
-    }
-    match start() {
-        Ok(()) => {
-            say("menu: restarting");
-            end();
-            true
-        }
+fn restart_with(restart: impl FnOnce() -> std::io::Result<()>) -> bool {
+    match restart() {
+        Ok(()) => true,
         Err(e) => {
             say(&format!("menu: restart not started ({e})"));
             false
@@ -796,34 +781,11 @@ mod tests {
         }
     }
 
-    /// A restart that cannot start the new run leaves this one alone; one
-    /// that can ends this one after it, once.
+    /// The menu goes on only where the new run could not be started.
     #[test]
-    fn a_restart_ends_this_run_only_after_the_new_one_was_started() {
-        let steps = std::cell::RefCell::new(Vec::new());
-        let failed = restart_with(
-            false,
-            || {
-                steps.borrow_mut().push("start");
-                Err(std::io::Error::other("no such file"))
-            },
-            || steps.borrow_mut().push("end"),
-        );
-        assert!(!failed);
-        assert_eq!(*steps.borrow(), ["start"]);
-        steps.borrow_mut().clear();
-        let started = restart_with(
-            false,
-            || {
-                steps.borrow_mut().push("start");
-                Ok(())
-            },
-            || steps.borrow_mut().push("end"),
-        );
-        assert!(started);
-        assert_eq!(*steps.borrow(), ["start", "end"]);
-        // Pressed again while the title saves, or after its window was closed.
-        assert!(restart_with(true, || panic!("a second new run"), || panic!("ended twice")));
+    fn a_restart_that_fails_is_said_and_the_game_goes_on() {
+        assert!(!restart_with(|| Err(std::io::Error::other("no such file"))));
+        assert!(restart_with(|| Ok(())));
     }
 
     /// The heap's size reaches the log at the start (#2925), and nothing is

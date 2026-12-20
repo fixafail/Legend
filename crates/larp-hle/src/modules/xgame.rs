@@ -83,9 +83,11 @@ extern "system" fn launch_new_game(
     let command = relaunch_args(ours, current.as_os_str(), &exe, &args);
     super::lifecycle::end_title(
         "XLaunchNewGame",
-        // A relaunch that fails is said in the log, and the title just ends.
+        // A relaunch that fails is said in the log and by the exit code, and the title just ends.
         Box::new(move || {
-            let _ = super::lifecycle::relaunch(&command, &crate::settings::menu_variables());
+            if super::lifecycle::relaunch(&command, &crate::settings::menu_variables()).is_err() {
+                super::lifecycle::end_with(super::lifecycle::EXIT_NO_RELAUNCH);
+            }
         }),
     );
     loop {
