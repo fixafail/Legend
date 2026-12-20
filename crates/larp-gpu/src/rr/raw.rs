@@ -40,10 +40,24 @@
 //! stores a weighted mean of each pixel's neighbours where the pixel passes
 //! three tests of the title's, and the pixel's colour as it read it
 //! elsewhere (the log of a run of December 19 at GI Ultra names the two, the
-//! resolve first). Each is given the word too, with a rule of its own: given
-//! [`ON`] that resolve mixes no earlier frame in where the pixel has a ray
-//! this frame, and the blur takes no mean. That resolve reads dword 6 itself
+//! resolve first). Both keep what the title does: they are always given 0.
+//! Their rules stay in the translator, so each reads its word, and the word
+//! must be written: 0 is the title's code. That resolve reads dword 6 itself
 //! (the title's argument), so its word is at dword 7 ([`DWORDS`]).
+//!
+//! Why these two keep it (Legend's own choice, not Fidelity's). Both were
+//! given [`ON`] in the runs of December 20, and bright reflections came out
+//! 1.5 to 3 times as bright as the title's own at GI Ultra, standing still,
+//! while a surface that reflects nothing stayed the same. The title divides
+//! each colour by `1 + k * luminance` before it averages over frames (the
+//! resolve: 0x250 to 0x274 and 0x1610 to 0x1640) and undoes it after (0x1efc
+//! to 0x1f34), so rare, very bright hits (a lamp, a neon sign) count for less
+//! than their share. Without that average Ray Reconstruction shows them in
+//! full: right for the rays, but not the console's picture. With the two as
+//! the title has them the brightness is the title's again to within about a
+//! fifth, the metal stays clean, and manhole covers in the rain, gone before,
+//! are back; a mirror in motion is as soft as at GI Ultra without Ray
+//! Reconstruction.
 //!
 //! From the rays on. At GI Ultra the word goes to six programs more, before and
 //! beside that resolve, where Foxhound's beer 0.13.0 changes them for its raw
@@ -61,8 +75,9 @@
 //! reflection is its own. Below GI Ultra, where the cull and the SSR pre-pass
 //! run too (a log of December 19), each is given 0.
 //!
-//! Why the two. The first version of this module gave the resolve [`ON`] at
-//! every tier. In a run of December 15, at GI Ultra but before the direct
+//! Why the half-resolution resolve keeps its blend. The first version of this
+//! module gave the resolve [`ON`] at every tier. In a run of December 15, at
+//! GI Ultra but before the direct
 //! resolve was in that build, puddles held still only while the view did and
 //! shimmered as it moved. The clip of that run shows what shimmered: blocks
 //! of 2x2 pixels, each lit or dark as a whole (the edges of the pattern
@@ -80,6 +95,8 @@
 //! and the blend stays.
 //!
 //! What stays the title's:
+//! - the opaque resolve at GI Ultra and the blur after it, at every tier (see
+//!   above);
 //! - a pixel the title traced no ray for this frame (the filter's packed
 //!   word, bit 29) is still filled from its neighbours' rays: it has nothing
 //!   else;
@@ -94,15 +111,6 @@
 //!
 //! The word follows the last upscaler dispatch recorded, so a frame Super
 //! Resolution takes back has its reflections unfiltered once.
-//!
-//! Not known, the game not being run here: how the picture looks, whether
-//! rippled water with one ray a pixel of its own still shimmers as the view
-//! moves, and whether the boiling on reflective floors seen before raw
-//! reflections, with Ray Reconstruction and without it, was the filters' or
-//! the resolve's. Nor whether the colour `BilateralBlur` reads is the
-//! resolve's result or the traced colour the resolve read (the same
-//! register): given [`ON`] it stores what it read, which is the frame's ray
-//! either way at a pixel that has one.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
@@ -143,14 +151,16 @@ const NAMES: [&str; 11] = [
 ];
 /// Whether each of [`PROGRAMS`] runs raw while Ray Reconstruction takes the
 /// frames, where each pixel's reflection is a texel of its own
-/// ([`super::reflections_per_pixel`]): all of them.
-const RUNS_RAW_PER_PIXEL: [bool; 11] = [true; 11];
+/// ([`super::reflections_per_pixel`]): all of them but the opaque resolve at
+/// GI Ultra and the blur after it, which keep the title's brightness (the
+/// module's notes).
+const RUNS_RAW_PER_PIXEL: [bool; 11] = [true, true, false, true, true, true, true, false, true, true, true];
 /// The same where a texel stands for a block of pixels (half resolution, or
-/// the title's 2x upscaler): the two filters and the blur. The resolves are
-/// given 0 and keep the title's blend with the earlier frames (the module's
-/// notes), and the six of GI Ultra's rays are given 0 as well; their rules
-/// read the dword, which then holds 0 and not the title's argument.
-const RUNS_RAW_SHARED: [bool; 11] = [false, false, false, false, true, false, false, true, false, false, true];
+/// the title's 2x upscaler): the two filters. The resolves are given 0 and
+/// keep the title's blend with the earlier frames (the module's notes), and
+/// the six of GI Ultra's rays are given 0 as well; their rules read the dword,
+/// which then holds 0 and not the title's argument.
+const RUNS_RAW_SHARED: [bool; 11] = [false, false, false, false, true, false, false, false, false, false, true];
 
 /// Whether program `program` of [`PROGRAMS`] runs raw while Ray
 /// Reconstruction takes the frames, with each pixel's reflection its own
@@ -264,9 +274,13 @@ pub(crate) fn word(hash: &str, user_data: &[UserData]) -> Option<(u32, u32)> {
             if !SAID[program].swap(true, Relaxed) {
                 tracing::info!(
                     "Ray Reconstruction: raw reflections: {} ({hash}) runs as the title has it while Ray \
-                     Reconstruction takes the frames: a reflection texel stands for a block of pixels (half \
-                     resolution, or the title's 2x upscaler)",
-                    NAMES[program]
+                     Reconstruction takes the frames: {}",
+                    NAMES[program],
+                    if RUNS_RAW_PER_PIXEL[program] {
+                        "a reflection texel stands for a block of pixels (half resolution, or the title's 2x upscaler)"
+                    } else {
+                        "its average gives the reflections the title's brightness"
+                    }
                 );
             }
         }
@@ -373,8 +387,10 @@ mod tests {
         assert_eq!(value(false, false), 0);
     }
 
-    /// The programs that run raw where a texel stands for a block of pixels too: the two filters and the blur.
-    const SHARED: [&str; 3] = ["63381c3250b287fa", "dce085c07b9414b6", "ff6fdf23ce0b9048"];
+    /// The programs that run raw where a texel stands for a block of pixels too: the two filters.
+    const SHARED: [&str; 2] = ["63381c3250b287fa", "ff6fdf23ce0b9048"];
+    /// The programs that never run raw: the opaque resolve at GI Ultra and the blur after it.
+    const TITLES: [&str; 2] = [crate::rr::hit::ULTRA_RESOLVE, "dce085c07b9414b6"];
 
     /// [`given`] for each of [`PROGRAMS`] while Ray Reconstruction takes the frames.
     fn given_while_it_takes(per_pixel: bool) -> [u32; PROGRAMS.len()] {
@@ -382,27 +398,47 @@ mod tests {
     }
 
     #[test]
-    fn the_filters_run_raw_and_the_rest_only_where_each_pixel_has_a_reflection_of_its_own() {
+    fn the_opaque_resolve_and_the_blur_keep_the_titles_brightness() {
+        // Given ON, bright reflections were 1.5 to 3 times as bright as the title's own (runs of December 20):
+        // the title averages them divided by `1 + k * luminance`. So both are given 0 whoever takes the frames
+        // and at every resolution, and 0 is written, not left out: their rules read the dword.
+        assert_eq!(TITLES.map(|p| NAMES[at(p)]), ["TemporalResolveOpaque_FrameStatistics", "BilateralBlur"]);
+        for hash in TITLES {
+            let program = at(hash);
+            for per_pixel in [false, true] {
+                assert!(!runs_raw(program, per_pixel), "{hash}");
+                for (watching, takes) in [(false, false), (false, true), (true, false), (true, true)] {
+                    assert_eq!(given(program, watching, takes, per_pixel), 0, "{hash}");
+                    assert_eq!(word_at(program, true, watching, takes, per_pixel), Some(0), "{hash}");
+                }
+            }
+        }
+        // They are the only two held back where each pixel has a ray of its own.
+        let held: Vec<&str> = PROGRAMS.into_iter().filter(|p| !runs_raw(at(p), true)).collect();
+        assert_eq!(held, TITLES);
+    }
+
+    #[test]
+    fn the_filters_run_raw_and_the_rays_programs_only_where_each_pixel_has_a_reflection_of_its_own() {
         // Where a texel stands for a block of pixels (half resolution, or the title's 2x upscaler), a resolve
         // keeps the title's blend: given ON there, puddles shimmered in 2x2-pixel blocks as the view moved (a run
-        // of December 15). The six of GI Ultra's rays are for a pixel's own ray too. Where each pixel's
-        // reflection is its own, every program runs raw.
+        // of December 15). The six of GI Ultra's rays are for a pixel's own ray too.
         for (program, hash) in PROGRAMS.iter().enumerate() {
-            let shared = SHARED.contains(hash);
-            assert!(runs_raw(program, true), "{hash}");
+            let (shared, titles) = (SHARED.contains(hash), TITLES.contains(hash));
+            assert_eq!(runs_raw(program, true), !titles, "{hash}");
             assert_eq!(runs_raw(program, false), shared, "{hash}");
             for per_pixel in [false, true] {
                 for (watching, takes) in [(false, false), (false, true), (true, false), (true, true)] {
-                    let want = if !shared && !per_pixel { 0 } else { value(watching, takes) };
+                    let raw = if per_pixel { !titles } else { shared };
+                    let want = if raw { value(watching, takes) } else { 0 };
                     assert_eq!(given(program, watching, takes, per_pixel), want, "{hash} {watching} {takes} {per_pixel}");
                 }
             }
         }
-        // While Ray Reconstruction takes the frames: the filters and the blur ON, the rest ON only per pixel.
-        let shared = PROGRAMS.map(|p| if SHARED.contains(&p) { ON } else { 0 });
-        assert_eq!(given_while_it_takes(false), shared);
-        assert_eq!(given_while_it_takes(true), [ON; PROGRAMS.len()]);
-        // The resolves are among the rest.
+        // While Ray Reconstruction takes the frames: the filters ON, the rest but the two ON only per pixel.
+        assert_eq!(given_while_it_takes(false), PROGRAMS.map(|p| if SHARED.contains(&p) { ON } else { 0 }));
+        assert_eq!(given_while_it_takes(true), PROGRAMS.map(|p| if TITLES.contains(&p) { 0 } else { ON }));
+        // Both resolves keep the title's blend where a texel stands for a block.
         for resolve in [crate::rr::hit::RESOLVE, crate::rr::hit::ULTRA_RESOLVE] {
             assert!(!SHARED.contains(&resolve), "{resolve}");
         }
@@ -429,20 +465,20 @@ mod tests {
         }
         let each: [usize; PROGRAMS.len()] = std::array::from_fn(|program| program);
         assert_eq!(each.map(|program| word_at(program, true, true, true, false)), given_while_it_takes(false).map(Some));
-        assert_eq!(each.map(|program| word_at(program, true, true, true, true)), [Some(ON); PROGRAMS.len()]);
+        assert_eq!(each.map(|program| word_at(program, true, true, true, true)), given_while_it_takes(true).map(Some));
     }
 
     #[test]
-    fn the_resolves_weight_is_the_titles_unless_each_pixel_has_a_reflection_of_its_own() {
-        // Each rule shifts its weight `w` (0.25 to 0.98, or `1 - 1 / n` at GI Ultra: a float) right by the
-        // word, and it stores `current + (history - current) * w`. Where a texel stands for a block of pixels
-        // `w` is unchanged whoever takes the frames; per pixel it is 0.0 while Ray Reconstruction takes them
-        // (this frame's ray alone), and unchanged otherwise.
-        for resolve in [crate::rr::hit::RESOLVE, crate::rr::hit::ULTRA_RESOLVE].map(at) {
+    fn the_resolves_weight_is_the_titles_and_only_the_filters_lose_their_samples() {
+        // Each resolve's rule shifts its weight `w` (0.25 to 0.98, or `1 - 1 / n` at GI Ultra: a float) right by
+        // the word, and it stores `current + (history - current) * w`. At GI Ultra's direct resolve `w` is
+        // unchanged whoever takes the frames; in the other it is 0.0 only where each pixel has a reflection of
+        // its own and Ray Reconstruction takes them (this frame's ray alone).
+        for resolve in [crate::rr::hit::RESOLVE, crate::rr::hit::ULTRA_RESOLVE] {
             for per_pixel in [false, true] {
                 for (watching, takes) in [(false, false), (false, true), (true, false), (true, true)] {
-                    let word = given(resolve, watching, takes, per_pixel);
-                    let raw = per_pixel && watching && takes;
+                    let word = given(at(resolve), watching, takes, per_pixel);
+                    let raw = resolve == crate::rr::hit::RESOLVE && per_pixel && watching && takes;
                     for weight in [0.25f32, 0.5, 0.75, 0.9375, 0.98] {
                         let want = if raw { 0.0 } else { weight };
                         assert_eq!(
@@ -454,17 +490,18 @@ mod tests {
                 }
             }
         }
-        // And the filters' sample count is emptied while Ray Reconstruction takes the frames, either way; the
-        // blur's bit 2 of a pixel's packed word, `or`ed with the word, is then not 0, and it takes no mean.
+        // The filters' sample count is emptied while Ray Reconstruction takes the frames, either way; the blur's
+        // bit 2 of a pixel's packed word, `or`ed with the word, is always the title's, so it takes its mean.
         for per_pixel in [false, true] {
-            for filter in ["63381c3250b287fa", "ff6fdf23ce0b9048"].map(at) {
+            for filter in SHARED.map(at) {
                 assert_eq!(16u32 >> (given(filter, true, true, per_pixel) & 31), 0);
                 assert_eq!(16u32 >> (given(filter, true, false, per_pixel) & 31), 16);
             }
             let blur = at("dce085c07b9414b6");
             for packed in [0u32, 3, 4, 0x8000_0001] {
-                assert_ne!((packed & 4) | given(blur, true, true, per_pixel), 0);
-                assert_eq!((packed & 4) | given(blur, true, false, per_pixel), packed & 4);
+                for takes in [false, true] {
+                    assert_eq!((packed & 4) | given(blur, true, takes, per_pixel), packed & 4);
+                }
             }
         }
     }

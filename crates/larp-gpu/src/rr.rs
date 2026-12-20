@@ -1,6 +1,7 @@
 //! DLSS Ray Reconstruction (NGX feature 13, `nvngx_dlssd.dll`) in place of
-//! DLSS Super Resolution, as a test: `LARP_RR=on` (off when unset; no
-//! setting, no menu entry). Where it cannot run for a frame, DLSS Super
+//! DLSS Super Resolution, experimental: `LARP_RR=on` (off when unset), which
+//! the launcher's switch passes. It is read once at the start, so the game's
+//! own menu has no entry for it. Where it cannot run for a frame, DLSS Super
 //! Resolution upscales that frame as before ([`crate::dlss`]).
 //!
 //! Ray Reconstruction wants guides the title's FidelityFX dispatch does not
@@ -44,8 +45,9 @@
 //! The colour Ray Reconstruction is given is the title's finished frame, whose
 //! ray-traced reflections the title has denoised itself. While Ray
 //! Reconstruction takes the frames that is taken out for the pixels that have
-//! a ray of their own ([`raw`]); it has no switch of its own. The sun's shadow
-//! stays the title's denoised one.
+//! a ray of their own ([`raw`]), but for the opaque reflections' average over
+//! frames and the blur after it, which give them the title's brightness; it
+//! has no switch of its own. The sun's shadow stays the title's denoised one.
 //!
 //! The switches (environment only; they are for testing, and each is to
 //! become the default or go, as the test shows):
@@ -66,8 +68,9 @@
 //!   and readable depth and motion in on mode. Still permits nohit tests.
 //! - `LARP_RR_FULL_GRID`: on by default. The title traces its reflections at
 //!   the screen's resolution at every GI tier, so each pixel's reflection is
-//!   its own ray and is handed over raw; off, at the tier's own resolution,
-//!   where only the title's spatial filters and blur are left out.
+//!   its own ray; off, at the tier's own resolution, where only the title's
+//!   spatial filters are left out. For tests only: off looks as soft as
+//!   without Ray Reconstruction and leaves grain on metal (December 20).
 //! - `LARP_RR_AUDIT`: off by default. Sample GPU results on selected frames.
 
 mod alignment;

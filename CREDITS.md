@@ -396,4 +396,6 @@ The raw reflections, the rules of thirteen programs in `crates/larp-shader/src/e
 follows Foxhound's beer 0.13.0. So are the two changes to the title behind `LARP_RR_FULL_GRID` (the three lower GI tiers'
 reflection shifts and the opaque reflections' screen-space pick). Legend compared every rule's range and registers with the
 title's code in `shaders.rpf` and read both title sites and the reset that uses them in Ghidra; the full grid is placed by Legend's
-own Q3 guard, only where Ray Reconstruction is available at the start, and all of it or nothing.
+own Q3 guard, only where Ray Reconstruction is available at the start, and all of it or nothing. Legend also keeps the title's
+opaque resolve (`4031c6c05fa7ec48`) and the blur after it (`dce085c07b9414b6`) at what the title does, where Fidelity runs them raw:
+raw, bright reflections came out 1.5 to 3 times as bright as the title's.
