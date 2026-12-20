@@ -68,6 +68,8 @@ python tools\bench\legend_bridge.py run `
 - **A/B-Vergleich zweier Läufe:**
   ```powershell
   python tools\bench\legend_bridge.py compare <run_dir_A> <run_dir_B>
+  # Läufe mit verschiedenen --env-Werten werden abgelehnt, außer die Variable ist der Prüfling:
+  python tools\bench\legend_bridge.py compare <run_dir_A> <run_dir_B> --vary LARP_RR
   ```
 - **WICHTIG:** Niemals `LARP_GPU_TIMING=1` für normale Performance-Messungen setzen (schaltet `late()` und den Async-Compute-Pfad ab!). Niemals Frame Generation (FG) in FPS-Benchmarks aktivieren.
 

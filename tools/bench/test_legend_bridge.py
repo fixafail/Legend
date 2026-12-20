@@ -118,6 +118,36 @@ class Acceptance(unittest.TestCase):
             other["meta"][key] = "changed"
             self.assertIn(f"{key} differs", bridge.comparison_issues(a, other))
 
+    def test_env_overrides_are_kept_sorted_and_only_the_named_ones(self):
+        self.assertEqual({}, bridge.parse_env_overrides(None))
+        pairs = bridge.parse_env_overrides(["LARP_RR=on", " LARP_A = 1=2 ", "LARP_RR=off", "LARP_B="])
+        self.assertEqual([("LARP_A", "1=2"), ("LARP_B", ""), ("LARP_RR", "off")], list(pairs.items()))
+        self.assertEqual("LARP_A=1=2 LARP_B= LARP_RR=off", bridge.format_env_overrides(pairs))
+        for bad in ("LARP_RR", "=on", " =on"):
+            with self.assertRaises(ValueError):
+                bridge.parse_env_overrides([bad])
+
+    def test_compare_env_overrides(self):
+        def run(overrides):
+            s = sample()
+            s["meta"]["env_overrides"] = overrides
+            return s
+
+        none, on, off = run({}), run({"LARP_RR": "on"}), run({"LARP_RR": "off"})
+        self.assertEqual([], bridge.comparison_issues(none, run({})))
+        self.assertEqual([], bridge.comparison_issues(on, run({"LARP_RR": "on"})))
+        for other in (none, off):
+            self.assertEqual(["env_overrides differs (LARP_RR)"], bridge.comparison_issues(on, other))
+            # An A/B test of that very variable says so.
+            self.assertEqual([], bridge.comparison_issues(on, other, ("LARP_RR",)))
+        both = run({"LARP_RR": "off", "LARP_X": "1"})
+        self.assertEqual(["env_overrides differs (LARP_X)"], bridge.comparison_issues(on, both, ("LARP_RR",)))
+        # A run from before they were recorded: nothing is known of it.
+        old = sample()
+        self.assertEqual([], bridge.comparison_issues(old, sample()))
+        self.assertEqual(["env_overrides not recorded in A"], bridge.comparison_issues(old, on))
+        self.assertEqual(["env_overrides not recorded in B"], bridge.comparison_issues(none, old))
+
     def test_historical_routes_need_matching_names(self):
         a = sample()
         del a["meta"]["route_sha256"]

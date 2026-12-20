@@ -1217,12 +1217,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.input_script:
         env["LARP_INPUT_SCRIPT"] = args.input_script
 
-    for kv in args.env or []:
-        if "=" not in kv:
-            print(f"Invalid --env entry (expected NAME=VAL): {kv}", file=sys.stderr)
-            return 1
-        k, v = kv.split("=", 1)
-        env[k.strip()] = v.strip()
+    try:
+        env_overrides = parse_env_overrides(args.env)
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return 1
+    env.update(env_overrides)
 
     # Select the matching stick script only for the bundled deck route.
     route = env.get("LARP_BENCH_FLIGHT")
@@ -1260,6 +1260,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     if route_file is not None:
         print(f"[legend-bridge] BenchRoute : {route_file}")
     print(f"[legend-bridge] Command    : {' '.join(cmd)}")
+    if env_overrides:
+        print(f"[legend-bridge] --env      : {format_env_overrides(env_overrides)}")
     if effective_timeout:
         print(f"[legend-bridge] Timeout    : {effective_timeout} s (graceful WM_CLOSE first)")
 
@@ -1473,6 +1475,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         "bench_scout": bool(args.bench_scout),
         "cache_dir": env.get("LARP_CACHE_DIR"),
         "data_dir": env.get("LARP_DATA_DIR"),
+        # Only what --env names, never the process's whole environment.
+        "env_overrides": env_overrides,
         "cmd": cmd,
         "start_utc": start_utc.isoformat().replace("+00:00", "Z"),
         "end_utc": end_utc.isoformat().replace("+00:00", "Z"),
@@ -1573,7 +1577,35 @@ def run_status(summary: dict[str, Any]) -> int:
     return meta["exit_code"] or (0 if completed_route(summary) else 2)
 
 
-def comparison_issues(a: dict[str, Any], b: dict[str, Any]) -> list[str]:
+def parse_env_overrides(entries: list[str] | None) -> dict[str, str]:
+    """The NAME=VAL entries of --env by name, sorted; of a name given twice the last counts."""
+    pairs = {}
+    for kv in entries or []:
+        name, sep, value = kv.partition("=")
+        if not sep or not name.strip():
+            raise ValueError(f"Invalid --env entry (expected NAME=VAL): {kv}")
+        pairs[name.strip()] = value.strip()
+    return dict(sorted(pairs.items()))
+
+
+def format_env_overrides(pairs: dict[str, str]) -> str:
+    return " ".join(f"{k}={v}" for k, v in sorted(pairs.items())) or "none"
+
+
+def env_difference(ma: dict[str, Any], mb: dict[str, Any], vary: tuple[str, ...] = ()) -> str | None:
+    """Why the runs' --env overrides do not allow a comparison, if they do not. The variables in
+    `vary` are the ones the two runs are meant to differ in. Runs from before the overrides were
+    recorded compare with each other only."""
+    ea, eb = ma.get("env_overrides"), mb.get("env_overrides")
+    if ea is None and eb is None:
+        return None
+    if ea is None or eb is None:
+        return f"env_overrides not recorded in {'A' if ea is None else 'B'}"
+    names = sorted(k for k in ea.keys() | eb.keys() if ea.get(k) != eb.get(k) and k not in vary)
+    return f"env_overrides differs ({', '.join(names)})" if names else None
+
+
+def comparison_issues(a: dict[str, Any], b: dict[str, Any], vary: tuple[str, ...] = ()) -> list[str]:
     reasons = []
     ma, mb = (s.get("meta") or {} for s in (a, b))
     if route_mode(a) != route_mode(b):
@@ -1587,6 +1619,8 @@ def comparison_issues(a: dict[str, Any], b: dict[str, Any]) -> list[str]:
                 "bench_time", "bench_weather"):
         if ma.get(key) != mb.get(key):
             reasons.append(f"{key} differs")
+    if env := env_difference(ma, mb, vary):
+        reasons.append(env)
     # Also covers historical logs without metadata, including hover surveys.
     routes = [((s.get("bench_flight") or {}).get("end") or {}).get("route") for s in (a, b)]
     if routes[0] != routes[1]:
@@ -1603,7 +1637,11 @@ def cmd_compare(args: argparse.Namespace) -> int:
     print(f"A: {ma.get('label', args.run_a)} ({ma.get('git', {}).get('head', '?')}) | {a.get('log_path')}")
     print(f"B: {mb.get('label', args.run_b)} ({mb.get('git', {}).get('head', '?')}) | {b.get('log_path')}")
 
-    mismatches = comparison_issues(a, b)
+    for label, meta in (("A", ma), ("B", mb)):
+        if meta.get("env_overrides"):
+            print(f"{label} --env: {format_env_overrides(meta['env_overrides'])}")
+
+    mismatches = comparison_issues(a, b, tuple(args.vary or ()))
     if mismatches:
         print("Comparison refused. " + ", ".join(mismatches), file=sys.stderr)
         return 2
@@ -1853,6 +1891,8 @@ def build_parser() -> argparse.ArgumentParser:
     px = sub.add_parser("compare", help="Compare two run directories or summary.json files side by side.")
     px.add_argument("run_a")
     px.add_argument("run_b")
+    px.add_argument("--vary", action="append", metavar="NAME",
+                    help="An --env variable the two runs are meant to differ in (repeatable).")
 
     psplit = sub.add_parser("splitscreen", help="Render a frame-synced side-by-side comparison MP4 from two recorded runs.")
     psplit.add_argument("run_a", help="Run folder (with flight.mp4) or MP4 path for left side.")
