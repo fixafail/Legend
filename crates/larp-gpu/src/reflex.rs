@@ -436,6 +436,8 @@ struct SleepGuard {
     long: u32,
     /// No sleeps any more, until the mode changes or they are asked for anew.
     given_up: bool,
+    /// Whether frames were generated when the sleeps were last asked for.
+    generating: bool,
 }
 
 impl SleepGuard {
@@ -447,18 +449,20 @@ impl SleepGuard {
         give_up
     }
 
-    /// Whether the driver may sleep now. Sleeps nobody asks for are over: the next ones (frame
-    /// generation off and on again in [`Mode::On`], where the mode stays) are a new chance.
-    fn may_sleep(&mut self, asked: bool) -> bool {
-        if !asked {
-            *self = Self::default();
+    /// Whether the driver may sleep now. Sleeps nobody asks for are over: the next ones are a new
+    /// chance. So are those after frame generation (`generating`) was turned on or off: its pacer
+    /// sleeps for reasons of its own, and in [`Mode::Boost`], where sleeps are always asked for,
+    /// nothing else would tell.
+    fn may_sleep(&mut self, asked: bool, generating: bool) -> bool {
+        if !asked || generating != self.generating {
+            *self = Self { generating, ..Self::default() };
         }
         asked && !self.given_up
     }
 }
 
 fn sleep_guard() -> std::sync::MutexGuard<'static, SleepGuard> {
-    static GUARD: Mutex<SleepGuard> = Mutex::new(SleepGuard { long: 0, given_up: false });
+    static GUARD: Mutex<SleepGuard> = Mutex::new(SleepGuard { long: 0, given_up: false, generating: false });
     GUARD.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -468,8 +472,8 @@ fn sleep_guard() -> std::sync::MutexGuard<'static, SleepGuard> {
 /// pacer relies on `slReflexSleep`), and disabled in [`Mode::On`] otherwise,
 /// so the multi-stage console pipeline (Update -> Render/Subrender -> Submit/Copy)
 /// keeps the GPU fed while all PCL/Reflex markers stay active.
-fn sleep_enabled() -> bool {
-    sleep_enabled_for(wanted_now(), sleep_override(), streamline_generates())
+fn sleep_enabled(generating: bool) -> bool {
+    sleep_enabled_for(wanted_now(), sleep_override(), generating)
 }
 
 /// The title's update thread is about to run a game tick: the driver's
@@ -477,8 +481,9 @@ fn sleep_enabled() -> bool {
 pub fn tick_begin() {
     let Some(api) = api() else { return };
     let frame = number();
-    let asked = sleep_enabled();
-    if sleep_guard().may_sleep(asked) {
+    let generating = streamline_generates();
+    let asked = sleep_enabled(generating);
+    if sleep_guard().may_sleep(asked, generating) {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let refused = if api.streamline {
@@ -496,7 +501,8 @@ pub fn tick_begin() {
             tracing::warn!(
                 through_streamline = api.streamline,
                 "Reflex: the driver held the update thread for more than {} ms {LONG_SLEEPS} times in a row (the last \
-                 for {:.0} ms); no more sleeps before a game tick until the mode changes, the markers go on",
+                 for {:.0} ms); no more sleeps before a game tick until the mode or frame generation changes, the \
+                 markers go on",
                 LONG_SLEEP.as_millis(),
                 took.as_secs_f64() * 1e3,
             );
@@ -700,15 +706,29 @@ mod tests {
     #[test]
     fn sleeps_asked_for_anew_are_a_new_chance() {
         let mut guard = SleepGuard::default();
-        assert!(guard.may_sleep(true) && !guard.may_sleep(false));
-        for _ in 0..LONG_SLEEPS {
-            assert!(guard.may_sleep(true));
-            guard.slept(Duration::from_secs(1));
+        assert!(guard.may_sleep(true, true) && !guard.may_sleep(false, true));
+        let hang = |guard: &mut SleepGuard, generating| {
+            for _ in 0..LONG_SLEEPS {
+                assert!(guard.may_sleep(true, generating));
+                guard.slept(Duration::from_secs(1));
+            }
+            assert!(!guard.may_sleep(true, generating) && !guard.may_sleep(true, generating), "for as long as they are asked for");
+        };
+        // Frame generation in the mode On: off, nobody asks for them.
+        hang(&mut guard, true);
+        assert!(!guard.may_sleep(false, false));
+        assert!(guard.may_sleep(true, true));
+        // In Boost they are asked for all the time: turning it off is a new chance, turning it on again too.
+        hang(&mut guard, true);
+        assert!(guard.may_sleep(true, false));
+        hang(&mut guard, false);
+        assert!(guard.may_sleep(true, true));
+        // The row of long ones begins anew with it.
+        for _ in 1..LONG_SLEEPS {
+            assert!(!guard.slept(Duration::from_secs(1)));
         }
-        assert!(!guard.may_sleep(true) && !guard.may_sleep(true), "given up for as long as they are asked for");
-        assert!(!guard.may_sleep(false));
-        assert!(guard.may_sleep(true));
-        assert_eq!(guard, SleepGuard::default());
+        assert!(guard.may_sleep(true, false));
+        assert!(!guard.slept(Duration::from_secs(1)) && guard.may_sleep(true, false));
     }
 
     #[test]
