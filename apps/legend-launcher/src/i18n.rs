@@ -1427,6 +1427,84 @@ pub const fn share_strings(lang: UiLang) -> &'static ShareStrings {
     }
 }
 
+/// Localized copy for the Ray Reconstruction switch (Graphics page, Upscalers).
+#[derive(Debug, Clone, Copy)]
+pub struct RrStrings {
+    pub experimental: &'static str,
+    pub label: &'static str,
+    pub tip: &'static str,
+    pub ready: &'static str,
+    pub file_missing: &'static str,
+    pub needs_rtx: &'static str,
+    pub needs_dlss: &'static str,
+    pub summary_missing: &'static str,
+}
+
+pub const fn rr_strings(lang: UiLang) -> &'static RrStrings {
+    match lang {
+        UiLang::En => &RrStrings {
+            experimental: "Experimental",
+            label: "DLSS Ray Reconstruction",
+            tip: "NVIDIA's denoiser for ray-traced reflections, in place of normal DLSS upscaling. Works from the next game start; there is no switch in the game.",
+            ready: "Works from the next game start. Costs frame rate and video memory.",
+            file_missing: "nvngx_dlssd.dll is missing in the dlss folder. Legend does not include it. Until you add it, normal DLSS runs.",
+            needs_rtx: "Needs an NVIDIA RTX card.",
+            needs_dlss: "Works only with NVIDIA DLSS as the upscaler.",
+            summary_missing: "file missing",
+        },
+        UiLang::De => &RrStrings {
+            experimental: "Experimentell",
+            label: "DLSS Ray Reconstruction",
+            tip: "NVIDIAs Entrauscher für Raytracing-Spiegelungen anstelle des normalen DLSS. Wirkt ab dem nächsten Spielstart, im Spiel gibt es keinen Schalter.",
+            ready: "Wirkt ab dem nächsten Spielstart. Kostet Bildrate und Videospeicher.",
+            file_missing: "nvngx_dlssd.dll fehlt im Ordner dlss. Legend liefert sie nicht mit. Bis du sie einfügst, läuft normales DLSS.",
+            needs_rtx: "Braucht eine NVIDIA-RTX-Karte.",
+            needs_dlss: "Wirkt nur mit NVIDIA DLSS als Upscaler.",
+            summary_missing: "Datei fehlt",
+        },
+        UiLang::Es => &RrStrings {
+            experimental: "Experimental",
+            label: "DLSS Ray Reconstruction",
+            tip: "El eliminador de ruido de NVIDIA para reflejos con trazado de rayos, en lugar del DLSS normal. Actúa desde el próximo inicio del juego; dentro del juego no hay interruptor.",
+            ready: "Actúa desde el próximo inicio del juego. Cuesta fotogramas y memoria de vídeo.",
+            file_missing: "Falta nvngx_dlssd.dll en la carpeta dlss. Legend no la incluye. Hasta que la añadas, funciona el DLSS normal.",
+            needs_rtx: "Requiere una tarjeta NVIDIA RTX.",
+            needs_dlss: "Solo funciona con NVIDIA DLSS como escalador.",
+            summary_missing: "falta el archivo",
+        },
+        UiLang::Fr => &RrStrings {
+            experimental: "Expérimental",
+            label: "DLSS Ray Reconstruction",
+            tip: "Le débruiteur de NVIDIA pour les reflets en ray tracing, à la place du DLSS normal. Actif au prochain démarrage du jeu ; il n'y a pas de réglage en jeu.",
+            ready: "Actif au prochain démarrage du jeu. Coûte des images par seconde et de la mémoire vidéo.",
+            file_missing: "nvngx_dlssd.dll manque dans le dossier dlss. Legend ne la fournit pas. Sans elle, le DLSS normal est utilisé.",
+            needs_rtx: "Nécessite une carte NVIDIA RTX.",
+            needs_dlss: "Fonctionne seulement avec NVIDIA DLSS comme upscaler.",
+            summary_missing: "fichier manquant",
+        },
+        UiLang::Pt => &RrStrings {
+            experimental: "Experimental",
+            label: "DLSS Ray Reconstruction",
+            tip: "O redutor de ruído da NVIDIA para reflexos com ray tracing, no lugar do DLSS normal. Vale a partir do próximo início do jogo; não há opção dentro do jogo.",
+            ready: "Vale a partir do próximo início do jogo. Custa quadros por segundo e memória de vídeo.",
+            file_missing: "Falta a nvngx_dlssd.dll na pasta dlss. O Legend não a inclui. Até você adicioná-la, roda o DLSS normal.",
+            needs_rtx: "Precisa de uma placa NVIDIA RTX.",
+            needs_dlss: "Só funciona com NVIDIA DLSS como upscaler.",
+            summary_missing: "arquivo ausente",
+        },
+        UiLang::Pl => &RrStrings {
+            experimental: "Eksperymentalne",
+            label: "DLSS Ray Reconstruction",
+            tip: "Odszumianie NVIDIA dla odbić ray tracing zamiast zwykłego DLSS. Działa od następnego uruchomienia gry, w grze nie ma przełącznika.",
+            ready: "Działa od następnego uruchomienia gry. Kosztuje klatki i pamięć karty.",
+            file_missing: "Brakuje nvngx_dlssd.dll w folderze dlss. Legend jej nie dołącza. Dopóki jej nie dodasz, działa zwykły DLSS.",
+            needs_rtx: "Wymaga karty NVIDIA RTX.",
+            needs_dlss: "Działa tylko z NVIDIA DLSS jako upscalerem.",
+            summary_missing: "brak pliku",
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1452,6 +1530,25 @@ mod tests {
                 o.third_party_tip, o.install_hint,
             ] {
                 assert!(!s.is_empty(), "{lang:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn all_languages_have_the_ray_reconstruction_copy() {
+        for lang in UiLang::ALL {
+            let r = rr_strings(lang);
+            for s in [
+                r.experimental, r.label, r.tip, r.ready, r.file_missing, r.needs_rtx, r.needs_dlss, r.summary_missing,
+            ] {
+                assert!(!s.is_empty(), "{lang:?}");
+            }
+            // The file and the folder are named as they are on the disk in every language.
+            let library = crate::ray_reconstruction::LIBRARY;
+            assert!(r.file_missing.contains(library) && r.file_missing.replace(library, "").contains(" dlss"), "{lang:?}");
+            if lang != UiLang::En {
+                let en = rr_strings(UiLang::En);
+                assert!(r.tip != en.tip && r.ready != en.ready && r.file_missing != en.file_missing, "{lang:?}");
             }
         }
     }

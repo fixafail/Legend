@@ -29,7 +29,7 @@ use crate::config::{
     COMMUNITY_URL, CURRENT_PRESET_REVISION, ConsoleProfile, DisplayMode, DlssFgBackend, DlssPreset,
     LEGEND_GIT_SHA, LEGEND_VERSION, LauncherConfig, REPO_URL, SavedUpscale, decode_png_rgba,
 };
-use crate::i18n::{UiLang, opti_strings, preset_benefits, preset_subtitle, share_strings, strings};
+use crate::i18n::{UiLang, opti_strings, preset_benefits, preset_subtitle, rr_strings, share_strings, strings};
 use crate::importer::{
     ImportPlan, ImportReport, ImportTargets, SettingsCleanupReport, apply_import,
     clean_settings_ini_with_backup, scan_source,
@@ -42,6 +42,7 @@ use crate::optiscaler::{
     park_foreign_d3d12core, recommended_links, scan as scan_optiscaler,
     set_enabled as set_optiscaler_enabled, set_nr_enabled,
 };
+use crate::ray_reconstruction::{self, RrState};
 use crate::settings_ini::{
     AUDIO_BUFFER_CHOICES, AUDIO_REVERB_CHOICES, EXPOSURE_CHOICES, EngineLowest, FRAME_RATE_CHOICES,
     GraphicsSettings, HUD_PLACEMENT_CHOICES, HUD_SCALE_CHOICES, HardwarePreset, LANGUAGE_CHOICES,
@@ -1332,6 +1333,20 @@ impl LegendApp {
     }
 
     /// "Active setup" overview card (Play page and first-run setup).
+    /// The upscaler the next start takes, with Ray Reconstruction where it is switched on.
+    fn upscaler_summary(&self) -> String {
+        let upscaler = format!("{} ({})", self.gfx.upscaler, self.gfx.upscaler_mode);
+        if !self.cfg.ray_reconstruction {
+            return upscaler;
+        }
+        let r = rr_strings(self.lang);
+        match ray_reconstruction::state(&self.hw, &self.gfx) {
+            RrState::Ready => format!("{upscaler} · Ray Reconstruction"),
+            RrState::FileMissing => format!("{upscaler} · Ray Reconstruction: {}", r.summary_missing),
+            RrState::NeedsRtx | RrState::NeedsDlss => upscaler,
+        }
+    }
+
     fn draw_summary_card(&mut self, ui: &mut Ui) {
         let s = strings(self.lang);
                 workbench_card(ui, |ui| {
@@ -1357,7 +1372,7 @@ impl LegendApp {
                             summary_line(
                                 ui,
                                 "Upscaler",
-                                &format!("{} ({})", self.gfx.upscaler, self.gfx.upscaler_mode),
+                                &self.upscaler_summary(),
                             );
                             summary_line(
                                 ui,
@@ -1540,7 +1555,11 @@ impl LegendApp {
         ui.add_space(6.0);
         if self.gfx_view == GfxView::Upscalers {
             ui.columns(2, |cols| {
-                cols[0].vertical(|ui| self.draw_libs_card(ui));
+                cols[0].vertical(|ui| {
+                    self.draw_libs_card(ui);
+                    ui.add_space(6.0);
+                    self.draw_ray_reconstruction_card(ui);
+                });
                 cols[1].vertical(|ui| self.draw_optiscaler_card(ui));
             });
             return;
@@ -2081,6 +2100,13 @@ impl LegendApp {
                             if self.hw.dlss_fg_present { LedStatus::Ok } else { LedStatus::Warn },
                             Some("nvngx_dlssg.dll (NVIDIA DLSS Frame Generation)"),
                         );
+                        led_pill(
+                            ui,
+                            "DLSS RR",
+                            if self.hw.dlss_rr_present { "Found" } else { "Optional" },
+                            if self.hw.dlss_rr_present { LedStatus::Ok } else { LedStatus::Info },
+                            Some("nvngx_dlssd.dll (NVIDIA DLSS Ray Reconstruction, experimental)"),
+                        );
                         let (sl_label, sl_status, sl_tip) =
                             match (self.hw.streamline_present, self.hw.hags) {
                                 (true, Some(true)) => (
@@ -2119,10 +2145,7 @@ impl LegendApp {
                             || !self.hw.dlss_fg_present
                             || !self.hw.streamline_present)
                     {
-                        let dlss_target = self
-                            .cfg
-                            .resolved_dlss_dir()
-                            .unwrap_or_else(|| self.cfg.resolved_runtime_root().join("dlss"));
+                        let dlss_target = self.dlss_folder();
                         let sl_target = self.cfg.resolved_runtime_root().join("streamline");
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
@@ -2139,6 +2162,63 @@ impl LegendApp {
                         });
                     }
                 });
+    }
+
+    /// Where the game looks for NVIDIA's DLSS libraries.
+    fn dlss_folder(&self) -> PathBuf {
+        self.cfg.resolved_dlss_dir().unwrap_or_else(|| self.cfg.resolved_runtime_root().join("dlss"))
+    }
+
+    /// The experimental Ray Reconstruction switch, what it needs and what is missing. It is taken
+    /// at the next start of the game, so there is none in the game's own menu.
+    fn draw_ray_reconstruction_card(&mut self, ui: &mut Ui) {
+        let r = rr_strings(self.lang);
+        let o = opti_strings(self.lang);
+        let state = ray_reconstruction::state(&self.hw, &self.gfx);
+        let mut on = self.cfg.ray_reconstruction;
+        let mut rescan = false;
+        workbench_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("RAY RECONSTRUCTION").size(11.0).strong().color(AMIGA_AMBER));
+                ui.label(egui::RichText::new(r.experimental).size(11.0).strong().color(LED_WARN));
+            });
+            ui.add_space(4.0);
+            // What is on can always be switched off.
+            ui.add_enabled(on || state != RrState::NeedsRtx, egui::Checkbox::new(&mut on, r.label))
+                .on_hover_text(r.tip)
+                .on_disabled_hover_text(r.needs_rtx);
+            let note = match state {
+                RrState::NeedsRtx => r.needs_rtx,
+                RrState::NeedsDlss => r.needs_dlss,
+                RrState::FileMissing => r.file_missing,
+                RrState::Ready => r.ready,
+            };
+            let color = if on && state != RrState::Ready { LED_WARN } else { TEXT_SECONDARY };
+            ui.add(egui::Label::new(egui::RichText::new(note).size(11.0).color(color)).wrap())
+                .on_hover_text(r.tip);
+            if state == RrState::FileMissing {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if steel_button(ui, "dlss\\ Folder").clicked() {
+                        let folder = self.dlss_folder();
+                        let _ = std::fs::create_dir_all(&folder);
+                        open_with_shell(&folder.to_string_lossy());
+                    }
+                    rescan = steel_button(ui, o.rescan).clicked();
+                });
+            }
+        });
+        if on != self.cfg.ray_reconstruction {
+            // No preset sets it, so the chosen preset stays the chosen one.
+            self.cfg.ray_reconstruction = on;
+            if let Err(e) = self.cfg.save(&self.cfg_path) {
+                self.cfg.ray_reconstruction = !on;
+                self.set_status(format!("Could not save launcher config: {e}"), true);
+            }
+        }
+        if rescan {
+            self.refresh_probe();
+        }
     }
 
     /// OptiScaler card on the Graphics page: status, on/off, OptiFG, the
@@ -3946,6 +4026,7 @@ mod layout_tests {
                                 hdr10: true,
                                 skip_game_intro: true,
                                 disable_dof: true,
+                                ray_reconstruction: banner,
                                 active_preset: Some(HardwarePreset::AutoRecommended),
                                 cache_dir: r"D:\Games\Portable Applications\Legend\High Performance SSD\Shader and Pipeline Cache\Long Storage Path\User Profile\cache".to_owned(),
                                 ..LauncherConfig::default()
@@ -4175,6 +4256,54 @@ mod layout_tests {
                 badge_r.right() < change_r.left(),
                 "{lang:?} Play verified badge overlapped Change button: badge={badge_r:?} change={change_r:?}"
             );
+        }
+    }
+
+    /// The switch, its note and, where the library is missing, the folder's button are drawn in every
+    /// language with both fonts, inside the card, and the Play page says what the next start takes.
+    #[test]
+    fn ray_reconstruction_says_what_it_needs_in_every_language() {
+        let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let rtx = HardwareProbe { dlss_present: true, dlss_rr_present: true, ..nvidia_missing_dlls(16) };
+        let missing = HardwareProbe { dlss_rr_present: false, ..rtx.clone() };
+        let amd = HardwareProbe { gpu_name: "AMD Radeon RX 7900 XTX".to_owned(), gpu_vendor: GpuVendor::Amd, ..rtx.clone() };
+        let size = Vec2::new(DESIGN_WIDTH, DESIGN_HEIGHT);
+        for system_fonts in [false, true] {
+            for lang in UiLang::ALL {
+                let r = rr_strings(lang);
+                for (hw, upscaler, note, summary) in [
+                    (&rtx, "dlss", r.ready, Some("· Ray Reconstruction".to_owned())),
+                    (&missing, "dlss", r.file_missing, Some(format!("· Ray Reconstruction: {}", r.summary_missing))),
+                    (&rtx, "fsr", r.needs_dlss, None),
+                    (&amd, "fsr", r.needs_rtx, None),
+                ] {
+                    for on in [false, true] {
+                        let cfg = LauncherConfig { game_exe: exe.clone(), ray_reconstruction: on, ..LauncherConfig::default() };
+                        let gfx = GraphicsSettings { upscaler: upscaler.to_owned(), ..GraphicsSettings::default() };
+                        let mut app = LegendApp::for_layout_test(cfg, gfx, hw.clone(), lang);
+                        app.gfx_view = GfxView::Upscalers;
+                        let (overflow, out) = render_for_test(&mut app, Tab::Graphics, system_fonts, size, 1.0);
+                        assert!(overflow <= 0.5, "{lang:?} {note}: {overflow:.1} pt");
+                        let texts = collect_text_rects(&out.shapes);
+                        for needle in [r.label, r.experimental, note] {
+                            let (rect, clip) = texts.iter().find(|(t, _, _)| t == needle).copied_or_clone(needle, lang);
+                            assert!(clip.expand(0.5).contains_rect(rect), "{lang:?} {needle:?} cut: {rect:?} in {clip:?}");
+                            assert!(rect.right() < DESIGN_WIDTH / 2.0 + 120.0, "{lang:?} {needle:?} runs into the next column: {rect:?}");
+                        }
+                        let buttons = texts.iter().filter(|(t, _, _)| t == opti_strings(lang).rescan).count();
+                        assert!(note != r.file_missing || buttons >= 1, "{lang:?}");
+
+                        let (_, out) = render_for_test(&mut app, Tab::Play, system_fonts, size, 1.0);
+                        let said = collect_text_rects(&out.shapes).iter().any(|(t, _, _)| t.contains("Ray Reconstruction"));
+                        assert_eq!(said, on && summary.is_some(), "{lang:?} {note}");
+                        let line = app.upscaler_summary();
+                        match &summary {
+                            Some(s) if on => assert!(line.ends_with(s.as_str()), "{line}"),
+                            _ => assert_eq!(line, format!("{upscaler} ({})", app.gfx.upscaler_mode)),
+                        }
+                    }
+                }
+            }
         }
     }
 

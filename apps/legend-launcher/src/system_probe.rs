@@ -130,6 +130,8 @@ pub struct HardwareProbe {
     pub agility_sdk_version: Option<u32>,
     pub dlss_present: bool,
     pub dlss_fg_present: bool,
+    /// `nvngx_dlssd.dll` (Ray Reconstruction) where the game looks for it. Legend never ships it.
+    pub dlss_rr_present: bool,
     pub streamline_present: bool,
     /// Whether Hardware-Accelerated GPU Scheduling (HAGS) runs on the selected card,
     /// which NVIDIA Streamline DLSS-G strictly requires on Windows 10/11. `None` where
@@ -262,6 +264,8 @@ pub fn inspect_system(cfg: &LauncherConfig, settings_pipeline_dir: &str) -> Hard
     let dlss_present = dll_present(dlss_dir.as_deref(), Some(&runtime_root), "nvngx_dlss.dll");
     let dlss_fg_present = dll_present(dlss_dir.as_deref(), Some(&runtime_root), "nvngx_dlssg.dll")
         || dll_present(streamline_dir.as_deref(), None, "nvngx_dlssg.dll");
+    let dlss_rr_present =
+        dll_present(dlss_dir.as_deref(), Some(&runtime_root), crate::ray_reconstruction::LIBRARY);
     let streamline_present = streamline_dir.is_some();
     let hags = hags_state(kernel_hags, registry_hags_mode());
     let fsr_dir = runtime_root.join("fsr");
@@ -291,6 +295,7 @@ pub fn inspect_system(cfg: &LauncherConfig, settings_pipeline_dir: &str) -> Hard
         agility_sdk_version,
         dlss_present,
         dlss_fg_present,
+        dlss_rr_present,
         streamline_present,
         hags,
         fsr_present,

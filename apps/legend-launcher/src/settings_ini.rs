@@ -2356,6 +2356,7 @@ mod tests {
             hdr_paper_white_nits: 260,
             skip_game_intro: true,
             disable_dof: true,
+            ray_reconstruction: true,
             allow_tearing: true,
             ..LauncherConfig::default()
         };
@@ -2375,7 +2376,7 @@ mod tests {
         assert_eq!(gfx.hud_scale, "0.85");
         assert_eq!(gfx.exposure, "+0.25");
         assert_eq!(gfx.audio_buffer, "high");
-        assert!(cfg.hdr10 && cfg.skip_game_intro && cfg.disable_dof && cfg.allow_tearing);
+        assert!(cfg.hdr10 && cfg.skip_game_intro && cfg.disable_dof && cfg.ray_reconstruction && cfg.allow_tearing);
         assert_eq!(cfg.hdr_paper_white_nits, 260);
 
         // Calling again at the current revision is a no-op.

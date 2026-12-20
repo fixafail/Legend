@@ -276,6 +276,9 @@ pub struct LauncherConfig {
     pub hdr_paper_white_nits: u32,
     pub skip_game_intro: bool,
     pub disable_dof: bool,
+    /// Experimental, default off: DLSS Ray Reconstruction from the next start of the game
+    /// (`LARP_RR=on`, `crate::ray_reconstruction`). No preset changes it.
+    pub ray_reconstruction: bool,
     /// Experimental, default off: lets <= 8 GB VRAM GPUs output 2560x1440.
     /// The stability guard then requires DLSS / FSR at Performance (or Ultra
     /// Performance) and keeps frame generation off; without an upscaler the
@@ -337,6 +340,7 @@ impl Default for LauncherConfig {
             hdr_paper_white_nits: 150,
             skip_game_intro: false,
             disable_dof: false,
+            ray_reconstruction: false,
             unlock_1440p_low_vram: false,
             ui_language: None,
             active_preset: None,

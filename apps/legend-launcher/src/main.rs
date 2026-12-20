@@ -35,6 +35,7 @@ mod i18n;
 mod importer;
 mod launcher;
 mod optiscaler;
+mod ray_reconstruction;
 mod settings_ini;
 mod system_probe;
 mod theme;

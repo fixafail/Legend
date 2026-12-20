@@ -123,6 +123,7 @@ impl LaunchPlan {
         if cfg.skip_game_intro {
             envs.push(("LARP_SKIP_INTRO".to_owned(), "1".to_owned()));
         }
+        envs.extend(crate::ray_reconstruction::env(cfg, gfx));
 
         let fps_cap = cfg.frame_rate_cap.trim();
         if !fps_cap.is_empty() && !fps_cap.eq_ignore_ascii_case("default") {
@@ -739,17 +740,18 @@ mod tests {
         assert!(plan_cold.show_cold_intro);
         let invalid = LauncherConfig { cache_dir: game_dir.display().to_string(), ..cfg.clone() };
         assert!(LaunchPlan::build(&invalid, &gfx, 8.0, false, false).is_err());
-        assert!(!plan_cold.envs.iter().any(|(k, _)| k.starts_with("LARP_HDR") || k == "LARP_SKIP_INTRO" || k == "LARP_DISABLE_DOF"));
+        assert!(!plan_cold.envs.iter().any(|(k, _)| k.starts_with("LARP_HDR") || k.starts_with("LARP_RR") || k == "LARP_SKIP_INTRO" || k == "LARP_DISABLE_DOF"));
         let opted_in = LauncherConfig {
             hdr10: true,
             hdr_paper_white_nits: 240,
             skip_game_intro: true,
             disable_dof: true,
+            ray_reconstruction: true,
             ..cfg.clone()
         };
         let plan = LaunchPlan::build(&opted_in, &gfx, 8.0, false, false).unwrap();
         assert!(plan.show_cold_intro);
-        for (key, value) in [("LARP_HDR", "1"), ("LARP_HDR_PAPER_WHITE", "240"), ("LARP_SKIP_INTRO", "1"), ("LARP_DISABLE_DOF", "1")] {
+        for (key, value) in [("LARP_HDR", "1"), ("LARP_HDR_PAPER_WHITE", "240"), ("LARP_SKIP_INTRO", "1"), ("LARP_DISABLE_DOF", "1"), ("LARP_RR", "on")] {
             assert!(plan.envs.iter().any(|(k, v)| k == key && v == value));
         }
         assert!(plan_cold.needs_shader_prewarm);
