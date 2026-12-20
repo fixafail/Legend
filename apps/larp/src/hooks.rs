@@ -2352,7 +2352,7 @@ fn reflections() -> Option<larp_hle::rr::Reflections> {
 /// The reflections' resolve (u8): 0, the result reaches the lighting
 /// directly; 1, through the title's 2x upscaler of half-resolution
 /// reflections, as the title ships it at every tier
-/// (`crate::ultra_reflections` makes it 0 at Ultra).
+/// (`larp_hle::q3_guard` makes it 0 where the tier's row has shifts of 0).
 const RT_RESOLVE: usize = 0x06B4_DF58;
 
 /// Whether the reflections reach the lighting directly: the resolve byte
@@ -2363,7 +2363,7 @@ fn reflections_direct() -> Option<bool> {
         return None;
     }
     // SAFETY: as in `reflections`: a byte of the retail build's writable
-    // data that the title's own code (and `crate::ultra_reflections`)
+    // data that the title's own code (and `larp_hle::q3_guard`)
     // writes, read whole.
     let resolve = unsafe { ((base + RT_RESOLVE) as *const u8).read_volatile() };
     match resolve {
@@ -2932,7 +2932,37 @@ pub fn q3_guard(blake3_hex: &str, base: usize) {
         Err(e) => {
             larp_hle::q3_guard::disable();
             tracing::warn!("Q3 guard: off: {e}");
+            return;
         }
+    }
+    // Only with the guard armed: it looks after the direct path's switch and the teardown.
+    if larp_hle::rr::full_grid_wanted() {
+        reflection_grid(base, t);
+    }
+}
+
+/// Every GI tier's reflections at the screen's resolution while DLSS Ray Reconstruction is to take
+/// the frames (`LARP_RR`, `LARP_RR_FULL_GRID`; `larp_hle::q3_guard::full_grid`), in the image at
+/// `base`. The title's own shaders need their full-resolution fix for it
+/// (`LARP_GI_ULTRA_REFLECT_FIX`), so without that nothing is changed. Call before the title runs.
+fn reflection_grid(base: usize, t: &larp_game::hooks::Q3Guard) {
+    if !larp_core::switch::on_by_default("LARP_GI_ULTRA_REFLECT_FIX") {
+        tracing::warn!("Ray Reconstruction: the reflections stay at each tier's own resolution (LARP_GI_ULTRA_REFLECT_FIX=0)");
+        return;
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, the guard checked it
+    // and is armed, and no title code runs yet; `patch` compares the old instruction first.
+    let done = unsafe {
+        larp_hle::q3_guard::full_grid(base, t, |l| {
+            larp_loader::patch(base + l.rva, l.old, l.new).map_err(|e| e.to_string())
+        })
+    };
+    match done {
+        Ok(()) => tracing::info!(
+            "Ray Reconstruction: the reflections are traced at the screen's resolution at every GI tier, the opaque \
+             ones without screen-space steps (LARP_RR_FULL_GRID=0 leaves each tier its own resolution)"
+        ),
+        Err(why) => tracing::warn!("Ray Reconstruction: the reflections stay at each tier's own resolution: {why}"),
     }
 }
 

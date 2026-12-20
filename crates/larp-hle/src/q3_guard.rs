@@ -21,6 +21,14 @@
 //!    reset and at exit. The aliased pointers of the first array are cleared at the entry of
 //!    `sr_destroy` ([`before_destroy`]), where it frees a null pointer without a call.
 //!
+//! The full grid. Asked for by DLSS Ray Reconstruction alone (`larp_gpu::rr`, `LARP_RR`; never
+//! without it), [`full_grid`] makes the other three tiers trace the reflections at the screen's
+//! resolution too: their rows' three resolution shifts 1 -> 0 and the opaque reflections' pick of
+//! the pre-pass with screen-space steps made the one without, so that a pixel's reflection is its
+//! own ray at every tier. Parts 2 and 3 therefore go by the active row's shifts, not by the tier's
+//! number: without the full grid only Ultra's row has them at 0 and both act as before. Part 4
+//! compares pointers and covers every tier.
+//!
 //! Strict fail-safe. Every address and byte of the table (`larp_game::hooks::Q3Guard`) is checked
 //! against the image before anything is written or placed ([`verify`]); the two hooks are placed
 //! before the first write; a failure disables title changes but retains safe dispatches. A log line
@@ -35,7 +43,7 @@
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock, TryLockError};
 
-use larp_game::hooks::{Function, Q3Guard};
+use larp_game::hooks::{Function, Load, Q3Guard};
 
 /// What the Ultra row's five vectors hold in the title.
 pub const STOCK_VEC: [f32; 4] = [1.0; 4];
@@ -44,6 +52,11 @@ pub const STOCK_VEC: [f32; 4] = [1.0; 4];
 pub const SAFE_ROUGHNESS: [f32; 4] = [1.0, 2.0, 1.0, 1.0];
 /// The remap vectors' replacement: the High row's three (`+0x80`, `+0x90`, `+0xA0`).
 pub const SAFE_REMAP: [f32; 4] = [0.0, 0.25, 0.0, 0.0];
+
+/// A row's three resolution shifts in the title's low, medium and high rows: half the screen's.
+pub const HALF_GRID: [i32; 3] = [1; 3];
+/// The same in its ultra row: the screen's resolution.
+pub const SCREEN_GRID: [i32; 3] = [0; 3];
 
 /// Whether the guard is asked: on unless `LARP_RT_Q3_NAN_GUARD=0` (read once).
 pub fn asked() -> bool {
@@ -66,7 +79,7 @@ static ON: AtomicBool = AtomicBool::new(false);
 struct State {
     /// We wrote the last observed 1 -> 0. A title write of the same value is indistinguishable.
     forced: bool,
-    /// Whether the switch was last said to be put to Ultra's value (`true`) or back (`false`).
+    /// Whether the switch was last said to be put to the direct path (`true`) or back (`false`).
     logged: Option<bool>,
     said_odd: bool,
 }
@@ -90,10 +103,25 @@ unsafe fn bytes<'a>(base: usize, rva: usize, len: usize) -> &'a [u8] {
     unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) }
 }
 
+/// Where tier `tier`'s three resolution shifts are in the quality table.
+fn shifts_at(t: &Q3Guard, tier: usize) -> usize {
+    t.grid.rows + tier * t.grid.row + t.grid.shifts
+}
+
+/// Tier `tier`'s three resolution shifts.
+///
+/// # Safety
+/// `base` is the mapped image `t` is for and `tier` one of its four.
+unsafe fn row_shifts(base: usize, t: &Q3Guard, tier: usize) -> [i32; 3] {
+    // SAFETY: the caller's: a row of the image's table.
+    unsafe { get(base, shifts_at(t, tier)) }
+}
+
 /// Checks the table against the image at `base`, reading only. `Ok` only if every vector is the
 /// stock `[1, 1, 1, 1]`, the tier a value the title's four tiers have, the switch 0 or 1, every
 /// tile pointer 0 (as before the first reset), the tier and switch addresses aligned for atomic
-/// access, and both functions' entry bytes the table's.
+/// access, the four rows' resolution shifts the title's, and both functions' entry bytes the
+/// table's.
 ///
 /// # Safety
 /// `base` is the mapped image the table is for (its hash), and nothing writes it concurrently.
@@ -138,6 +166,17 @@ pub unsafe fn verify(base: usize, t: &Q3Guard) -> Result<(), Refusal> {
             ));
         }
     }
+    for tier in 0..4 {
+        let want = if tier == 3 { SCREEN_GRID } else { HALF_GRID };
+        // SAFETY: the caller's image.
+        let found = unsafe { row_shifts(base, t, tier) };
+        if found != want {
+            return Err(format!(
+                "tier {tier}'s reflection shifts at title+{:#x} are {found:?}, not {want:?}",
+                shifts_at(t, tier)
+            ));
+        }
+    }
     for (name, f) in [
         ("sr_frame_update", &t.sr_frame_update),
         ("sr_destroy", &t.sr_destroy),
@@ -176,6 +215,44 @@ pub unsafe fn guard_table(base: usize, t: &Q3Guard) -> usize {
         }
     }
     written
+}
+
+/// Every tier's reflections at the screen's resolution and the opaque ones without screen-space
+/// steps (the module's notes). All or nothing: every row must still hold [`HALF_GRID`], then
+/// `patch` rewrites the pick (it compares the old bytes itself), and only then are the rows
+/// written.
+///
+/// # Safety
+/// As [`guard_table`], after [`prepare`] and [`arm`] worked: the direct path's switch and the
+/// teardown must be looked after at every tier that traces this way. `patch` writes title code at
+/// `base` + its address.
+pub unsafe fn full_grid(
+    base: usize,
+    t: &Q3Guard,
+    patch: impl FnOnce(&Load) -> Result<(), String>,
+) -> Result<(), Refusal> {
+    for tier in 0..3 {
+        // SAFETY: the caller's image.
+        let found = unsafe { row_shifts(base, t, tier) };
+        if found != HALF_GRID {
+            return Err(format!(
+                "tier {tier}'s reflection shifts at title+{:#x} are {found:?}, not {HALF_GRID:?}",
+                shifts_at(t, tier)
+            ));
+        }
+    }
+    let pick = &t.grid.screen_space;
+    patch(pick).map_err(|e| {
+        format!(
+            "the screen-space pick at title+{:#x} not changed: {e}",
+            pick.rva
+        )
+    })?;
+    for tier in 0..3 {
+        // SAFETY: writable data of the image, checked above; three i32.
+        unsafe { ((base + shifts_at(t, tier)) as *mut [i32; 3]).write_unaligned(SCREEN_GRID) };
+    }
+    Ok(())
 }
 
 /// The whole of the install, short of arming: [`verify`], then `place` for `sr_destroy` (the hook
@@ -239,15 +316,17 @@ pub enum Synced {
     OddTier(i32),
     /// The switch holds neither 0 nor 1: left alone.
     OddSwitch(u8),
-    /// At the tier (`ultra`: 3), the switch was written.
-    Wrote { ultra: bool, mode: u8 },
+    /// At the tier (`screen`: its row traces at the screen's resolution), the switch was written.
+    Wrote { screen: bool, mode: u8 },
     /// At the tier, nothing needed writing.
-    Kept { ultra: bool },
+    Kept { screen: bool },
 }
 
-/// One frame's step, on the image at `base`: at Ultra the switch is put to 0 (from 1), below it the
-/// layer's own 0 is taken back to 1, and the dispatch split follows the tier. One-byte and aligned
-/// four-byte atomic accesses.
+/// One frame's step, on the image at `base`: where the active tier's row traces at the screen's
+/// resolution (Ultra's as the title ships it, every tier's after [`full_grid`]) the switch is put
+/// to 0 (from 1), elsewhere the layer's own 0 is taken back to 1, and the dispatch split follows
+/// the same. One-byte and aligned four-byte atomic accesses; the rows are written before the title
+/// runs only.
 ///
 /// # Safety
 /// `base` is the mapped image `t` was verified for.
@@ -255,11 +334,14 @@ unsafe fn sync_with(base: usize, t: &Q3Guard, state: &mut State) -> Synced {
     // SAFETY: verified, 4-byte aligned address of the image's data.
     let tier = unsafe { AtomicI32::from_ptr((base + t.active_gi_tier) as *mut i32) }
         .load(Ordering::Relaxed);
-    // The D3D12 bound depends on the active tier alone. Even an unexpected
-    // upscaler byte must not disable it. Only a known lower tier opts out.
-    let ultra = tier == 3;
-    larp_gpu::set_q3_indirect_split(!(0..=2).contains(&tier));
-    if !(0..=3).contains(&tier) {
+    // The D3D12 bound depends on the active tier's resolution alone. Even an
+    // unexpected upscaler byte must not disable it. Only a known tier at half
+    // the screen's resolution opts out.
+    let known = (0..=3).contains(&tier);
+    // SAFETY: a row of the verified table, read only for one of its four tiers.
+    let screen = known && unsafe { row_shifts(base, t, tier as usize) } == SCREEN_GRID;
+    larp_gpu::set_q3_indirect_split(!known || screen);
+    if !known {
         return Synced::OddTier(tier);
     }
     // SAFETY: a byte of the image's data.
@@ -271,23 +353,23 @@ unsafe fn sync_with(base: usize, t: &Q3Guard, state: &mut State) -> Synced {
     }
     // The timecycle can select zero itself. Only undo a transition we made,
     // and never overwrite a different value observed since the load above.
-    if ultra && now == 1 {
+    if screen && now == 1 {
         state.forced = mode
             .compare_exchange(1, 0, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok();
         if state.forced {
-            return Synced::Wrote { ultra, mode: 0 };
+            return Synced::Wrote { screen, mode: 0 };
         }
-    } else if !ultra
+    } else if !screen
         && std::mem::take(&mut state.forced)
         && now == 0
         && mode
             .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
     {
-        return Synced::Wrote { ultra, mode: 1 };
+        return Synced::Wrote { screen, mode: 1 };
     }
-    Synced::Kept { ultra }
+    Synced::Kept { screen }
 }
 
 /// At each frame (the entry of `sr_frame_update`): [`sync_with`] for the armed image. Never waits
@@ -308,10 +390,10 @@ pub fn on_frame_update() {
     // SAFETY: `armed` holds the verified image and its table.
     let step = unsafe { sync_with(armed.base, armed.table, &mut state) };
     match step {
-        Synced::Wrote { ultra, mode } if state.logged != Some(ultra) => {
-            state.logged = Some(ultra);
+        Synced::Wrote { screen, mode } if state.logged != Some(screen) => {
+            state.logged = Some(screen);
             tracing::info!(
-                ultra,
+                screen_resolution = screen,
                 upscale_mode = mode,
                 "Q3 guard: the SR upscale switch put to {mode} (0 = full-resolution direct path, 1 = half-resolution upscaler)"
             );
@@ -381,9 +463,10 @@ pub fn before_destroy() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use larp_game::hooks::ReflectionGrid;
 
     // A small image: the table's offsets are into this buffer.
-    const SIZE: usize = 0x400;
+    const SIZE: usize = 0x500;
     const ENTRY_UPDATE: &[u8] = &[0x56, 0x53, 0x48, 0x83, 0xEC, 0x28];
     const ENTRY_DESTROY: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
 
@@ -406,6 +489,16 @@ mod tests {
         tile_view_a: 0x220,
         tile_buf_b: 0x240,
         tile_view_b: 0x260,
+        grid: ReflectionGrid {
+            rows: 0x400,
+            row: 0x40,
+            shifts: 0x20,
+            screen_space: Load {
+                rva: 0x300,
+                old: &[0x0F, 0x93, 0xC0],
+                new: &[0xB0, 0x00, 0x90],
+            },
+        },
     };
 
     /// An aligned stand-in for the image with the title's stock values.
@@ -421,6 +514,16 @@ mod tests {
             m.code(TABLE.sr_destroy.rva, ENTRY_DESTROY);
             m.put(TABLE.active_gi_tier, 1i32);
             m.put(TABLE.upscale_mode, 1u8);
+            for tier in 0..4 {
+                m.put(
+                    shifts_at(&TABLE, tier),
+                    if tier == 3 { SCREEN_GRID } else { HALF_GRID },
+                );
+            }
+            m.code(
+                TABLE.grid.screen_space.rva,
+                TABLE.grid.screen_space.old,
+            );
             m
         }
         fn base(&self) -> usize {
@@ -469,6 +572,17 @@ mod tests {
         let mut m = Image::stock();
         m.put(TABLE.upscale_mode, 2u8);
         assert!(verify_image(&m).unwrap_err().contains("switch"));
+        // A row's shifts that are not the title's.
+        for tier in 0..4 {
+            let mut m = Image::stock();
+            m.put(
+                shifts_at(&TABLE, tier) + 8,
+                if tier == 3 { 1i32 } else { 0 },
+            );
+            assert!(verify_image(&m)
+                .unwrap_err()
+                .contains(&format!("tier {tier}'s reflection shifts")));
+        }
         // A tile pointer set already.
         for rva in [
             TABLE.tile_buf_a,
@@ -627,7 +741,7 @@ mod tests {
             for mode in [0u8, 1] {
                 m.put(TABLE.active_gi_tier, tier);
                 m.put(TABLE.upscale_mode, mode);
-                assert_eq!(step(&m, &mut st), Synced::Kept { ultra: false });
+                assert_eq!(step(&m, &mut st), Synced::Kept { screen: false });
                 assert_eq!(m.get::<u8>(TABLE.upscale_mode), mode);
                 assert!(!larp_gpu::q3_indirect_split());
             }
@@ -636,7 +750,7 @@ mod tests {
         m.put(TABLE.upscale_mode, 0u8);
         for tier in [3i32, 3, 2] {
             m.put(TABLE.active_gi_tier, tier);
-            assert_eq!(step(&m, &mut st), Synced::Kept { ultra: tier == 3 });
+            assert_eq!(step(&m, &mut st), Synced::Kept { screen: tier == 3 });
             assert_eq!(m.get::<u8>(TABLE.upscale_mode), 0);
             assert!(!st.forced);
             assert_eq!(larp_gpu::q3_indirect_split(), tier == 3);
@@ -647,19 +761,19 @@ mod tests {
         assert_eq!(
             step(&m, &mut st),
             Synced::Wrote {
-                ultra: true,
+                screen: true,
                 mode: 0
             }
         );
         assert_eq!(m.get::<u8>(TABLE.upscale_mode), 0);
         assert!(larp_gpu::q3_indirect_split());
-        assert_eq!(step(&m, &mut st), Synced::Kept { ultra: true });
+        assert_eq!(step(&m, &mut st), Synced::Kept { screen: true });
         // The title's tick writes 1 again: put back at the next frame.
         m.put(TABLE.upscale_mode, 1u8);
         assert_eq!(
             step(&m, &mut st),
             Synced::Wrote {
-                ultra: true,
+                screen: true,
                 mode: 0
             }
         );
@@ -668,13 +782,13 @@ mod tests {
         assert_eq!(
             step(&m, &mut st),
             Synced::Wrote {
-                ultra: false,
+                screen: false,
                 mode: 1
             }
         );
         assert!(!larp_gpu::q3_indirect_split());
         m.put(TABLE.upscale_mode, 0u8); // the title's own 0 now: not ours
-        assert_eq!(step(&m, &mut st), Synced::Kept { ultra: false });
+        assert_eq!(step(&m, &mut st), Synced::Kept { screen: false });
         assert_eq!(m.get::<u8>(TABLE.upscale_mode), 0);
         // The safety bound also applies without the optional guard. Keep all
         // changes to the process-wide split in this one test.
@@ -697,7 +811,71 @@ mod tests {
             assert_eq!(m.get::<u8>(TABLE.upscale_mode), 7);
             assert_eq!(larp_gpu::q3_indirect_split(), tier == 3);
         }
+        // With the full grid every tier is at the screen's resolution: each as Ultra above, and a
+        // change of tier writes nothing but what the title's tick undid.
+        let mut m = Image::stock();
+        let mut st = State::default();
+        // SAFETY: the buffer is the image; nothing is code.
+        assert_eq!(unsafe { full_grid(m.base(), &TABLE, |_| Ok(())) }, Ok(()));
+        for tier in 0..=3i32 {
+            m.put(TABLE.active_gi_tier, tier);
+            m.put(TABLE.upscale_mode, 1u8);
+            let wrote = Synced::Wrote {
+                screen: true,
+                mode: 0,
+            };
+            assert_eq!(step(&m, &mut st), wrote, "tier {tier}");
+            assert_eq!(m.get::<u8>(TABLE.upscale_mode), 0);
+            assert!(larp_gpu::q3_indirect_split());
+            assert_eq!(step(&m, &mut st), Synced::Kept { screen: true });
+        }
+        larp_gpu::set_q3_indirect_split(true);
     }
+
+    #[test]
+    fn the_full_grid_is_the_three_lower_rows_shifts_or_nothing() {
+        // Everything as the title has it: the pick is changed, then the three rows; Ultra's row and
+        // everything else stays.
+        let m = Image::stock();
+        let mut asked = Vec::new();
+        let grid = |m: &Image, patch: &mut dyn FnMut(&Load) -> Result<(), String>| {
+            // SAFETY: the buffer is the image.
+            unsafe { full_grid(m.base(), &TABLE, |l| patch(l)) }
+        };
+        let done = grid(&m, &mut |l| {
+            asked.push((l.rva, l.old, l.new));
+            Ok(())
+        });
+        assert_eq!(done, Ok(()));
+        let pick = TABLE.grid.screen_space;
+        assert_eq!(asked, [(pick.rva, pick.old, pick.new)]);
+        for tier in 0..4 {
+            assert_eq!(m.get::<[i32; 3]>(shifts_at(&TABLE, tier)), SCREEN_GRID);
+        }
+        let stock = Image::stock();
+        let diff: Vec<usize> = (0..SIZE)
+            .filter(|&i| m.get::<u8>(i) != stock.get::<u8>(i))
+            .collect();
+        let ones: Vec<usize> = (0..3)
+            .flat_map(|tier| (0..3).map(move |k| shifts_at(&TABLE, tier) + 4 * k))
+            .collect();
+        assert_eq!(diff, ones, "the nine 1s, as little-endian i32");
+        // A second time, or a row that differs: refused before the code is touched.
+        let untouched = &mut |_: &Load| -> Result<(), String> { panic!("patched") };
+        assert!(grid(&m, untouched).unwrap_err().contains("tier 0"));
+        let mut m = Image::stock();
+        m.put(shifts_at(&TABLE, 2), [1i32, 0, 1]);
+        let before = m.0.clone();
+        assert!(grid(&m, untouched).unwrap_err().contains("tier 2"));
+        assert_eq!(m.0, before);
+        // The pick cannot be changed: no row is written.
+        let m = Image::stock();
+        let before = m.0.clone();
+        let why = grid(&m, &mut |_| Err("other bytes".to_owned())).unwrap_err();
+        assert!(why.contains("0x300") && why.contains("other bytes"), "{why}");
+        assert_eq!(m.0, before);
+    }
+
 
     #[test]
     fn only_a_pointer_that_is_its_pairs_is_cleared() {
@@ -752,6 +930,20 @@ mod tests {
         let row3 = 0x6B4_D760 + 3 * 0x100;
         assert_eq!(t.ultra_roughness, [row3 + 0x60, row3 + 0x70]);
         assert_eq!(t.ultra_remap, [row3 + 0x80, row3 + 0x90, row3 + 0xA0]);
+        // The rows' shifts and the screen-space pick, whole instructions of the same length.
+        assert_eq!(
+            [0, 1, 2, 3].map(|tier| shifts_at(t, tier)),
+            [0x6B4_D780, 0x6B4_D880, 0x6B4_D980, 0x6B4_DA80]
+        );
+        let pick = &t.grid.screen_space;
+        assert_eq!(
+            (pick.rva, pick.old, pick.new),
+            (
+                0x359_2879,
+                &[0x0F, 0x93, 0xC0][..],
+                &[0xB0, 0x00, 0x90][..]
+            )
+        );
         // The tile arrays are three pointers each, apart from each other.
         let mut arrays = [t.tile_buf_a, t.tile_view_a, t.tile_buf_b, t.tile_view_b];
         arrays.sort_unstable();

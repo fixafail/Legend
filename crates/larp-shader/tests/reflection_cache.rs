@@ -21,7 +21,8 @@ fn data(name: &str) -> String {
     std::fs::read_to_string(path).unwrap()
 }
 
-/// The words of every rule of `gi_ultra_reflect.rs` whose `fnv` is `fnv`, in table order.
+/// The words of every rule of `gi_ultra_reflect.rs` whose `fnv` is `fnv`, in table order, but the
+/// raw reflections'.
 fn rule_words(fnv: &str) -> Vec<u32> {
     let text = data("gi_ultra_reflect.rs");
     let mut words = Vec::new();
@@ -30,6 +31,10 @@ fn rule_words(fnv: &str) -> Vec<u32> {
             continue;
         }
         let list = rule.split("words: &[").nth(1).unwrap();
+        // Ray Reconstruction's raw reflections name `s97`: `reflection_raw.rs` holds those.
+        if list.split("],").next().unwrap().contains("s97") {
+            continue;
+        }
         for line in list.lines().map(|l| l.split("//").next().unwrap().trim()) {
             let (line, end) = match line.split_once(']') {
                 Some((line, _)) => (line, true),

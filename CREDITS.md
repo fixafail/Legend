@@ -389,3 +389,11 @@ Legend's own: the mask is moved outside the list's state, the pause test applies
 Legend's NGX shutdown and evaluation count, its textures are released when it upscales no more, and the addresses it reads
 (tier, shifts, resolve byte, frame counter) were read again in Ghidra from the 1.0.2.1 image. Fidelity's rewritten sun shadow
 programs for Ray Reconstruction are not taken.
+
+The raw reflections, the rules of thirteen programs in `crates/larp-shader/src/emit/by_hash/code.rs` and `gi_ultra_reflect.rs`
+("Raw reflections") with their tests `reflection_raw.rs`, `reflection_raw_rays.rs` and `reflection_hit_sign.rs`, are
+808squigg/Fidelity 1.4.2's (4d6b8d4) as well, GPL-3.0-or-later; what the cull, the material mask and the pre-passes do there
+follows Foxhound's beer 0.13.0. So are the two changes to the title behind `LARP_RR_FULL_GRID` (the three lower GI tiers'
+reflection shifts and the opaque reflections' screen-space pick). Legend compared every rule's range and registers with the
+title's code in `shaders.rpf` and read both title sites and the reset that uses them in Ghidra; the full grid is placed by Legend's
+own Q3 guard, only where Ray Reconstruction is available at the start, and all of it or nothing.

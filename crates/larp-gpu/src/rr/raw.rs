@@ -29,7 +29,8 @@
 //! of its own ([`super::reflections_per_pixel`]): the active tier traces the
 //! reflections at the screen's resolution (GI Ultra) and the title resolves
 //! them directly, not through its 2x upscaler of half-resolution reflections
-//! (`apps/larp`'s `ultra_reflections` makes it so at Ultra). Elsewhere it is
+//! (`larp_hle::q3_guard` makes it so at Ultra, and at every tier with the full
+//! grid, [`super::full_grid_wanted`]). Elsewhere it is
 //! given 0 ([`runs_raw`]) and mixes each pixel's ray with the earlier frames
 //! as the title mixes its filtered colour.
 //!
@@ -466,6 +467,22 @@ mod tests {
                 assert_eq!((packed & 4) | given(blur, true, false, per_pixel), packed & 4);
             }
         }
+    }
+
+    #[test]
+    fn the_rules_read_the_dword_the_word_is_written_at() {
+        // `s_mov_b32 s97, s<n>` is 0xBEE1_03<n>, and `s<n>` is user-data dword n as a program is entered:
+        // each program's rules take the word from the dword it is written at, once.
+        // (The filters' and the opaque resolve's rules are in the second file.)
+        let rules = concat!(
+            include_str!("../../../larp-shader/src/emit/by_hash/code.rs"),
+            include_str!("../../../larp-shader/src/emit/by_hash/gi_ultra_reflect.rs")
+        );
+        for dword in [6, 7] {
+            let read = format!("0xBEE1_03{dword:02X}, //");
+            assert_eq!(rules.matches(&read).count(), DWORDS.iter().filter(|&&d| d == dword).count(), "{dword}");
+        }
+        assert_eq!(rules.matches("0xBEE1_03").count(), PROGRAMS.len());
     }
 
     #[test]

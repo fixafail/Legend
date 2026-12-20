@@ -10,7 +10,7 @@
 //! ([`captured`]), into a copy of ours.
 //!
 //! At GI Ultra, with the reflections traced at the screen's resolution and
-//! resolved directly (`apps/larp`'s `ultra_reflections`), neither that
+//! resolved directly (`larp_hle::q3_guard`), neither that
 //! resolve nor the filters run: `CS_TemporalResolveOpaque_FrameStatistics`
 //! ([`ULTRA_RESOLVE`]) runs in their place, and no hit distance is stored.
 //! What it reads at each pixel instead is the view depth of the reflected

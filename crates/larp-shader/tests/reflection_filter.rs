@@ -10,7 +10,8 @@
 //!   rules make the 2 a shift by `s90`, which they set to 1 at half resolution
 //!   and to 0 at full, where a texel is a pixel and the resolve loads the colour
 //!   at `(x, y)`.
-//! - Which texels a group filters (the other rules). The title lists the tiles
+//! - Which texels a group filters (the other rules but the raw reflections' of Ray
+//!   Reconstruction: `reflection_raw.rs`, `reflection_hit_sign.rs`). The title lists the tiles
 //!   for these two programs by their corners in pixels over two and runs one
 //!   group a tile at either resolution, where the programs take a list in
 //!   texels and four groups a tile at full resolution. The rules make a group a
@@ -80,12 +81,35 @@ fn rule_words(fnv: &str) -> Vec<u32> {
         .collect()
 }
 
-/// The rules of the tiles: where each starts, and its instructions ([`text_at`]).
+/// Whether a rule is one of Ray Reconstruction's raw reflections (`reflection_raw.rs`,
+/// `reflection_hit_sign.rs`): it names the word `s97`, the mask `s[100:101]` or the thread's mark.
+fn of_the_raw_reflections(words: &[u32]) -> bool {
+    let names = ["s97", "s[100:101]", "s100", "v56", "v66"];
+    text(words)
+        .iter()
+        .any(|t| names.iter().any(|r| t.contains(r)))
+}
+
+/// What the head's rule makes for those rules, in the three words behind its own.
+const RAW_HEAD: [&str; 3] = [
+    "s_mov_b32 s97, s6",
+    "s_cmp_eq_u32 s6, 0",
+    "s_cselect_b64 s[100:101], -1, 0",
+];
+
+/// The rules of the tiles: where each starts, and its instructions ([`text_at`]); the head's
+/// without the raw reflections' three.
 fn tile_rules(fnv: &str) -> Vec<(usize, Vec<String>)> {
     rules(fnv)
         .into_iter()
-        .filter(|(_, w)| !of_the_stores(w))
-        .map(|(at, w)| (at, text_at(at, &w)))
+        .filter(|(at, w)| !of_the_stores(w) && (*at == 0 || !of_the_raw_reflections(w)))
+        .map(|(at, w)| {
+            let mut text = text_at(at, &w);
+            if at == 0 {
+                assert_eq!(text.split_off(text.len() - 3), RAW_HEAD, "{fnv}");
+            }
+            (at, text)
+        })
         .collect()
 }
 
@@ -99,7 +123,7 @@ fn text(words: &[u32]) -> Vec<String> {
 /// the distance in words from the instruction after it.
 fn text_at(at: usize, words: &[u32]) -> Vec<String> {
     const S_NOP: u32 = 0xBF80_0000;
-    let own = |w: u32| matches!(w >> 16, 0xBF81 | 0xBF82 | 0xBF84 | 0xBF85);
+    let own = |w: u32| matches!(w >> 16, 0xBF81 | 0xBF82 | 0xBF84 | 0xBF85 | 0xBF88);
     // None of these rules' words is an instruction's second: each is decoded alone.
     let plain: Vec<u32> = words
         .iter()
@@ -127,6 +151,7 @@ fn text_at(at: usize, words: &[u32]) -> Vec<String> {
                 0xBF81 => "s_endpgm".to_owned(),
                 0xBF82 => format!("s_branch {to:#x}"),
                 0xBF84 => format!("s_cbranch_scc0 {to:#x}"),
+                0xBF88 => format!("s_cbranch_execz {to:#x}"),
                 _ => format!("s_cbranch_scc1 {to:#x}"),
             };
         }

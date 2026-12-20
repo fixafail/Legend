@@ -64,6 +64,10 @@
 //!   position against the surface of each pixel.
 //! - `LARP_RR_STRICT`: off by default. Require the camera, hit binding
 //!   and readable depth and motion in on mode. Still permits nohit tests.
+//! - `LARP_RR_FULL_GRID`: on by default. The title traces its reflections at
+//!   the screen's resolution at every GI tier, so each pixel's reflection is
+//!   its own ray and is handed over raw; off, at the tier's own resolution,
+//!   where only the title's spatial filters and blur are left out.
 //! - `LARP_RR_AUDIT`: off by default. Sample GPU results on selected frames.
 
 mod alignment;
@@ -205,6 +209,24 @@ const GIVE_UP_AFTER: u64 = 30;
 /// title was answered with. Cheap, for the hot paths.
 pub(crate) fn watching() -> bool {
     ASKED.load(Relaxed) && !GIVEN_UP.load(Relaxed) && crate::dlss::upscaler() == crate::dlss::DLSS
+}
+
+/// `LARP_RR_FULL_GRID` (on unless an off word), read once.
+fn full_grid_asked() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| larp_core::switch::on_by_default("LARP_RR_FULL_GRID"))
+}
+
+/// Whether the title is to trace its reflections at the screen's resolution at
+/// every tier (`larp_hle::q3_guard`, "the full grid"), so that its raw
+/// reflections ([`raw`]) are each pixel's own. Asked once, before the title
+/// runs and after NGX is prepared: only where Ray Reconstruction is asked for,
+/// NGX has it, its library is there and DLSS is the upscaler. Without any of
+/// these the title's tables stay as they are. (Legend's own condition; given
+/// up on later in the run, the grid stays until the program is started again,
+/// with the title's own denoising, as at GI Ultra.)
+pub fn full_grid_wanted() -> bool {
+    watching() && full_grid_asked()
 }
 
 /// NGX is prepared ([`crate::dlss::prepare`]): `available`, whether it has

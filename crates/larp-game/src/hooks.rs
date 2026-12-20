@@ -2220,6 +2220,13 @@ const HOOKS: &[Hooks] = &[Hooks {
         tile_view_a: 0x876_E660,
         tile_buf_b: 0x876_E680,
         tile_view_b: 0x876_E6A0,
+        grid: ReflectionGrid {
+            rows: 0x6B4_D760,
+            row: 0x100,
+            shifts: 0x20,
+            // `setae al` in the function at title+0x35915A0 becomes `mov al, 0; nop`.
+            screen_space: Load { rva: 0x359_2879, old: &[0x0F, 0x93, 0xC0], new: &[0xB0, 0x00, 0x90] },
+        },
     }),
     // `ja +326h` in the function at title+0x874E80 becomes nops.
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
@@ -2295,6 +2302,28 @@ pub struct Q3Guard {
     pub tile_view_a: usize,
     pub tile_buf_b: usize,
     pub tile_view_b: usize,
+    /// Which tiers trace the reflections at the screen's resolution.
+    pub grid: ReflectionGrid,
+}
+
+/// The reflections' resolution by tier, in the title's quality table (`larp_hle::q3_guard`,
+/// "the full grid"). Read in Ghidra: `sr_init_reset` (title+0x1EEA9E0) takes the row of the tier it
+/// applies from title+0x5451E10 and makes every reflection buffer of `size >> shift` for the three
+/// shifts, and makes the first tile pointer array the second's wherever that size is the
+/// screen's, whatever the tier. The sites and the two patches are Foxhound's beer 0.13.0's
+/// ("full-resolution reflection trace", "opaque reflections without screen-space tracing"), by way
+/// of 808squigg/Fidelity 1.4.2 (GPL-3.0-or-later).
+#[derive(Debug, Clone, Copy)]
+pub struct ReflectionGrid {
+    /// The quality table: a row of `row` bytes for each of the four tiers, low to ultra.
+    pub rows: usize,
+    pub row: usize,
+    /// The three shifts (`i32`) in a row: 1 half the screen's resolution (the title's low, medium
+    /// and high), 0 the screen's (its ultra).
+    pub shifts: usize,
+    /// Where the opaque reflections pick their ray pre-pass with screen-space steps, made to pick
+    /// the one without them.
+    pub screen_space: Load,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.

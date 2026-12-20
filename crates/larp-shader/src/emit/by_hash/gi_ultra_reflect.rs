@@ -553,7 +553,9 @@
     // `s6 * s6`; `s[94:95]` EXEC as the program is entered; `s96` the title's `s4` (`s5` is 0
     // from the head on, and the body loads over both).
     // - 0x0-0x18: the head's three moves (the title's 0x1c-0x24), then those registers. (The 28
-    //   bytes before 0x1c were two `v_nop` of three words and an `s_inst_prefetch`.)
+    //   bytes before 0x1c were two `v_nop` of three words and an `s_inst_prefetch`.) The three
+    //   words after them, 0x1c-0x24, are the raw reflections' of Ray Reconstruction, at the end of
+    //   this file: they were `s_nop` before, and set three registers only its rules read.
     // - 0x28-0x60, the title's, starts a pass: the constants, and `s6`.
     // - 0x64-0x6c: `s93`; the tile, `s9`, is the group's number. (The title's division of the
     //   number by `s6 * s6`, 0x64-0xbc, is gone; at half resolution its quotient was the number.)
@@ -590,6 +592,9 @@
             0xBEDE_047E, // 10 s_mov_b64 s[94:95], exec
             0xBEDC_030A, // 14 s_mov_b32 s92, s10: the group
             0xBEDB_0380, // 18 s_mov_b32 s91, 0: the pass
+            0xBEE1_0306, // 1c s_mov_b32 s97, s6: the word ("Raw reflections", below)
+            0xBF06_8006, // 20 s_cmp_eq_u32 s6, 0: the word
+            0x85E4_80C1, // 24 s_cselect_b64 s[100:101], -1, 0
         ],
     },
     // The tile and the passes; then, jumped over, what follows a pass.
@@ -665,6 +670,9 @@
             0xBEDE_047E, // 10 s_mov_b64 s[94:95], exec
             0xBEDC_030A, // 14 s_mov_b32 s92, s10: the group
             0xBEDB_0380, // 18 s_mov_b32 s91, 0: the pass
+            0xBEE1_0306, // 1c s_mov_b32 s97, s6: the word ("Raw reflections", below)
+            0xBF06_8006, // 20 s_cmp_eq_u32 s6, 0: the word
+            0x85E4_80C1, // 24 s_cselect_b64 s[100:101], -1, 0
         ],
     },
     // The tile and the passes; then, jumped over, what follows a pass.
@@ -723,6 +731,241 @@
         every_host: true,
         words: &[
             0xBF82_F240, // 376c s_branch 0x70 (s_endpgm)
+        ],
+    },
+    // From here on: the raw reflections of DLSS Ray Reconstruction (`LARP_RR`, off unless asked
+    // for), from 808squigg/Fidelity 1.4.2 (4d6b8d4, GPL-3.0-or-later), which has them in its
+    // `code.rs`. Legend keeps the three programs' rules here, with the rules above: each filter
+    // makes the word's registers in the tiles' rule of its head (Fidelity has them as entries of
+    // their own over that rule's padding; the code is the same). The other raw rules are in
+    // `code.rs`. With `LARP_GI_ULTRA_REFLECT_FIX=0` none of them is there, the layer finds no
+    // reader of its word and the title's filtering stays. `tests/reflection_raw.rs` and
+    // `tests/reflection_hit_sign.rs` hold the words.
+    //
+    // Raw reflections: the same two filters and the opaque temporal resolve
+    // (CS_TemporalResolve2_Opaque_FrameStatistics, 71883e40620a567a, above) while DLSS Ray
+    // Reconstruction takes the frames. It is a denoiser of its own and is given the finished
+    // frame, so what these three programs do to the reflections before the lighting reads them
+    // is denoising done twice.
+    //
+    // The word. The three programs' root signature has four root constants no build of them
+    // reads (root parameter 2, user-data dwords 6 to 9: `s6`-`s9` as a program is entered, each
+    // written over as scratch soon after). The layer writes dword 6 itself for these three
+    // programs, whatever the title's argument holds (`larp_gpu`'s `rr::raw`): 31 while the last
+    // upscaler dispatch was Ray Reconstruction's, 0 otherwise. Each program keeps it in `s97`,
+    // which no build names, taken from `s6` before anything writes `s6`, and shifts one value
+    // right by it: by 0 the value is the title's, by 31 it is 0.
+    //
+    // The filters (offsets SpatialFilter_Std's, SpatialFilter's in brackets). A thread's count
+    // of its neighbours' samples, `v32` [`v17`], is 0 where the filter's radius is under a
+    // texel and otherwise 2 to the title's most by roughness (0x6d4-0x704 [0x2610-0x2664]). A
+    // pixel whose packed word has bit 29 clear has a ray of its own this frame (0x714-0x724
+    // [0x283c-0x2860]: the others leave EXEC there until 0xa60 [0x2c58]). With the count 0
+    // such a pixel takes its own traced distance with weight 1 (0x740-0x754 [0x287c-0x2890])
+    // and its own colour (0xa0c-0xa5c [0x2c04-0x2c54]), and no neighbour's sample: the loop
+    // from 0xa60 [0x2c58] is not entered. Where the sum is divided by the weight and its tone
+    // map undone (0x1070-0x10c4 [0x3300-0x3354]) the one sample is itself again, to rounding:
+    // the colour and hit distance stored are the ray's own. That is the title's path for a
+    // mirror, which it runs every frame.
+    //
+    // The rule: where only the pixels with a ray of their own are in EXEC, and before the count
+    // is first read there, the count is shifted right by `s97`. The three instructions that
+    // follow move down one word, over an `s_waitcnt` (two `s_nop` follow it in the title's
+    // code), and the branch among them is a word shorter. A pixel without a ray of its own
+    // keeps its count and is filled from its neighbours' rays as before: it has nothing else.
+    //
+    // `s97` is made in the tiles' rule of the head, in the first word behind its own (0x1c: once,
+    // before the passes' loop enters at 0x28, and before 0x50 writes `s6`).
+    //
+    // 63381c3250b287fa.
+    Code {
+        len: 5504,
+        fnv: 0x5760_82ff_a6c8_171c,
+        from: 0x728,
+        to: 0x738,
+        every_host: true,
+        words: &[
+            0x2C40_4061, // 728 v_lshrrev_b32 v32, s97, v32: no neighbour's sample
+            0xBE98_047E, // 72c s_mov_b64 s[24:25], exec (the title's 0x728)
+            0x7DA4_4080, // 730 v_cmpx_eq_u32 exec, 0, v32 (0x72c)
+            0xBF88_0009, // 734 s_cbranch_execz 0x75c (0x730; s_waitcnt lgkmcnt(0))
+        ],
+    },
+    // ff6fdf23ce0b9048: the same.
+    Code {
+        len: 14336,
+        fnv: 0x0af3_8db4_05c5_9ec3,
+        from: 0x2864,
+        to: 0x2874,
+        every_host: true,
+        words: &[
+            0x2C22_2261, // 2864 v_lshrrev_b32 v17, s97, v17: no neighbour's sample
+            0xBEAA_047E, // 2868 s_mov_b64 s[42:43], exec (the title's 0x2864)
+            0x7DA4_2280, // 286c v_cmpx_eq_u32 exec, 0, v17 (0x2868)
+            0xBF88_0009, // 2870 s_cbranch_execz 0x2898 (0x286c; s_waitcnt lgkmcnt(0))
+        ],
+    },
+    // Raw reflections, the same two filters: the sign of the hit distance they store says,
+    // while the word is 31, whether the distance is the pixel's own ray's. (Offsets
+    // SpatialFilter_Std's, SpatialFilter's in brackets.)
+    //
+    // A filter stores a texel's hit distance times -1 where the sum of its samples' weights is
+    // above 0, and times +1 where it is not: a flag, `v7` [`v10`], is set to 0 (0x1058
+    // [0x32e8]) and to 1 where the sum is divided by (0x10fc [0x338c]), and picks the sign
+    // (0x13ac-0x13c8 [0x363c-0x3658]); nothing else reads it. The distance goes to the view at
+    // the table's +0x140 (0x14d4 [0x3764]), which the filter does not read. The resolve takes
+    // its absolute value before any other use (its 0xec4), and so did the layer's guides for
+    // Ray Reconstruction (`larp_gpu`'s `rr/convert.hlsl`, from `rr::hit`'s copy of the view).
+    //
+    // With the rule above, a pixel with a ray of its own takes that ray's distance with weight
+    // 1, and one without (bit 29 of its word) is filled from its neighbours' rays where it has
+    // any: the sums of both are above 0, and both store a distance below 0. A ray that missed
+    // (its distance below 0, made 10000.0 at 0x750-0x754 [0x288c-0x2890]) then takes the
+    // distance of the first of the eight pixels around it, in the order the filter looks, that
+    // has a ray of its own and a distance from 0 to under 10000.0 (0x1110-0x1300
+    // [0x33a0-0x3590]; the `v_min_f32` at 0x128c [0x351c] takes it).
+    //
+    // The rule: while the word is 31, the flag is set only where the distance is the pixel's
+    // own ray's. A distance below 0 is then a ray's own; one above 0 was taken from the
+    // neighbours, or there was none to take. `s[100:101]`, which no build names, are all ones
+    // while the word is 0 and 0 while it is 31; they are made from `s6`, which holds the word
+    // until 0x50, in the tiles' rule of the head, after `s97` (0x20, 0x24: once, before the
+    // passes' loop enters at 0x28; SCC is next written at 0xcc, with nothing reading it
+    // before). A thread's mark, `v56` [`v66`], past the VGPRs either build names, is set to
+    // `s100` in the `v_nop` after the pixel's word is loaded (0x694 [0x2810]:
+    // each pixel of the pass, with the EXEC the flag is later set in, before bit 29 is
+    // tested), and to all ones by a pixel with a ray of its own and the count 0 (the first
+    // `s_nop` after that branch, 0x738 [0x2874]). The flag is set to the mark where it was set
+    // to 1, and is `and`ed with `s100` where a ray that missed takes a neighbour's distance
+    // (the `s_nop` after that `v_min_f32`, 0x1294 [0x3524]). While the word is 0 the mark is
+    // all ones and the `and` keeps the flag: it is not 0 wherever the title's is 1, and its
+    // one reader tests it against 0.
+    //
+    // 63381c3250b287fa.
+    Code {
+        len: 5504,
+        fnv: 0x5760_82ff_a6c8_171c,
+        from: 0x694,
+        to: 0x698,
+        every_host: true,
+        words: &[
+            0x7E70_0264, // 694 v_mov_b32 v56, s100: the mark (v_nop)
+        ],
+    },
+    Code {
+        len: 5504,
+        fnv: 0x5760_82ff_a6c8_171c,
+        from: 0x738,
+        to: 0x73c,
+        every_host: true,
+        words: &[
+            0x7E70_02C1, // 738 v_mov_b32 v56, -1: a ray of its own (s_nop)
+        ],
+    },
+    Code {
+        len: 5504,
+        fnv: 0x5760_82ff_a6c8_171c,
+        from: 0x10fc,
+        to: 0x1100,
+        every_host: true,
+        words: &[
+            0x7E0E_0338, // 10fc v_mov_b32 v7, v56 (v_mov_b32 v7, 1)
+        ],
+    },
+    Code {
+        len: 5504,
+        fnv: 0x5760_82ff_a6c8_171c,
+        from: 0x1294,
+        to: 0x1298,
+        every_host: true,
+        words: &[
+            0x360E_0E64, // 1294 v_and_b32 v7, s100, v7: a neighbour's distance (s_nop)
+        ],
+    },
+    // ff6fdf23ce0b9048: the same.
+    Code {
+        len: 14336,
+        fnv: 0x0af3_8db4_05c5_9ec3,
+        from: 0x2810,
+        to: 0x2814,
+        every_host: true,
+        words: &[
+            0x7E84_0264, // 2810 v_mov_b32 v66, s100: the mark (v_nop)
+        ],
+    },
+    Code {
+        len: 14336,
+        fnv: 0x0af3_8db4_05c5_9ec3,
+        from: 0x2874,
+        to: 0x2878,
+        every_host: true,
+        words: &[
+            0x7E84_02C1, // 2874 v_mov_b32 v66, -1: a ray of its own (s_nop)
+        ],
+    },
+    Code {
+        len: 14336,
+        fnv: 0x0af3_8db4_05c5_9ec3,
+        from: 0x338c,
+        to: 0x3390,
+        every_host: true,
+        words: &[
+            0x7E14_0342, // 338c v_mov_b32 v10, v66 (v_mov_b32 v10, 1)
+        ],
+    },
+    Code {
+        len: 14336,
+        fnv: 0x0af3_8db4_05c5_9ec3,
+        from: 0x3524,
+        to: 0x3528,
+        every_host: true,
+        words: &[
+            0x3614_1464, // 3524 v_and_b32 v10, s100, v10: a neighbour's distance (s_nop)
+        ],
+    },
+    // The resolve, 71883e40620a567a. A pixel with an earlier frame to go by stores
+    // `current + (history - current) * w` for each of its colour's three numbers (0x1d5c-0x1d70),
+    // where `w`, `v7`, is `max(0.25, x)` (0x1c84) and `x` at most 0.98, or `1 - 1 / n` for `n`
+    // frames kept (0x1c38-0x1c80). `current` is the filter's colour of the pixel, or the mean of
+    // the texels around it where the filter stored none (`v14`, `v15`, `v13`).
+    //
+    // The rule: `w` is shifted right by `s97` where it is made. It is a positive float, so by 31
+    // it is 0.0 and the pixel stores `current`. The shift takes the word the 0.25 had, which is
+    // in `s98` from the program's first words on (two `v_nop` of three words stand there; the
+    // first becomes the two moves). A pixel with no earlier frame to go by stores the mean of
+    // the texels around it for that frame, as before (0x1b54-0x1b84), and the history's count
+    // and the frame's statistics are kept as the title keeps them.
+    //
+    // The layer gives this program 31 while Ray Reconstruction takes the frames only where each
+    // pixel's reflection is a texel of its own: traced at the screen's resolution (GI Ultra) and
+    // resolved directly, not through the title's 2x upscaler (`larp_gpu`'s `rr::raw`, its
+    // `runs_raw`). Elsewhere it gives 0, so `w` is the title's and the rule changes nothing: the
+    // resolve mixes the filters' unfiltered colour with the earlier frames as the title mixes its
+    // filtered one. Given 31 at every tier, puddles shimmered as the view moved (a run of
+    // December 15, through the upscaler): its clip shows 2x2-pixel blocks, one ray standing for
+    // four pixels, which the blend hid. The rule is unchanged, so the program's translation is the
+    // one already made, and the dword it reads holds the layer's word, not the title's argument.
+    Code {
+        len: 8512,
+        fnv: 0x425f_4f8e_ab8c_7578,
+        from: 0x0,
+        to: 0xc,
+        every_host: true,
+        words: &[
+            0xBEE1_0306, // 0 s_mov_b32 s97, s6: the word (v_nop, three words)
+            0xBEE2_03FF, // 4 s_mov_b32 s98, 0.25
+            0x3E80_0000,
+        ],
+    },
+    Code {
+        len: 8512,
+        fnv: 0x425f_4f8e_ab8c_7578,
+        from: 0x1c84,
+        to: 0x1c8c,
+        every_host: true,
+        words: &[
+            0x200E_2A62, // 1c84 v_max_f32 v7, s98, v21 (v_max_f32 v7, lit(0x3e800000), v21)
+            0x2C0E_0E61, // 1c88 v_lshrrev_b32 v7, s97, v7: no earlier frame mixed in
         ],
     },
 ]
