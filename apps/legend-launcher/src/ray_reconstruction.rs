@@ -16,7 +16,7 @@
 
 use crate::config::LauncherConfig;
 use crate::settings_ini::GraphicsSettings;
-use crate::system_probe::{GpuVendor, HardwareProbe, NvidiaArch, classify_nvidia_arch};
+use crate::system_probe::{HardwareProbe, NvidiaArch};
 
 /// NVIDIA's Ray Reconstruction library, which the player adds.
 pub const LIBRARY: &str = "nvngx_dlssd.dll";
@@ -41,7 +41,7 @@ pub enum RrState {
 }
 
 pub fn state(hw: &HardwareProbe, gfx: &GraphicsSettings) -> RrState {
-    if hw.gpu_vendor != GpuVendor::Nvidia || classify_nvidia_arch(&hw.gpu_name) == NvidiaArch::Other {
+    if hw.nvidia_arch() == NvidiaArch::Other {
         RrState::NeedsRtx
     } else if !dlss_chosen(gfx) || !hw.dlss_present {
         RrState::NeedsDlss
@@ -53,7 +53,7 @@ pub fn state(hw: &HardwareProbe, gfx: &GraphicsSettings) -> RrState {
 }
 
 /// Whether the settings ask for DLSS as the upscaler. `default` is DLSS wherever it is ready.
-fn dlss_chosen(gfx: &GraphicsSettings) -> bool {
+pub fn dlss_chosen(gfx: &GraphicsSettings) -> bool {
     matches!(gfx.upscaler.trim().to_ascii_lowercase().as_str(), "" | "default" | "dlss")
 }
 
@@ -66,6 +66,7 @@ pub fn env(cfg: &LauncherConfig, gfx: &GraphicsSettings) -> Option<(String, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::system_probe::GpuVendor;
 
     fn rtx() -> HardwareProbe {
         HardwareProbe {

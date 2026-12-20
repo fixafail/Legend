@@ -27,9 +27,13 @@ use egui::{
 use crate::c64_intro::{should_show_cold_intro, spawn_preview_window};
 use crate::config::{
     COMMUNITY_URL, CURRENT_PRESET_REVISION, ConsoleProfile, DisplayMode, DlssFgBackend, DlssPreset,
-    LEGEND_GIT_SHA, LEGEND_VERSION, LauncherConfig, REPO_URL, SavedUpscale, decode_png_rgba,
+    LEGEND_GIT_SHA, LEGEND_VERSION, LauncherConfig, NVIDIA_DLSS_URL, NVIDIA_STREAMLINE_URL, REPO_URL,
+    SavedUpscale, decode_png_rgba,
 };
-use crate::i18n::{UiLang, opti_strings, preset_benefits, preset_subtitle, rr_strings, share_strings, strings};
+use crate::dlss_install::{self, InstallStep};
+use crate::i18n::{
+    UiLang, dlss_strings, opti_strings, preset_benefits, preset_subtitle, rr_strings, share_strings, strings,
+};
 use crate::importer::{
     ImportPlan, ImportReport, ImportTargets, SettingsCleanupReport, apply_import,
     clean_settings_ini_with_backup, scan_source,
@@ -55,7 +59,7 @@ use crate::settings_ini::{
     sanitize_for_stability, ultrawide_allowed, ultrawide_switch_resolution,
 };
 use crate::system_probe::{
-    GpuVendor, HardwareProbe, HeapAction, apply_nvidia_shader_heap_2048_elevated, clear_cache_dir_safely,
+    GpuVendor, HardwareProbe, HeapAction, NvidiaArch, apply_nvidia_shader_heap_2048_elevated, clear_cache_dir_safely,
     format_bytes, inspect_system, open_with_shell, run_zip_logs,
 };
 use crate::theme::{
@@ -63,13 +67,13 @@ use crate::theme::{
     FLUXER_INDIGO, FLUXER_INDIGO_HOVER, FORM_ROW_SPACING, INPUT_BORDER, LED_ERR, LED_OK, LED_WARN,
     LEGEND_ORANGE_SOFT, LedStatus, PANEL_RAISED, PANEL_RECESSED, SIDEBAR_BG, SIDEBAR_WIDTH,
     TEXT_DARK, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, amber_cta_button, apply_workbench_style,
-    callout_banner, combo_row, danger_button, help_icon_button, install_system_fonts, led_pill,
-    orange_button, page_header, paint_sunset_line, section_heading, segment_button, setup_step_row, sidebar_nav_item,
+    callout_banner, callout_with_button, combo_row, danger_button, help_icon_button, install_system_fonts, led_pill,
+    orange_button, orange_row_button, page_header, paint_sunset_line, section_heading, segment_button, setup_step_row, sidebar_nav_item,
     steel_button, workbench_card,
 };
 use crate::updater::{
     InstallState, ReleaseInfo, UpdateCheckState, check_latest_release, download_and_stage_release,
-    spawn_apply_staged_update,
+    download_from_github, spawn_apply_staged_update,
 };
 
 const ICON_PNG: &[u8] = include_bytes!("../assets/ui/icon.png");
@@ -120,6 +124,13 @@ enum SettingsCleanupDialog {
     Done(SettingsCleanupReport),
 }
 
+/// The popup that installs what is missing of NVIDIA's DLSS.
+#[derive(Debug, Clone, Copy, Default)]
+struct DlssPopup {
+    /// NVIDIA's licence, asked for anew each time the popup opens.
+    accepted: bool,
+}
+
 pub struct LegendApp {
     tab: Tab,
     gfx_view: GfxView,
@@ -140,6 +151,12 @@ pub struct LegendApp {
     update_state: Arc<Mutex<UpdateCheckState>>,
     install_state: Arc<Mutex<InstallState>>,
     install_progress_bytes: Arc<AtomicU64>,
+
+    dlss_popup: Option<DlssPopup>,
+    dlss_step: Arc<Mutex<InstallStep>>,
+    dlss_bytes: Arc<AtomicU64>,
+    /// Set by the download when it is over, taken by the next picture.
+    dlss_over: Arc<AtomicBool>,
 
     zip_logs_running: Arc<AtomicBool>,
     zip_logs_result: Arc<Mutex<Option<Result<String, String>>>>,
@@ -247,6 +264,10 @@ impl LegendApp {
             update_state,
             install_state: Arc::new(Mutex::new(InstallState::Idle)),
             install_progress_bytes: Arc::new(AtomicU64::new(0)),
+            dlss_popup: None,
+            dlss_step: Arc::new(Mutex::new(InstallStep::Idle)),
+            dlss_bytes: Arc::new(AtomicU64::new(0)),
+            dlss_over: Arc::new(AtomicBool::new(false)),
             zip_logs_running: Arc::new(AtomicBool::new(false)),
             zip_logs_result: Arc::new(Mutex::new(None)),
             preview_intro_active: Arc::new(AtomicBool::new(false)),
@@ -503,6 +524,67 @@ impl LegendApp {
         });
     }
 
+    fn dlss_step(&self) -> InstallStep {
+        self.dlss_step.lock().map_or(InstallStep::Idle, |step| step.clone())
+    }
+
+    fn open_dlss_popup(&mut self) {
+        // What the last download came to is old news, one still running is not.
+        if let Ok(mut step) = self.dlss_step.lock()
+            && !matches!(*step, InstallStep::Fetching { .. })
+        {
+            *step = InstallStep::Idle;
+        }
+        self.dlss_popup = Some(DlssPopup::default());
+    }
+
+    /// Downloads what the card can use and does not have, on a thread of its own. Only from the
+    /// popup's button, which needs NVIDIA's licence accepted.
+    fn trigger_dlss_install(&self, ctx: egui::Context) {
+        let files = dlss_install::missing(&self.hw);
+        let Some(&library) = files.first() else {
+            return;
+        };
+        let of = files.len();
+        if let Ok(mut step) = self.dlss_step.lock() {
+            if matches!(*step, InstallStep::Fetching { .. }) {
+                return;
+            }
+            *step = InstallStep::Fetching { nth: 1, of, library };
+        }
+        self.dlss_bytes.store(0, Ordering::Relaxed);
+        let (folder, step, bytes, over) =
+            (self.dlss_folder(), self.dlss_step.clone(), self.dlss_bytes.clone(), self.dlss_over.clone());
+        std::thread::spawn(move || {
+            let say = |now: InstallStep| {
+                if let Ok(mut step) = step.lock() {
+                    *step = now;
+                }
+                ctx.request_repaint();
+            };
+            let done = dlss_install::install(&files, &folder, |nth, library| {
+                bytes.store(0, Ordering::Relaxed);
+                say(InstallStep::Fetching { nth, of, library });
+                download_from_github(&library.url(), bytes.clone())
+            });
+            over.store(true, Ordering::Release);
+            say(match done {
+                Ok(()) => InstallStep::Done,
+                Err(e) => InstallStep::Failed(format!("{e:#}")),
+            });
+        });
+    }
+
+    /// Files may have come into the DLSS folder. Without DLSS a preset falls back to FSR, so the
+    /// one that is on is set again once DLSS is there; an upscaler the player picked stays.
+    fn recheck_dlss(&mut self) {
+        let before = self.hw.dlss_present;
+        self.refresh_probe();
+        if let Some(preset) = preset_to_set_again(before, self.hw.dlss_present, self.cfg.active_preset) {
+            self.apply_selected_preset(preset);
+        }
+    }
+
     fn trigger_zip_logs(&mut self, ctx: egui::Context) {
         if self.zip_logs_running.swap(true, Ordering::AcqRel) {
             return;
@@ -531,6 +613,14 @@ impl LegendApp {
             match res {
                 Ok(msg) => self.set_status(msg, false),
                 Err(err) => self.set_status(err, true),
+            }
+        }
+        if self.dlss_over.swap(false, Ordering::AcqRel) {
+            self.recheck_dlss();
+            let t = dlss_strings(self.lang);
+            match self.dlss_step() {
+                InstallStep::Failed(e) => self.set_status(format!("{} ({e})", t.failed), true),
+                _ => self.set_status(t.done, false),
             }
         }
     }
@@ -1251,6 +1341,9 @@ impl LegendApp {
                 .show(ui, |ui| callout_banner(ui, LedStatus::Error, message));
             ui.add_space(8.0);
         }
+        if self.draw_missing_dlss(ui) {
+            ui.add_space(8.0);
+        }
 
         // Two-column dashboard: Left = 4 Presets + optional attention banner; Right = Active Setup
         ui.columns(2, |cols| {
@@ -1332,7 +1425,22 @@ impl LegendApp {
         });
     }
 
-    /// "Active setup" overview card (Play page and first-run setup).
+    /// The warning which of NVIDIA's files are missing for this card, with the button to their
+    /// installation; whether there was one. None where the card can't use them.
+    fn draw_missing_dlss(&mut self, ui: &mut Ui) -> bool {
+        let missing = dlss_install::missing(&self.hw);
+        if missing.is_empty() {
+            return false;
+        }
+        let t = dlss_strings(self.lang);
+        let names: Vec<String> = missing.iter().map(|l| format!("{} ({})", l.title, l.name)).collect();
+        let text = format!("{}: {}. {}", t.missing_for_card, names.join(", "), t.not_included);
+        if callout_with_button(ui, LedStatus::Warn, &text, t.install_now) {
+            self.open_dlss_popup();
+        }
+        true
+    }
+
     /// The upscaler the next start takes, with Ray Reconstruction where it is switched on.
     fn upscaler_summary(&self) -> String {
         let upscaler = format!("{} ({})", self.gfx.upscaler, self.gfx.upscaler_mode);
@@ -1347,6 +1455,7 @@ impl LegendApp {
         }
     }
 
+    /// "Active setup" overview card (Play page and first-run setup).
     fn draw_summary_card(&mut self, ui: &mut Ui) {
         let s = strings(self.lang);
                 workbench_card(ui, |ui| {
@@ -1671,6 +1780,15 @@ impl LegendApp {
                                 &mut self.gfx.upscaler,
                                 &upscaler_choices,
                             );
+                            if dlss_install::SUPER_RESOLUTION.missing(&self.hw) {
+                                let t = dlss_strings(self.lang);
+                                let tip = format!("{}: {}. {}", t.missing_for_card, dlss_install::SUPER_RESOLUTION.name, t.not_included);
+                                led_pill(ui, "DLSS", t.missing, LedStatus::Warn, Some(&tip));
+                                if orange_row_button(ui, t.install_now).on_hover_text(tip).clicked() {
+                                    self.open_dlss_popup();
+                                }
+                                ui.end_row();
+                            }
 
                             let mode_choices = safe_upscaler_mode_choices(&self.hw);
                             changed |= combo_row(
@@ -2093,18 +2211,29 @@ impl LegendApp {
                             if self.hw.dlss_present { LedStatus::Ok } else { LedStatus::Warn },
                             Some("nvngx_dlss.dll (NVIDIA DLSS Super Resolution)"),
                         );
+                        // Frame Generation is none for RTX 20 and 30, so nothing is missing there.
+                        let (fg_label, fg_status) = match (self.hw.dlss_fg_present, self.hw.nvidia_arch()) {
+                            (true, _) => ("Found", LedStatus::Ok),
+                            (false, NvidiaArch::AmpereTuring) => ("RTX 40/50", LedStatus::Info),
+                            (false, _) => ("Missing", LedStatus::Warn),
+                        };
                         led_pill(
                             ui,
                             "DLSS FG",
-                            if self.hw.dlss_fg_present { "Found" } else { "Missing" },
-                            if self.hw.dlss_fg_present { LedStatus::Ok } else { LedStatus::Warn },
+                            fg_label,
+                            fg_status,
                             Some("nvngx_dlssg.dll (NVIDIA DLSS Frame Generation)"),
                         );
+                        let (rr_label, rr_status) = match (self.hw.dlss_rr_present, self.hw.nvidia_arch()) {
+                            (true, _) => ("Found", LedStatus::Ok),
+                            (false, NvidiaArch::Other) => ("Optional", LedStatus::Info),
+                            (false, _) => ("Missing", LedStatus::Warn),
+                        };
                         led_pill(
                             ui,
                             "DLSS RR",
-                            if self.hw.dlss_rr_present { "Found" } else { "Optional" },
-                            if self.hw.dlss_rr_present { LedStatus::Ok } else { LedStatus::Info },
+                            rr_label,
+                            rr_status,
                             Some("nvngx_dlssd.dll (NVIDIA DLSS Ray Reconstruction, experimental)"),
                         );
                         let (sl_label, sl_status, sl_tip) =
@@ -2139,6 +2268,7 @@ impl LegendApp {
                             Some("fsr\\amd_fidelityfx_loader_dx12.dll (AMD FSR 3.1 / 4)"),
                         );
                     });
+                    self.draw_missing_dlss(ui);
 
                     if self.hw.gpu_vendor == GpuVendor::Nvidia
                         && (!self.hw.dlss_present
@@ -2173,10 +2303,8 @@ impl LegendApp {
     /// at the next start of the game, so there is none in the game's own menu.
     fn draw_ray_reconstruction_card(&mut self, ui: &mut Ui) {
         let r = rr_strings(self.lang);
-        let o = opti_strings(self.lang);
         let state = ray_reconstruction::state(&self.hw, &self.gfx);
         let mut on = self.cfg.ray_reconstruction;
-        let mut rescan = false;
         workbench_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("RAY RECONSTRUCTION").size(11.0).strong().color(AMIGA_AMBER));
@@ -2188,24 +2316,21 @@ impl LegendApp {
                 .on_hover_text(r.tip)
                 .on_disabled_hover_text(r.needs_rtx);
             let note = match state {
-                RrState::NeedsRtx => r.needs_rtx,
-                RrState::NeedsDlss => r.needs_dlss,
-                RrState::FileMissing => r.file_missing,
-                RrState::Ready => r.ready,
+                RrState::NeedsRtx => Some(r.needs_rtx),
+                RrState::NeedsDlss => Some(r.needs_dlss),
+                RrState::FileMissing => None,
+                RrState::Ready => Some(r.ready),
             };
-            let color = if on && state != RrState::Ready { LED_WARN } else { TEXT_SECONDARY };
-            ui.add(egui::Label::new(egui::RichText::new(note).size(11.0).color(color)).wrap())
-                .on_hover_text(r.tip);
-            if state == RrState::FileMissing {
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    if steel_button(ui, o.folder).clicked() {
-                        let folder = self.dlss_folder();
-                        let _ = std::fs::create_dir_all(&folder);
-                        open_with_shell(&folder.to_string_lossy());
-                    }
-                    rescan = steel_button(ui, o.rescan).clicked();
-                });
+            if let Some(note) = note {
+                let color = if on && state != RrState::Ready { LED_WARN } else { TEXT_SECONDARY };
+                ui.add(egui::Label::new(egui::RichText::new(note).size(11.0).color(color)).wrap())
+                    .on_hover_text(r.tip);
+            }
+            // Also where another upscaler is chosen for now: it is what the switch needs.
+            if dlss_install::RAY_RECONSTRUCTION.missing(&self.hw)
+                && callout_with_button(ui, LedStatus::Warn, r.file_missing, dlss_strings(self.lang).install_now)
+            {
+                self.open_dlss_popup();
             }
         });
         if on != self.cfg.ray_reconstruction {
@@ -2215,9 +2340,6 @@ impl LegendApp {
                 self.cfg.ray_reconstruction = !on;
                 self.set_status(format!("Could not save launcher config: {e}"), true);
             }
-        }
-        if rescan {
-            self.refresh_probe();
         }
     }
 
@@ -3277,6 +3399,137 @@ impl LegendApp {
         }
     }
 
+    /// What of NVIDIA's DLSS is there and what is missing, the download of the missing files, and the
+    /// same by hand.
+    fn draw_dlss_popup(&mut self, ctx: &egui::Context) {
+        let Some(mut popup) = self.dlss_popup else {
+            return;
+        };
+        let t = dlss_strings(self.lang);
+        let step = self.dlss_step();
+        let working = matches!(step, InstallStep::Fetching { .. });
+        let missing = dlss_install::missing(&self.hw);
+        let mib = |bytes: u64| format!("{:.0} MB", bytes as f64 / f64::from(1 << 20));
+        let text = |text: &str| egui::RichText::new(text).size(12.0).color(TEXT_SECONDARY);
+        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let (mut install, mut recheck, mut use_dlss) = (false, false, false);
+
+        egui::Window::new(t.title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(egui::Frame::window(&ctx.style()).inner_margin(Margin::symmetric(16, 12)))
+            .show(ctx, |ui| {
+                ui.set_width(640.0);
+                ui.add_space(6.0);
+                egui::Grid::new("dlss_files").num_columns(3).spacing(Vec2::new(12.0, 6.0)).show(ui, |ui| {
+                    for library in dlss_install::ALL {
+                        let (label, status) = if library.present(&self.hw) {
+                            (t.found, LedStatus::Ok)
+                        } else if library.usable(&self.hw) {
+                            (t.missing, LedStatus::Warn)
+                        } else {
+                            (t.not_needed, LedStatus::Info)
+                        };
+                        led_pill(ui, library.name, label, status, None);
+                        ui.label(egui::RichText::new(library.title).size(12.5).strong().color(TEXT_PRIMARY));
+                        ui.label(text(&mib(library.size)));
+                        ui.end_row();
+                    }
+                });
+                ui.add_space(4.0);
+
+                if missing.is_empty() {
+                    let said = if step == InstallStep::Done { t.done } else { t.all_there };
+                    callout_banner(ui, LedStatus::Ok, said);
+                    if !ray_reconstruction::dlss_chosen(&self.gfx) && self.hw.dlss_present {
+                        ui.horizontal(|ui| {
+                            let name = self.gfx.upscaler.to_uppercase();
+                            ui.label(text(&format!("{} {name}", t.upscaler_is)));
+                            use_dlss = steel_button(ui, t.use_dlss).clicked();
+                        });
+                    }
+                } else {
+                    ui.label(text(&t.source.replace("{tag}", dlss_install::TAG)));
+                    ui.horizontal(|ui| {
+                        let accept = egui::RichText::new(t.accept).size(12.5).strong().color(TEXT_PRIMARY);
+                        ui.add_enabled(!working, egui::Checkbox::new(&mut popup.accepted, accept));
+                        let url = dlss_install::licence_url();
+                        if steel_button(ui, &format!("{} ↗", t.read_licence)).on_hover_text(&url).clicked() {
+                            open_with_shell(&url);
+                        }
+                    });
+                    if let InstallStep::Fetching { nth, of, library } = step {
+                        let done = self.dlss_bytes.load(Ordering::Relaxed);
+                        ui.label(text(&format!("{} {nth}/{of}: {}", t.downloading, library.name)));
+                        ui.add(
+                            egui::ProgressBar::new((done as f32 / library.size as f32).clamp(0.0, 1.0))
+                                .text(format!("{} / {}", mib(done), mib(library.size))),
+                        );
+                    } else {
+                        ui.add_enabled_ui(popup.accepted, |ui| install = orange_button(ui, t.download).clicked());
+                        if let InstallStep::Failed(e) = &step {
+                            callout_banner(ui, LedStatus::Error, &format!("{} ({e})", t.failed));
+                        }
+                    }
+
+                    ui.separator();
+                    ui.label(egui::RichText::new(t.by_hand).size(12.5).strong().color(AMIGA_AMBER));
+                    for (i, step) in t.steps.iter().enumerate() {
+                        ui.label(text(&format!("{}. {step}", i + 1)));
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if steel_button(ui, &format!("{} ↗", t.open_repo)).on_hover_text(NVIDIA_DLSS_URL).clicked() {
+                            open_with_shell(NVIDIA_DLSS_URL);
+                        }
+                        let folder = self.dlss_folder();
+                        if steel_button(ui, t.open_folder).on_hover_text(folder.to_string_lossy()).clicked() {
+                            let _ = std::fs::create_dir_all(&folder);
+                            open_with_shell(&folder.to_string_lossy());
+                        }
+                        recheck = steel_button(ui, t.check_again).clicked();
+                    });
+                }
+
+                // NVIDIA's own way to Frame Generation, for the cards that have it.
+                if dlss_install::FRAME_GENERATION.usable(&self.hw) && !self.hw.streamline_present {
+                    ui.separator();
+                    ui.label(text(t.streamline));
+                    ui.horizontal_wrapped(|ui| {
+                        if steel_button(ui, "NVIDIA Streamline ↗").on_hover_text(NVIDIA_STREAMLINE_URL).clicked() {
+                            open_with_shell(NVIDIA_STREAMLINE_URL);
+                        }
+                        let folder = self.cfg.resolved_runtime_root().join("streamline");
+                        let open = t.open_folder.replace("dlss", "streamline");
+                        if steel_button(ui, &open).on_hover_text(folder.to_string_lossy()).clicked() {
+                            let _ = std::fs::create_dir_all(&folder);
+                            open_with_shell(&folder.to_string_lossy());
+                        }
+                    });
+                }
+                ui.add_space(4.0);
+                close |= steel_button(ui, strings(self.lang).btn_close).clicked();
+            });
+
+        if install && popup.accepted {
+            self.trigger_dlss_install(ctx.clone());
+        }
+        if recheck {
+            self.recheck_dlss();
+        }
+        if use_dlss {
+            self.gfx.upscaler = "dlss".to_owned();
+            self.cfg.active_preset = None;
+            let _ = self.save_all();
+        }
+        // All this came after the picture was drawn.
+        if recheck || use_dlss || close {
+            ctx.request_repaint();
+        }
+        // A download goes on without the popup, which shows it again when it is opened.
+        self.dlss_popup = (!close).then_some(popup);
+    }
+
     fn pick_import_source(&mut self) {
         let Some(picked) = rfd::FileDialog::new()
             .set_title("Select another Legend / larp installation (read-only)")
@@ -3729,6 +3982,7 @@ impl LegendApp {
                     .max(0.0);
             });
 
+        self.draw_dlss_popup(ctx);
         self.draw_preset_help_modal(ctx);
         self.draw_confirm_clear_modal(ctx);
         self.draw_import_modal(ctx);
@@ -3747,6 +4001,9 @@ impl eframe::App for LegendApp {
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
+        if matches!(self.dlss_step(), InstallStep::Fetching { .. }) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -3759,6 +4016,11 @@ impl eframe::App for LegendApp {
             }
         }
     }
+}
+
+/// The preset to set again after a look into the DLSS folder: the one that is on, if DLSS came.
+fn preset_to_set_again(before: bool, now: bool, active: Option<HardwarePreset>) -> Option<HardwarePreset> {
+    active.filter(|_| now && !before)
 }
 
 fn summary_row(ui: &mut Ui, label: &str, value: &str) {
@@ -3872,6 +4134,10 @@ mod layout_tests {
                 update_state: Arc::new(Mutex::new(UpdateCheckState::Idle)),
                 install_state: Arc::new(Mutex::new(InstallState::Idle)),
                 install_progress_bytes: Arc::new(AtomicU64::new(0)),
+                dlss_popup: None,
+                dlss_step: Arc::new(Mutex::new(InstallStep::Idle)),
+                dlss_bytes: Arc::new(AtomicU64::new(0)),
+                dlss_over: Arc::new(AtomicBool::new(false)),
                 zip_logs_running: Arc::new(AtomicBool::new(false)),
                 zip_logs_result: Arc::new(Mutex::new(None)),
                 preview_intro_active: Arc::new(AtomicBool::new(false)),
@@ -4307,11 +4573,11 @@ mod layout_tests {
                             assert!(clip.expand(0.5).contains_rect(rect), "{lang:?} {needle:?} cut: {rect:?} in {clip:?}");
                             assert!(rect.right() < DESIGN_WIDTH / 2.0 + 120.0, "{lang:?} {needle:?} runs into the next column: {rect:?}");
                         }
-                        let buttons = texts.iter().filter(|(t, _, _)| t == opti_strings(lang).rescan).count();
+                        let buttons = texts.iter().filter(|(t, _, _)| t == dlss_strings(lang).install_now).count();
                         assert!(note != r.file_missing || buttons >= 1, "{lang:?}");
 
                         let (_, out) = render_for_test(&mut app, Tab::Play, system_fonts, size, 1.0);
-                        let said = collect_text_rects(&out.shapes).iter().any(|(t, _, _)| t.contains("Ray Reconstruction"));
+                        let said = collect_text_rects(&out.shapes).iter().any(|(t, _, _)| t.contains("· Ray Reconstruction"));
                         assert_eq!(said, on && summary.is_some(), "{lang:?} {note}");
                         let line = app.upscaler_summary();
                         match &summary {
@@ -4321,6 +4587,175 @@ mod layout_tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The warning and its button stand on the Play page, beside the upscaler's choice and with the
+    /// libraries, in every language, where something the card can use is missing, and nowhere else.
+    #[test]
+    fn missing_nvidia_files_are_said_where_the_upscaler_is_chosen() {
+        let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let rtx = |name: &str, [sr, rr, fg]: [bool; 3]| HardwareProbe {
+            gpu_name: name.to_owned(),
+            dlss_present: sr,
+            dlss_rr_present: rr,
+            dlss_fg_present: fg,
+            ..nvidia_missing_dlls(16)
+        };
+        let amd = HardwareProbe {
+            gpu_name: "AMD Radeon RX 7900 XTX".to_owned(),
+            gpu_vendor: GpuVendor::Amd,
+            nvidia_shader_heap_mb: None,
+            ..nvidia_missing_dlls(24)
+        };
+        let (a4080, a3060) = ("NVIDIA GeForce RTX 4080", "NVIDIA GeForce RTX 3060 Ti");
+        // Buttons on the Play page, beside the upscaler, with the libraries and with Ray Reconstruction.
+        for (hw, files, buttons) in [
+            (rtx(a4080, [false; 3]), "nvngx_dlss.dll nvngx_dlssd.dll nvngx_dlssg.dll", [1, 1, 2]),
+            (rtx(a4080, [false, true, true]), "nvngx_dlss.dll", [1, 1, 1]),
+            (rtx(a4080, [true, false, true]), "nvngx_dlssd.dll", [1, 0, 2]),
+            (rtx(a4080, [true, true, false]), "nvngx_dlssg.dll", [1, 0, 1]),
+            (rtx(a4080, [true; 3]), "", [0; 3]),
+            (rtx(a3060, [false; 3]), "nvngx_dlss.dll nvngx_dlssd.dll", [1, 1, 2]),
+            (rtx(a3060, [true, true, false]), "", [0; 3]),
+            (amd, "", [0; 3]),
+        ] {
+            for system_fonts in [false, true] {
+                for lang in UiLang::ALL {
+                    let t = dlss_strings(lang);
+                    let cfg = LauncherConfig { game_exe: exe.clone(), ..LauncherConfig::default() };
+                    let mut app = LegendApp::for_layout_test(cfg, GraphicsSettings::default(), hw.clone(), lang);
+                    let pages = [(Tab::Play, GfxView::Settings), (Tab::Graphics, GfxView::Settings), (Tab::Graphics, GfxView::Upscalers)];
+                    for ((tab, view), want) in pages.into_iter().zip(buttons) {
+                        app.gfx_view = view;
+                        let size = Vec2::new(DESIGN_WIDTH, DESIGN_HEIGHT);
+                        let (overflow, out) = render_for_test(&mut app, tab, system_fonts, size, 1.0);
+                        let place = format!("{lang:?} {} {files:?} {tab:?}/{view:?}", hw.gpu_name);
+                        assert!(overflow <= 0.5, "{place}: {overflow:.1} pt");
+                        let texts = collect_text_rects(&out.shapes);
+                        let found: Vec<_> = texts.iter().filter(|(text, _, _)| text == t.install_now).collect();
+                        assert_eq!(found.len(), want, "{place}");
+                        for (_, rect, clip) in found {
+                            assert!(clip.expand(0.5).contains_rect(*rect), "{place}: {rect:?} in {clip:?}");
+                        }
+                        // The banner names what is missing, and nothing that is not.
+                        if tab == Tab::Play {
+                            let said = texts.iter().find(|(text, _, _)| text.starts_with(t.missing_for_card));
+                            assert_eq!(said.is_some(), want > 0, "{place}");
+                            for library in dlss_install::ALL {
+                                let named = said.is_some_and(|(text, _, _)| text.contains(&format!("({})", library.name)));
+                                assert_eq!(named, files.split(' ').any(|f| f == library.name), "{place} {}", library.name);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The install popup lies whole on the page in every language, font and state, the download waits
+    /// for the licence, and what comes after it is said.
+    #[test]
+    fn the_dlss_popup_fits_and_waits_for_the_licence() {
+        let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let (none, all) = (nvidia_missing_dlls(16), HardwareProbe {
+            dlss_present: true,
+            dlss_rr_present: true,
+            dlss_fg_present: true,
+            ..nvidia_missing_dlls(16)
+        });
+        let fetching = InstallStep::Fetching { nth: 2, of: 3, library: &dlss_install::RAY_RECONSTRUCTION };
+        let failed = InstallStep::Failed("nvngx_dlss.dll: SHA-256 mismatch: expected ".to_owned() + &"0".repeat(64) + ", got " + &"f".repeat(64));
+        for system_fonts in [false, true] {
+            for lang in UiLang::ALL {
+                let t = dlss_strings(lang);
+                for (hw, step, needles) in [
+                    (&none, InstallStep::Idle, vec![t.accept, t.download, t.open_folder, t.check_again, t.missing]),
+                    (&none, fetching.clone(), vec![t.accept, t.check_again, t.missing]),
+                    (&none, failed.clone(), vec![t.accept, t.download, t.check_again]),
+                    (&all, InstallStep::Done, vec![t.done, t.use_dlss, t.found, t.streamline]),
+                    (&all, InstallStep::Idle, vec![t.all_there, t.use_dlss]),
+                ] {
+                    let cfg = LauncherConfig { game_exe: exe.clone(), ..LauncherConfig::default() };
+                    let gfx = GraphicsSettings { upscaler: "fsr".to_owned(), ..GraphicsSettings::default() };
+                    let mut app = LegendApp::for_layout_test(cfg, gfx, hw.clone(), lang);
+                    app.dlss_popup = Some(DlssPopup { accepted: true });
+                    *app.dlss_step.lock().unwrap() = step.clone();
+                    app.dlss_bytes.store(20 << 20, Ordering::Relaxed);
+                    let size = Vec2::new(DESIGN_WIDTH, DESIGN_HEIGHT);
+                    let (_, out) = render_for_test(&mut app, Tab::Play, system_fonts, size, 1.0);
+                    let texts = collect_text_rects(&out.shapes);
+                    let canvas = Rect::from_min_size(Pos2::ZERO, size).shrink(8.0);
+                    for needle in needles.into_iter().chain([strings(lang).btn_close, t.title]) {
+                        let (rect, clip) = texts.iter().rev().find(|(text, _, _)| text == needle).copied_or_clone(needle, lang);
+                        assert!(clip.expand(0.5).contains_rect(rect) && canvas.contains_rect(rect), "{lang:?} {step:?} {needle:?}: {rect:?} in {clip:?}");
+                    }
+                    let download = texts.iter().any(|(text, _, _)| text == t.download);
+                    assert_eq!(download, !dlss_install::missing(hw).is_empty() && step != fetching, "{lang:?} {step:?}");
+                    let progress = texts.iter().any(|(text, _, _)| text == "20 MB / 46 MB");
+                    assert_eq!(progress, step == fetching, "{lang:?}");
+                }
+            }
+        }
+
+        // Clicks: the download's button is dead until the licence is accepted, and closing forgets that.
+        let cfg = LauncherConfig { game_exe: exe, ..LauncherConfig::default() };
+        let mut app = LegendApp::for_layout_test(cfg, GraphicsSettings::default(), none, UiLang::En);
+        let t = dlss_strings(UiLang::En);
+        app.open_dlss_popup();
+        let ctx = egui::Context::default();
+        apply_workbench_style(&ctx);
+        let picture = |app: &mut LegendApp, events: Vec<egui::Event>| {
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(DESIGN_WIDTH, DESIGN_HEIGHT)));
+            let out = ctx.run(egui::RawInput { screen_rect, events, ..Default::default() }, |ctx| {
+                app.draw_frame(ctx);
+            });
+            collect_text_rects(&out.shapes)
+        };
+        let click = |app: &mut LegendApp, needle: &str| {
+            for _ in 0..3 {
+                picture(app, Vec::new());
+            }
+            let texts = picture(app, Vec::new());
+            let (rect, _) = texts.iter().rev().find(|(text, _, _)| text == needle).copied_or_clone(needle, UiLang::En);
+            let pos = rect.center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            };
+            picture(app, vec![egui::Event::PointerMoved(pos)]);
+            picture(app, vec![button(true)]);
+            picture(app, vec![button(false)]);
+        };
+        click(&mut app, t.download);
+        assert_eq!(app.dlss_step(), InstallStep::Idle);
+        assert!(!app.dlss_popup.unwrap().accepted);
+        click(&mut app, t.accept);
+        assert!(app.dlss_popup.unwrap().accepted);
+        click(&mut app, strings(UiLang::En).btn_close);
+        assert!(app.dlss_popup.is_none());
+        // The warning's own button opens it again, with the licence to be accepted anew.
+        click(&mut app, t.install_now);
+        assert!(!app.dlss_popup.unwrap().accepted);
+    }
+
+    #[test]
+    fn a_preset_takes_dlss_once_it_is_there() {
+        let auto = Some(HardwarePreset::AutoRecommended);
+        assert_eq!(preset_to_set_again(false, true, auto), auto);
+        for (before, now, active) in [(true, true, auto), (false, false, auto), (true, false, auto), (false, true, None)] {
+            assert_eq!(preset_to_set_again(before, now, active), None);
+        }
+        let mut cfg = LauncherConfig::default();
+        let mut gfx = GraphicsSettings::default();
+        let without = nvidia_missing_dlls(16);
+        for preset in HardwarePreset::ALL {
+            apply_preset(preset, &without, &mut cfg, &mut gfx);
+            assert_eq!(gfx.upscaler, "fsr", "{preset:?}");
+            apply_preset(preset, &HardwareProbe { dlss_present: true, ..without.clone() }, &mut cfg, &mut gfx);
+            assert_eq!(gfx.upscaler, "dlss", "{preset:?}");
         }
     }
 

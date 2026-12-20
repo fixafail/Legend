@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use crate::system_probe::{GpuVendor, HardwareProbe, NvidiaArch, classify_nvidia_arch, paths_overlap};
+use crate::system_probe::{GpuVendor, HardwareProbe, NvidiaArch, paths_overlap};
 
 /// File names OptiScaler can be installed as (its README / installer list).
 pub const PROXY_NAMES: &[&str] = &[
@@ -154,7 +154,7 @@ pub enum NrBlock {
 }
 
 fn is_rtx(hw: &HardwareProbe) -> bool {
-    hw.gpu_vendor == GpuVendor::Nvidia && classify_nvidia_arch(&hw.gpu_name) != NvidiaArch::Other
+    hw.nvidia_arch() != NvidiaArch::Other
 }
 
 /// `59649` -> `"596.49"`.
@@ -495,11 +495,7 @@ pub const LINK_NUKEM: ModLink = ModLink {
 pub fn recommended_links(hw: &HardwareProbe, opti: &OptiScan) -> Vec<ModLink> {
     let mut out = Vec::new();
     let nvidia = hw.gpu_vendor == GpuVendor::Nvidia;
-    let arch = if nvidia {
-        classify_nvidia_arch(&hw.gpu_name)
-    } else {
-        NvidiaArch::Other
-    };
+    let arch = hw.nvidia_arch();
     if is_rtx(hw) && !hw.dlss_present {
         out.push(LINK_DLSS);
     }

@@ -160,10 +160,15 @@ impl HardwareProbe {
         self.vram_gib() >= 19.5
     }
 
+    /// The NVIDIA generation; `Other` for every card that is no RTX, whoever made it.
+    pub fn nvidia_arch(&self) -> NvidiaArch {
+        if self.gpu_vendor == GpuVendor::Nvidia { classify_nvidia_arch(&self.gpu_name) } else { NvidiaArch::Other }
+    }
+
     /// True on NVIDIA RTX 50 (Blackwell), whose DLSS Frame Generation natively
     /// generates up to 3 frames per rendered frame (4x) without any patching.
     pub fn is_nvidia_blackwell(&self) -> bool {
-        self.gpu_vendor == GpuVendor::Nvidia && classify_nvidia_arch(&self.gpu_name) == NvidiaArch::Blackwell
+        self.nvidia_arch() == NvidiaArch::Blackwell
     }
 
     /// A conflicting application profile prevents a safe write, not detection.

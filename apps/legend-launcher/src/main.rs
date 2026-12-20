@@ -31,6 +31,7 @@ static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimallo
 mod app;
 mod c64_intro;
 mod config;
+mod dlss_install;
 mod i18n;
 mod importer;
 mod launcher;

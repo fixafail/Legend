@@ -37,7 +37,8 @@ const PROTECTED_FILENAMES: &[&str] = &[
     "optiscaler.ini",
 ];
 
-const PROTECTED_TOP_DIRS: &[&str] = &["data", "cache", "saves", "storage", "logs", "mods"];
+/// `dlss` and `streamline` hold NVIDIA's libraries, which the player adds and no release brings.
+const PROTECTED_TOP_DIRS: &[&str] = &["data", "cache", "saves", "storage", "logs", "mods", "dlss", "streamline"];
 
 /// Semantic version (`vMAJOR.MINOR.PATCH[-prerelease]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -495,8 +496,8 @@ pub fn extract_verified_zip(archive_bytes: &[u8], staging_dir: &Path) -> Result<
     Ok(extracted_files)
 }
 
-/// Verifies that an install directory is writable before downloading an update.
-fn probe_dir_writable(dir: &Path) -> Result<()> {
+/// Verifies that an install directory is writable before downloading into it.
+pub(crate) fn probe_dir_writable(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir)
         .with_context(|| format!("install directory is not accessible: {}", dir.display()))?;
     let probe = dir.join(format!(".legend-write-probe-{}.tmp", std::process::id()));
@@ -523,6 +524,14 @@ pub fn validate_github_https_url(url: &str) -> Result<()> {
         "refusing download from non-GitHub host {host:?}"
     );
     Ok(())
+}
+
+/// The body of a file on GitHub, over HTTPS. What it holds is the caller's to prove.
+pub(crate) fn download_from_github(url: &str, progress_bytes: Arc<AtomicU64>) -> Result<Vec<u8>> {
+    validate_github_https_url(url)?;
+    let response = winhttp_get_bytes(url, 5_000, 30_000, false, Some(progress_bytes))?;
+    ensure!(response.status == 200, "GitHub answered HTTP {}", response.status);
+    Ok(response.body)
 }
 
 /// Downloads, SHA-256 verifies, and stages a release into `<install_dir>/.legend-update-staging`.
@@ -1071,6 +1080,8 @@ mod tests {
             ("settings.ini", b"overwrite-attempt"),
             ("legend-launcher.json", b"overwrite-attempt"),
             ("data/7952987A/saves/slot0.sav", b"overwrite-attempt"),
+            ("dlss/nvngx_dlssd.dll", b"overwrite-attempt"),
+            ("Streamline/sl.interposer.dll", b"overwrite-attempt"),
             ("README.txt", b"legend notes"),
         ]);
         let stage_ok = std::env::temp_dir().join(format!("legend-zipok-{}", std::process::id()));
@@ -1081,6 +1092,16 @@ mod tests {
         assert!(!stage_ok.join("settings.ini").exists());
         assert!(!stage_ok.join("legend-launcher.json").exists());
         assert!(!stage_ok.join("data").exists());
+        // NVIDIA's libraries are the player's, also where a release's own folder is around them.
+        assert!(!stage_ok.join("dlss").exists() && !stage_ok.join("Streamline").exists());
+        let _ = fs::remove_dir_all(&stage_ok);
+
+        let wrapped = make_test_zip(&[
+            ("Legend-v0.4.1-win64/Legend-FAC.exe", b"new"),
+            ("Legend-v0.4.1-win64/dlss/nvngx_dlss.dll", b"overwrite-attempt"),
+        ]);
+        assert_eq!(extract_verified_zip(&wrapped, &stage_ok).unwrap(), 1);
+        assert!(stage_ok.join("Legend-FAC.exe").is_file() && !stage_ok.join("dlss").exists());
         let _ = fs::remove_dir_all(&stage_ok);
     }
 

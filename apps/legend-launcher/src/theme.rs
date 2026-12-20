@@ -531,6 +531,15 @@ pub fn led_pill(ui: &mut Ui, label: &str, value: &str, status: LedStatus, toolti
 
 /// Renders an inline warning or info banner inside a card.
 pub fn callout_banner(ui: &mut Ui, status: LedStatus, text: &str) {
+    callout(ui, status, text, None);
+}
+
+/// [`callout_banner`] with a button at its right; whether that was clicked.
+pub fn callout_with_button(ui: &mut Ui, status: LedStatus, text: &str, button: &str) -> bool {
+    callout(ui, status, text, Some(button))
+}
+
+fn callout(ui: &mut Ui, status: LedStatus, text: &str, button: Option<&str>) -> bool {
     let accent = status.color();
     let bg = match status {
         LedStatus::Warn => Color32::from_rgb(0x27, 0x1E, 0x12),
@@ -544,17 +553,37 @@ pub fn callout_banner(ui: &mut Ui, status: LedStatus, text: &str) {
         .inner_margin(Margin::symmetric(10, 7))
         .stroke(Stroke::new(1.0_f32, accent))
         .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let tag = match status {
-                    LedStatus::Warn => "WARNING",
-                    LedStatus::Error => "ERROR",
-                    LedStatus::Ok => "READY",
-                    LedStatus::Info => "NOTE",
-                };
-                ui.label(egui::RichText::new(tag).size(11.0).strong().color(accent));
-                ui.label(egui::RichText::new(text).size(11.5).color(TEXT_PRIMARY));
-            });
-        });
+            let tag = match status {
+                LedStatus::Warn => "WARNING",
+                LedStatus::Error => "ERROR",
+                LedStatus::Ok => "READY",
+                LedStatus::Info => "NOTE",
+            };
+            let words = |ui: &mut Ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(tag).size(11.0).strong().color(accent));
+                    ui.label(egui::RichText::new(text).size(11.5).color(TEXT_PRIMARY));
+                });
+            };
+            let Some(button) = button else {
+                words(ui);
+                return false;
+            };
+            // The words take what the button leaves, and the button stands in the middle of them.
+            let font = egui::FontId::proportional(12.5);
+            let own = ui.painter().layout_no_wrap(button.to_owned(), font, TEXT_DARK).size().x
+                + 2.0 * ui.spacing().button_padding.x;
+            let rest = ui.available_width() - own - ui.spacing().item_spacing.x;
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(rest.max(0.0));
+                    words(ui);
+                });
+                orange_button(ui, button).clicked()
+            })
+            .inner
+        })
+        .inner
 }
 
 /// Primary CTA button in vibrant Legend Orange (`#F97316`) with crisp dark text.
@@ -604,12 +633,21 @@ pub fn amber_cta_button(ui: &mut Ui, label: &str, enabled: bool) -> egui::Respon
 
 /// Compact orange action button (for setup CTAs and modal primary actions).
 pub fn orange_button(ui: &mut Ui, label: &str) -> egui::Response {
+    orange_button_of(ui, label, 32.0)
+}
+
+/// [`orange_button`] as high as a form's rows.
+pub fn orange_row_button(ui: &mut Ui, label: &str) -> egui::Response {
+    orange_button_of(ui, label, 26.0)
+}
+
+fn orange_button_of(ui: &mut Ui, label: &str, height: f32) -> egui::Response {
     ui.add(
         egui::Button::new(egui::RichText::new(label).size(12.5).strong().color(TEXT_DARK))
             .fill(AMIGA_AMBER)
             .stroke(Stroke::new(1.0_f32, AMIGA_AMBER_HOVER))
             .corner_radius(CornerRadius::same(6))
-            .min_size(Vec2::new(0.0, 32.0)),
+            .min_size(Vec2::new(0.0, height)),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }

@@ -1528,6 +1528,215 @@ pub const fn rr_strings(lang: UiLang) -> &'static RrStrings {
     }
 }
 
+/// Localized copy for what of NVIDIA's DLSS is missing and the popup that installs it.
+#[derive(Debug, Clone, Copy)]
+pub struct DlssStrings {
+    pub missing_for_card: &'static str,
+    pub not_included: &'static str,
+    pub install_now: &'static str,
+    pub title: &'static str,
+    pub found: &'static str,
+    pub missing: &'static str,
+    pub not_needed: &'static str,
+    /// `{tag}` stands for the release.
+    pub source: &'static str,
+    pub read_licence: &'static str,
+    pub accept: &'static str,
+    pub download: &'static str,
+    pub downloading: &'static str,
+    pub done: &'static str,
+    pub failed: &'static str,
+    pub all_there: &'static str,
+    /// The chosen upscaler's name follows.
+    pub upscaler_is: &'static str,
+    pub use_dlss: &'static str,
+    pub by_hand: &'static str,
+    pub steps: [&'static str; 3],
+    pub open_repo: &'static str,
+    pub open_folder: &'static str,
+    pub check_again: &'static str,
+    pub streamline: &'static str,
+}
+
+pub const fn dlss_strings(lang: UiLang) -> &'static DlssStrings {
+    match lang {
+        UiLang::En => &DlssStrings {
+            missing_for_card: "NVIDIA files are missing for your RTX card",
+            not_included: "Legend does not include them. One click gets them straight from NVIDIA.",
+            install_now: "Install now",
+            title: "Install NVIDIA DLSS",
+            found: "Found",
+            missing: "Missing",
+            not_needed: "Not needed",
+            source: "Legend does not include NVIDIA's files. They come straight from NVIDIA's official GitHub page (github.com/NVIDIA/DLSS, {tag}), and each one is checked before it goes into your dlss folder.",
+            read_licence: "Read NVIDIA's license",
+            accept: "I accept the NVIDIA RTX SDKs License",
+            download: "Download & Install from NVIDIA",
+            downloading: "Downloading",
+            done: "Installed and checked. Takes effect from the next game start.",
+            failed: "Not installed. Try again, or add the files by hand.",
+            all_there: "Every file your card can use is here.",
+            upscaler_is: "The upscaler is still set to",
+            use_dlss: "Use DLSS",
+            by_hand: "Or by hand",
+            steps: [
+                "Open NVIDIA's page and download the missing files.",
+                "Put them into the dlss folder.",
+                "Click \"Check again\".",
+            ],
+            open_repo: "Open NVIDIA DLSS Repo",
+            open_folder: "Open dlss\\ folder",
+            check_again: "Check again",
+            streamline: "Optional for RTX 40/50: NVIDIA Streamline, NVIDIA's own way to Frame Generation. Its DLLs go into the streamline folder.",
+        },
+        UiLang::De => &DlssStrings {
+            missing_for_card: "Für deine RTX-Karte fehlen NVIDIA-Dateien",
+            not_included: "Legend liefert sie nicht mit. Ein Klick holt sie direkt von NVIDIA.",
+            install_now: "Jetzt installieren",
+            title: "NVIDIA DLSS installieren",
+            found: "Gefunden",
+            missing: "Fehlt",
+            not_needed: "Nicht nötig",
+            source: "Legend liefert keine NVIDIA-Dateien mit. Sie kommen direkt von NVIDIAs offizieller GitHub-Seite (github.com/NVIDIA/DLSS, {tag}). Jede wird geprüft, bevor sie in deinen Ordner dlss kommt.",
+            read_licence: "NVIDIAs Lizenz lesen",
+            accept: "Ich akzeptiere die NVIDIA RTX SDKs License",
+            download: "Von NVIDIA laden & installieren",
+            downloading: "Lade",
+            done: "Installiert und geprüft. Wirkt ab dem nächsten Spielstart.",
+            failed: "Nicht installiert. Versuch es noch einmal oder füge die Dateien von Hand ein.",
+            all_there: "Alle Dateien, die deine Karte nutzen kann, sind da.",
+            upscaler_is: "Als Upscaler ist noch eingestellt:",
+            use_dlss: "DLSS nutzen",
+            by_hand: "Oder von Hand",
+            steps: [
+                "Öffne NVIDIAs Seite und lade die fehlenden Dateien herunter.",
+                "Lege sie in den Ordner dlss.",
+                "Klicke auf „Erneut prüfen“.",
+            ],
+            open_repo: "NVIDIA-DLSS-Seite öffnen",
+            open_folder: "Ordner dlss\\ öffnen",
+            check_again: "Erneut prüfen",
+            streamline: "Optional für RTX 40/50: NVIDIA Streamline, NVIDIAs eigener Weg zur Frame Generation. Die DLLs gehören in den Ordner streamline.",
+        },
+        UiLang::Es => &DlssStrings {
+            missing_for_card: "Faltan archivos de NVIDIA para tu tarjeta RTX",
+            not_included: "Legend no los incluye. Un clic los trae directamente de NVIDIA.",
+            install_now: "Instalar ahora",
+            title: "Instalar NVIDIA DLSS",
+            found: "Encontrado",
+            missing: "Falta",
+            not_needed: "No hace falta",
+            source: "Legend no incluye archivos de NVIDIA. Vienen directamente de la página oficial de NVIDIA en GitHub (github.com/NVIDIA/DLSS, {tag}) y cada uno se comprueba antes de entrar en tu carpeta dlss.",
+            read_licence: "Leer la licencia de NVIDIA",
+            accept: "Acepto la NVIDIA RTX SDKs License",
+            download: "Descargar e instalar desde NVIDIA",
+            downloading: "Descargando",
+            done: "Instalado y comprobado. Actúa desde el próximo inicio del juego.",
+            failed: "No instalado. Inténtalo de nuevo o añade los archivos a mano.",
+            all_there: "Están todos los archivos que tu tarjeta puede usar.",
+            upscaler_is: "El escalador elegido sigue siendo",
+            use_dlss: "Usar DLSS",
+            by_hand: "O a mano",
+            steps: [
+                "Abre la página de NVIDIA y descarga los archivos que faltan.",
+                "Ponlos en la carpeta dlss.",
+                "Pulsa «Comprobar de nuevo».",
+            ],
+            open_repo: "Abrir la página de NVIDIA DLSS",
+            open_folder: "Abrir carpeta dlss\\",
+            check_again: "Comprobar de nuevo",
+            streamline: "Opcional para RTX 40/50: NVIDIA Streamline, la vía propia de NVIDIA para Frame Generation. Sus DLL van en la carpeta streamline.",
+        },
+        UiLang::Fr => &DlssStrings {
+            missing_for_card: "Des fichiers NVIDIA manquent pour votre carte RTX",
+            not_included: "Legend ne les fournit pas. Un clic les récupère directement chez NVIDIA.",
+            install_now: "Installer maintenant",
+            title: "Installer NVIDIA DLSS",
+            found: "Trouvé",
+            missing: "Manquant",
+            not_needed: "Inutile",
+            source: "Legend ne fournit aucun fichier NVIDIA. Ils viennent directement de la page GitHub officielle de NVIDIA (github.com/NVIDIA/DLSS, {tag}) et chacun est vérifié avant d'aller dans votre dossier dlss.",
+            read_licence: "Lire la licence de NVIDIA",
+            accept: "J'accepte la NVIDIA RTX SDKs License",
+            download: "Télécharger et installer depuis NVIDIA",
+            downloading: "Téléchargement",
+            done: "Installé et vérifié. Actif au prochain démarrage du jeu.",
+            failed: "Non installé. Réessayez ou ajoutez les fichiers à la main.",
+            all_there: "Tous les fichiers utilisables par votre carte sont là.",
+            upscaler_is: "L'upscaler choisi est toujours",
+            use_dlss: "Utiliser DLSS",
+            by_hand: "Ou à la main",
+            steps: [
+                "Ouvrez la page de NVIDIA et téléchargez les fichiers manquants.",
+                "Mettez-les dans le dossier dlss.",
+                "Cliquez sur « Vérifier à nouveau ».",
+            ],
+            open_repo: "Ouvrir la page NVIDIA DLSS",
+            open_folder: "Ouvrir le dossier dlss\\",
+            check_again: "Vérifier à nouveau",
+            streamline: "Facultatif pour RTX 40/50 : NVIDIA Streamline, la voie propre à NVIDIA pour la Frame Generation. Ses DLL vont dans le dossier streamline.",
+        },
+        UiLang::Pt => &DlssStrings {
+            missing_for_card: "Faltam arquivos da NVIDIA para a sua placa RTX",
+            not_included: "O Legend não os inclui. Um clique busca tudo direto da NVIDIA.",
+            install_now: "Instalar agora",
+            title: "Instalar NVIDIA DLSS",
+            found: "Encontrado",
+            missing: "Ausente",
+            not_needed: "Não precisa",
+            source: "O Legend não inclui arquivos da NVIDIA. Eles vêm direto da página oficial da NVIDIA no GitHub (github.com/NVIDIA/DLSS, {tag}), e cada um é verificado antes de ir para a sua pasta dlss.",
+            read_licence: "Ler a licença da NVIDIA",
+            accept: "Aceito a NVIDIA RTX SDKs License",
+            download: "Baixar e instalar da NVIDIA",
+            downloading: "Baixando",
+            done: "Instalado e verificado. Vale a partir do próximo início do jogo.",
+            failed: "Não instalado. Tente de novo ou adicione os arquivos à mão.",
+            all_there: "Todos os arquivos que sua placa pode usar estão aqui.",
+            upscaler_is: "O upscaler escolhido ainda é",
+            use_dlss: "Usar DLSS",
+            by_hand: "Ou à mão",
+            steps: [
+                "Abra a página da NVIDIA e baixe os arquivos que faltam.",
+                "Coloque-os na pasta dlss.",
+                "Clique em \"Verificar de novo\".",
+            ],
+            open_repo: "Abrir a página NVIDIA DLSS",
+            open_folder: "Abrir pasta dlss\\",
+            check_again: "Verificar de novo",
+            streamline: "Opcional para RTX 40/50: NVIDIA Streamline, o caminho próprio da NVIDIA para Frame Generation. As DLLs vão na pasta streamline.",
+        },
+        UiLang::Pl => &DlssStrings {
+            missing_for_card: "Brakuje plików NVIDIA dla Twojej karty RTX",
+            not_included: "Legend ich nie dołącza. Jedno kliknięcie pobierze je prosto od NVIDIA.",
+            install_now: "Zainstaluj teraz",
+            title: "Zainstaluj NVIDIA DLSS",
+            found: "Znaleziono",
+            missing: "Brak",
+            not_needed: "Niepotrzebny",
+            source: "Legend nie dołącza plików NVIDIA. Pochodzą prosto z oficjalnej strony NVIDIA na GitHubie (github.com/NVIDIA/DLSS, {tag}), a każdy jest sprawdzany, zanim trafi do folderu dlss.",
+            read_licence: "Przeczytaj licencję NVIDIA",
+            accept: "Akceptuję NVIDIA RTX SDKs License",
+            download: "Pobierz i zainstaluj od NVIDIA",
+            downloading: "Pobieranie",
+            done: "Zainstalowano i sprawdzono. Działa od następnego uruchomienia gry.",
+            failed: "Nie zainstalowano. Spróbuj ponownie albo dodaj pliki ręcznie.",
+            all_there: "Są wszystkie pliki, których może użyć Twoja karta.",
+            upscaler_is: "Nadal wybrany upscaler:",
+            use_dlss: "Użyj DLSS",
+            by_hand: "Albo ręcznie",
+            steps: [
+                "Otwórz stronę NVIDIA i pobierz brakujące pliki.",
+                "Włóż je do folderu dlss.",
+                "Kliknij „Sprawdź ponownie”.",
+            ],
+            open_repo: "Otwórz stronę NVIDIA DLSS",
+            open_folder: "Otwórz folder dlss\\",
+            check_again: "Sprawdź ponownie",
+            streamline: "Opcjonalnie dla RTX 40/50: NVIDIA Streamline, własna droga NVIDIA do Frame Generation. Jego pliki DLL trafiają do folderu streamline.",
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1574,6 +1783,31 @@ mod tests {
                 let en = rr_strings(UiLang::En);
                 assert!(r.tip != en.tip && r.ready != en.ready && r.file_missing != en.file_missing, "{lang:?}");
             }
+        }
+    }
+
+    #[test]
+    fn all_languages_have_the_dlss_install_copy() {
+        let all = |t: &DlssStrings| {
+            let mut all = vec![
+                t.missing_for_card, t.not_included, t.install_now, t.title, t.found, t.missing, t.not_needed, t.source,
+                t.read_licence, t.accept, t.download, t.downloading, t.done, t.failed, t.all_there, t.upscaler_is,
+                t.use_dlss, t.by_hand, t.open_repo, t.open_folder, t.check_again, t.streamline,
+            ];
+            all.extend(t.steps);
+            all
+        };
+        let en = all(dlss_strings(UiLang::En));
+        for lang in UiLang::ALL {
+            let t = dlss_strings(lang);
+            for (text, english) in all(t).into_iter().zip(&en) {
+                assert!(!text.is_empty() && (lang == UiLang::En || text != *english), "{lang:?}: {text:?}");
+            }
+            // The licence by its own name, the source, the folder and the buttons the steps speak of.
+            assert!(t.accept.contains("NVIDIA RTX SDKs License"), "{lang:?}");
+            assert!(t.source.contains("github.com/NVIDIA/DLSS, {tag}") && t.source.contains("dlss"), "{lang:?}");
+            assert!(t.steps[1].contains(" dlss") && t.steps[2].contains(t.check_again), "{lang:?}");
+            assert!(t.open_folder.contains("dlss\\") && t.streamline.contains("RTX 40/50"), "{lang:?}");
         }
     }
 
