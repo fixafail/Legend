@@ -1000,11 +1000,19 @@ mod alias_pool_tests {
 
     /// [`patch_all`] on `image`; the writes in `fails` (where, the byte to be written) fail.
     fn run(image: &RefCell<Vec<(usize, Vec<u8>)>>, sites: &[Site], fails: &[(usize, u8)]) -> Result<(), NotPatched> {
+        run_where(image, sites, |rva, new| fails.contains(&(rva, new[0])))
+    }
+
+    fn run_where(
+        image: &RefCell<Vec<(usize, Vec<u8>)>>,
+        sites: &[Site],
+        fails: impl Fn(usize, &[u8]) -> bool,
+    ) -> Result<(), NotPatched> {
         patch_all(
             sites,
             |s| image.borrow().iter().find(|(rva, _)| *rva == s.rva).unwrap().1.clone(),
             |rva, old, new| {
-                if fails.contains(&(rva, new[0])) {
+                if fails(rva, new) {
                     return Err("protected".to_owned());
                 }
                 let mut image = image.borrow_mut();
@@ -1037,6 +1045,33 @@ mod alias_pool_tests {
             let Err(NotPatched::AsItWas(e)) = run(&part, &sites, &[(s.rva, 2)]) else { panic!("{i}") };
             assert!(e.contains(&format!("title+{:#x}", s.rva)) && e.contains(&format!("the {i} before it put back")), "{e}");
             assert_eq!(code(&part), [1, 1, 1]);
+        }
+    }
+
+    /// The same on the build's own sites: a write that fails at each of the six, and each of those
+    /// before it that then cannot go back.
+    #[test]
+    fn each_of_the_builds_sites_can_fail_and_fail_to_go_back() {
+        let sites = alias_sites(capacities(), BASE, BASE + 0x1000_0000, ALIAS_PAGES_UHD).unwrap();
+        assert_eq!(sites.len(), 6);
+        let code = |changed: Option<usize>| -> Vec<(usize, Vec<u8>)> {
+            let at = |(i, s): (usize, &Site)| (s.rva, if changed == Some(i) { s.new.clone() } else { s.old.clone() });
+            sites.iter().enumerate().map(at).collect()
+        };
+        for (i, bad) in sites.iter().enumerate() {
+            let part = image(&sites);
+            let done = run_where(&part, &sites, |rva, new| rva == bad.rva && new == bad.new);
+            assert!(matches!(done, Err(NotPatched::AsItWas(_))), "{i}: {done:?}");
+            assert_eq!(*part.borrow(), code(None));
+            for (j, stuck) in sites[..i].iter().enumerate() {
+                let part = image(&sites);
+                let done = run_where(&part, &sites, |rva, new| {
+                    rva == bad.rva && new == bad.new || rva == stuck.rva && new == stuck.old
+                });
+                let Err(NotPatched::HalfChanged(e)) = done else { panic!("{i} {j}: {done:?}") };
+                assert!(e.contains(&format!("NOT put back: title+{:#x} [", stuck.rva)), "{e}");
+                assert_eq!(*part.borrow(), code(Some(j)));
+            }
         }
     }
 
