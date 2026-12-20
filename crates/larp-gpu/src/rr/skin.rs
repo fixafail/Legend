@@ -230,6 +230,23 @@ struct Ring {
 
 static RING_GUIDES: Mutex<Option<Ring>> = Mutex::new(None);
 
+/// The render size the last upscaling asked a guide of ([`packed`]), 0 until
+/// there was one.
+static ASKED: AtomicU64 = AtomicU64::new(0);
+
+fn packed(size: [u32; 2]) -> u64 {
+    u64::from(size[0]) << 32 | u64::from(size[1])
+}
+
+/// Whether a run into a colour of `size` can give a guide, with `asked` the
+/// size upscalings ask for. The title lights skin in other views too (a
+/// portrait of 1024x1024, in some interiors a second view of 1728x960 in
+/// every frame beside the main one of 1712x960): no upscaling takes those,
+/// and they would have the ring made anew twice a frame.
+fn useful(asked: u64, size: [u32; 2]) -> bool {
+    asked == 0 || asked == packed(size)
+}
+
 /// The next guide of the ring at `size` (made anew at another size; the old
 /// ones go once the lists that named them have run). Its note goes: it is
 /// a new run's now.
@@ -339,7 +356,8 @@ fn record(list: &HostList, run: &Run, after: bool) -> Result<(), String> {
 
 /// Before the first draw of a run into the title's colour `target`, which
 /// the draw's targets have in the target layout: its brightness stored, the
-/// list's state then the pass's. `None` where it could not be (said once).
+/// list's state then the pass's. `None` where no upscaling takes a guide of
+/// its size ([`useful`]), or where it could not be (said once).
 pub(crate) fn before(list: &HostList, target: usize) -> Option<Run> {
     let begun = (|| {
         let device = &crate::host::host().ok_or("no host device")?.device;
@@ -355,6 +373,9 @@ pub(crate) fn before(list: &HostList, target: usize) -> Option<Run> {
             ));
         }
         let size = [desc.Width as u32, desc.Height];
+        if !useful(ASKED.load(Relaxed), size) {
+            return Ok(None);
+        }
         let guide = next_guide(device, size)?;
         let heap = heap(device)?;
         // SAFETY: views of live textures into a heap no list holds.
@@ -384,11 +405,11 @@ pub(crate) fn before(list: &HostList, target: usize) -> Option<Run> {
         RUNS.fetch_add(1, Relaxed);
         let run = Run { target, colour, guide, heap, size, frame: super::frame(), generation: super::generation() };
         record(list, &run, false)?;
-        Ok::<_, String>(run)
+        Ok::<_, String>(Some(run))
     })();
     static SAID: AtomicBool = AtomicBool::new(false);
     match begun {
-        Ok(run) => Some(run),
+        Ok(run) => run,
         Err(why) => {
             if first(&SAID) {
                 tracing::warn!("Ray Reconstruction: no skin guide: {why} (said once)");
@@ -469,6 +490,7 @@ fn pick(notes: &[Note], render: [u32; 2], frame: u64, generation: u64) -> Option
 /// `generation`, recorded into `list`: kept by the list, in the state NGX
 /// reads it in.
 pub(crate) fn take(list: &HostList, render: [u32; 2], frame: u64, generation: u64) -> Option<ID3D12Resource> {
+    ASKED.store(packed(render), Relaxed);
     let guide = {
         let finished = lock(&FINISHED);
         let notes: Vec<Note> = finished.iter().map(|f| f.at).collect();
@@ -487,6 +509,7 @@ pub(crate) fn take(list: &HostList, render: [u32; 2], frame: u64, generation: u6
 pub(crate) fn forget() {
     lock(&FINISHED).clear();
     *lock(&RING_GUIDES) = None;
+    ASKED.store(0, Relaxed);
 }
 
 #[cfg(test)]
@@ -507,6 +530,17 @@ mod tests {
         assert_eq!(pick(&[notes[0], notes[3]], render, 10, 1), Some(1));
         assert_eq!(pick(&notes, [856, 480], 10, 1), Some(2));
         assert_eq!(pick(&notes, [640, 360], 10, 1), None);
+    }
+
+    #[test]
+    fn only_the_upscalings_size_makes_a_guide_once_one_asked() {
+        let asked = packed([1712, 960]);
+        assert!(useful(asked, [1712, 960]));
+        assert!(!useful(asked, [1728, 960]));
+        assert!(!useful(asked, [1024, 1024]));
+        assert!(!useful(asked, [960, 1712]));
+        // Until an upscaling asked, every size may be the one.
+        assert!(useful(0, [1712, 960]) && useful(0, [1024, 1024]));
     }
 
     #[test]
