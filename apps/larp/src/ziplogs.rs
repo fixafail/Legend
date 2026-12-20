@@ -1125,7 +1125,7 @@ mod contents_tests {
         let root = scratch("logs");
         let logs = root.join("logs");
         std::fs::create_dir_all(&logs).unwrap();
-        for name in ["play.log", "stacks.TXT", "larp-logs-1.zip", "frame.png"] {
+        for name in ["play.log", "play.prev.log", "stacks.TXT", "larp-logs-1.zip", "frame.png"] {
             std::fs::write(logs.join(name), name).unwrap();
         }
         let mut entries = Vec::new();
@@ -1133,7 +1133,7 @@ mod contents_tests {
         std::fs::remove_dir_all(&root).unwrap();
         let mut names: Vec<_> = entries.into_iter().map(|(name, _)| name).collect();
         names.sort();
-        assert_eq!(names, ["logs/play.log", "logs/stacks.TXT"]);
+        assert_eq!(names, ["logs/play.log", "logs/play.prev.log", "logs/stacks.TXT"]);
     }
 
     /// The folder in use comes first, and one named twice is looked in once.

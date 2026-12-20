@@ -160,6 +160,7 @@ impl LaunchPlan {
         fs::create_dir_all(&self.logs_dir)
             .with_context(|| format!("creating logs dir {}", self.logs_dir.display()))?;
         let prewarm_log = self.logs_dir.join("prewarm.log");
+        rotate_log(&prewarm_log);
         let err_file = File::create(&prewarm_log)
             .with_context(|| format!("creating {}", prewarm_log.display()))?;
 
@@ -193,6 +194,7 @@ impl LaunchPlan {
         fs::create_dir_all(&self.logs_dir)
             .with_context(|| format!("creating logs dir {}", self.logs_dir.display()))?;
         let log_path = self.logs_dir.join("play.log");
+        rotate_log(&log_path);
         let log_stdout = File::create(&log_path)
             .with_context(|| format!("creating {}", log_path.display()))?;
         let log_stderr = log_stdout
@@ -220,6 +222,19 @@ impl LaunchPlan {
             .spawn()
             .with_context(|| format!("starting {}", self.runtime_exe.display()))?;
         Ok((child, log_path))
+    }
+}
+
+/// Keeps the log of the run before this one as `<stem>.prev.log` (in place of an older one), so
+/// that starting again after a crash does not take its log away. An empty log is not kept: it would
+/// only push out one that says something. If it cannot be kept, the game starts all the same.
+fn rotate_log(path: &Path) {
+    if !fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return;
+    }
+    let previous = path.with_extension("prev.log");
+    if fs::rename(path, &previous).is_err() {
+        let _ = fs::copy(path, &previous);
     }
 }
 
@@ -615,6 +630,34 @@ pub fn validate_game_exe_readonly(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::config::{CardBudget, ConsoleProfile};
+
+    #[test]
+    fn the_log_of_the_run_before_is_kept() {
+        let dir = std::env::temp_dir().join(format!("legend-rotate-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (log, previous) = (dir.join("play.log"), dir.join("play.prev.log"));
+        let start = |text: &str| {
+            rotate_log(&log);
+            fs::write(&log, text).unwrap();
+        };
+        start("first run: crashed");
+        assert!(!previous.exists(), "nothing before the first run");
+        start("second run");
+        assert_eq!(fs::read_to_string(&previous).unwrap(), "first run: crashed");
+        assert_eq!(fs::read_to_string(&log).unwrap(), "second run");
+        // One generation: the second run's takes the first's place.
+        start("");
+        assert_eq!(fs::read_to_string(&previous).unwrap(), "second run");
+        // A run that wrote nothing pushes nothing out.
+        start("fourth run");
+        assert_eq!(fs::read_to_string(&previous).unwrap(), "second run");
+        // A log that cannot be kept does not stop the start.
+        fs::remove_file(&previous).unwrap();
+        fs::create_dir(&previous).unwrap();
+        start("fifth run");
+        assert_eq!(fs::read_to_string(&log).unwrap(), "fifth run");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     // Exercise current_exe(), the picker and the real launch plan without changing
     // process-wide environment variables or touching a user's cache.
