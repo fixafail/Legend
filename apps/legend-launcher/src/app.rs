@@ -40,7 +40,7 @@ use crate::launcher::{
 use crate::optiscaler::{
     NrBlock, OptiScan, OptiState, OptiVariant, detect_nvidia_driver, driver_label,
     park_foreign_d3d12core, recommended_links, scan as scan_optiscaler,
-    set_enabled as set_optiscaler_enabled, set_nr_enabled,
+    set_enabled as set_optiscaler_enabled, set_nr_enabled, turn_off as turn_optiscaler_off,
 };
 use crate::ray_reconstruction::{self, RrState};
 use crate::settings_ini::{
@@ -2335,6 +2335,11 @@ impl LegendApp {
                     .on_hover_text(o.conf_d3d12);
                 });
             }
+            if self.opti.several_active() {
+                let several = format!("{}: {}", o.conf_several, self.opti.active_proxies.join(", "));
+                ui.add(egui::Label::new(egui::RichText::new(&several).size(11.0).color(LED_WARN)).truncate())
+                    .on_hover_text(format!("{several}\n\n{}", o.conf_several_tip));
+            }
             if !self.opti.misplaced.is_empty() {
                 let where_ = self
                     .opti
@@ -2356,7 +2361,7 @@ impl LegendApp {
             }
 
             // GPU-matched download links (third-party mods clearly marked).
-            let links = recommended_links(&self.hw, self.opti.present());
+            let links = recommended_links(&self.hw, &self.opti);
             if !links.is_empty() {
                 ui.add_space(4.0);
                 ui.label(
@@ -2410,9 +2415,14 @@ impl LegendApp {
         if let Some(enable) = toggle
             && let Some(proxy) = self.opti.proxy.clone()
         {
-            match set_optiscaler_enabled(&root, &proxy, enable, game_dir.as_deref()) {
+            let (done, names) = if enable {
+                (set_optiscaler_enabled(&root, &proxy, true, game_dir.as_deref()), proxy)
+            } else {
+                (turn_optiscaler_off(&root, &self.opti, game_dir.as_deref()), self.opti.active_proxies.join(", "))
+            };
+            match done {
                 Ok(()) => self.set_status(
-                    format!("OptiScaler {} ({proxy}).", if enable { "on" } else { "off" }),
+                    format!("OptiScaler {} ({names}).", if enable { "on" } else { "off" }),
                     false,
                 ),
                 Err(e) => self.set_status(format!("OptiScaler: {e:#}"), true),
@@ -4043,6 +4053,7 @@ mod layout_tests {
                                     state: OptiState::Active,
                                     variant: OptiVariant::NeuralRendering,
                                     proxy: Some("dxgi.dll".to_owned()),
+                                    active_proxies: crate::optiscaler::PROXY_NAMES.iter().map(|p| (*p).to_owned()).collect(),
                                     ini: Some(PathBuf::from(r"C:\Legend\OptiScaler.ini")),
                                     optifg_on: true,
                                     nr_supported: true,

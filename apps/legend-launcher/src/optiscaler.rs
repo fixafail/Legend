@@ -68,8 +68,11 @@ pub enum OptiVariant {
 pub struct OptiScan {
     pub state: OptiState,
     pub variant: OptiVariant,
-    /// Proxy DLL name (`dxgi.dll`, ...) of an active or parked install.
+    /// Proxy DLL name (`dxgi.dll`, ...) of an active or parked install (the first in
+    /// [`PROXY_NAMES`]' order if there are several).
     pub proxy: Option<String>,
+    /// Every active proxy DLL. More than one is a conflict: Windows loads them all.
+    pub active_proxies: Vec<String>,
     pub ini: Option<PathBuf>,
     /// OptiScaler's own frame generation is switched on in `OptiScaler.ini`.
     pub optifg_on: bool,
@@ -103,15 +106,21 @@ impl OptiScan {
         usize::from(self.foreign_d3d12core.is_some())
             + usize::from(!self.misplaced.is_empty())
             + usize::from(self.nr_runtime_misplaced.is_some())
+            + usize::from(self.several_active())
     }
 
-    /// Why the Neural Rendering switch cannot be turned on, if it cannot.
+    pub fn several_active(&self) -> bool {
+        self.active_proxies.len() > 1
+    }
+
+    /// Why the Neural Rendering switch cannot be turned on, if it cannot. The card comes first:
+    /// without an RTX card another OptiScaler build would not help.
     pub fn nr_block(&self, hw: &HardwareProbe) -> Option<NrBlock> {
+        if !is_rtx(hw) {
+            return Some(NrBlock::NotNvidia);
+        }
         if self.ini.is_none() || !self.nr_supported {
             return Some(NrBlock::NeedsFork);
-        }
-        if hw.gpu_vendor != GpuVendor::Nvidia {
-            return Some(NrBlock::NotNvidia);
         }
         if let Some(driver) = self.nvidia_driver
             && driver < NR_MIN_DRIVER
@@ -128,9 +137,14 @@ impl OptiScan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NrBlock {
     NeedsFork,
+    /// Not an NVIDIA RTX card.
     NotNvidia,
     DriverTooOld(u32),
     NoRuntime,
+}
+
+fn is_rtx(hw: &HardwareProbe) -> bool {
+    hw.gpu_vendor == GpuVendor::Nvidia && classify_nvidia_arch(&hw.gpu_name) != NvidiaArch::Other
 }
 
 /// `59649` -> `"596.49"`.
@@ -145,18 +159,20 @@ pub fn scan(root: &Path, game_dir: Option<&Path>, nvidia_driver: Option<u32>) ->
         ..OptiScan::default()
     };
 
-    for name in PROXY_NAMES {
-        let live = root.join(name);
-        let parked = root.join(format!("{name}{PARKED_SUFFIX}"));
-        if has_signature(&live) {
-            out.state = OptiState::Active;
-            out.proxy = Some((*name).to_owned());
-            break;
-        }
-        if has_signature(&parked) {
-            out.state = OptiState::Parked;
-            out.proxy = Some((*name).to_owned());
-        }
+    let named = |suffix: &str| {
+        let suffix = suffix.to_owned();
+        PROXY_NAMES
+            .iter()
+            .filter(move |name| has_signature(&root.join(format!("{name}{suffix}"))))
+            .map(|name| (*name).to_owned())
+    };
+    out.active_proxies = named("").collect();
+    if let Some(active) = out.active_proxies.first() {
+        out.state = OptiState::Active;
+        out.proxy = Some(active.clone());
+    } else if let Some(parked) = named(PARKED_SUFFIX).next() {
+        out.state = OptiState::Parked;
+        out.proxy = Some(parked);
     }
 
     let ini = root.join(INI_NAME);
@@ -310,6 +326,13 @@ pub fn set_enabled(root: &Path, proxy: &str, enable: bool, game_dir: Option<&Pat
     })
 }
 
+/// Turns OptiScaler off whatever it is installed as: every active proxy DLL is parked. Turning
+/// it on again ([`set_enabled`] with [`OptiScan::proxy`]) brings one back, which also ends a
+/// conflict of several.
+pub fn turn_off(root: &Path, scan: &OptiScan, game_dir: Option<&Path>) -> Result<()> {
+    scan.active_proxies.iter().try_for_each(|proxy| set_enabled(root, proxy, false, game_dir))
+}
+
 /// Moves a foreign `D3D12Core.dll` from beside `Legend-FAC.exe` into
 /// `_legend-parked\` so it cannot replace Legend's Agility SDK. Returns the new path.
 pub fn park_foreign_d3d12core(root: &Path, game_dir: Option<&Path>) -> Result<PathBuf> {
@@ -457,8 +480,9 @@ pub const LINK_NUKEM: ModLink = ModLink {
 };
 
 /// Links matched to the detected GPU. NVIDIA DLSS / Streamline only appear
-/// while they are missing; OptiScaler links only while OptiScaler is absent.
-pub fn recommended_links(hw: &HardwareProbe, opti_present: bool) -> Vec<ModLink> {
+/// while they are missing; OptiScaler links only while OptiScaler is absent,
+/// but for the build its Neural Rendering switch asks for.
+pub fn recommended_links(hw: &HardwareProbe, opti: &OptiScan) -> Vec<ModLink> {
     let mut out = Vec::new();
     let nvidia = hw.gpu_vendor == GpuVendor::Nvidia;
     let arch = if nvidia {
@@ -466,8 +490,7 @@ pub fn recommended_links(hw: &HardwareProbe, opti_present: bool) -> Vec<ModLink>
     } else {
         NvidiaArch::Other
     };
-    let rtx = nvidia && arch != NvidiaArch::Other;
-    if rtx && !hw.dlss_present {
+    if is_rtx(hw) && !hw.dlss_present {
         out.push(LINK_DLSS);
     }
     if nvidia
@@ -476,12 +499,15 @@ pub fn recommended_links(hw: &HardwareProbe, opti_present: bool) -> Vec<ModLink>
     {
         out.push(LINK_STREAMLINE);
     }
-    if opti_present {
+    if opti.present() {
+        if opti.nr_block(hw) == Some(NrBlock::NeedsFork) {
+            out.push(LINK_DLSS_UNLOCKED);
+        }
         return out;
     }
     out.push(LINK_OPTISCALER);
     match (hw.gpu_vendor, arch) {
-        (GpuVendor::Nvidia, NvidiaArch::Ada) => out.push(LINK_DLSS_UNLOCKED),
+        (GpuVendor::Nvidia, NvidiaArch::Blackwell | NvidiaArch::Ada) => out.push(LINK_DLSS_UNLOCKED),
         (GpuVendor::Nvidia, NvidiaArch::AmpereTuring) => {
             out.push(LINK_DLSS_UNLOCKED);
             out.push(LINK_NUKEM);
@@ -629,7 +655,7 @@ mod tests {
         assert_eq!(scan1.misplaced.len(), 2);
         assert!(scan1.nr_runtime_misplaced.is_some() && !scan1.nr_runtime_present);
         assert_eq!(scan1.conflict_count(), 3);
-        let nvidia = HardwareProbe { gpu_vendor: GpuVendor::Nvidia, ..HardwareProbe::default() };
+        let nvidia = card("NVIDIA GeForce RTX 4080", GpuVendor::Nvidia);
         assert_eq!(scan1.nr_block(&nvidia), Some(NrBlock::DriverTooOld(59_649)));
 
         set_enabled(&root, "dxgi.dll", false, Some(&game)).unwrap();
@@ -652,33 +678,92 @@ mod tests {
         let _ = fs::remove_dir_all(&game);
     }
 
+    fn card(name: &str, vendor: GpuVendor) -> HardwareProbe {
+        HardwareProbe { gpu_name: name.to_owned(), gpu_vendor: vendor, ..HardwareProbe::default() }
+    }
+
+    /// Two proxy DLLs at once are both loaded: found, named and counted, and "off" parks both.
+    #[test]
+    fn every_active_proxy_is_found_and_turned_off() {
+        let root = temp_root("several");
+        let found = |scan: &OptiScan| (scan.state, scan.proxy.clone(), scan.active_proxies.len(), scan.conflict_count());
+        let name = |n: &str| Some(n.to_owned());
+        assert_eq!(found(&scan(&root, None, None)), (OptiState::Absent, None, 0, 0));
+
+        fake_proxy(&root.join("version.dll"));
+        assert_eq!(found(&scan(&root, None, None)), (OptiState::Active, name("version.dll"), 1, 0));
+
+        fake_proxy(&root.join("dxgi.dll"));
+        fs::write(root.join("winmm.dll"), b"another mod").unwrap();
+        let both = scan(&root, None, None);
+        assert_eq!(both.active_proxies, ["dxgi.dll", "version.dll"]);
+        assert_eq!(found(&both), (OptiState::Active, name("dxgi.dll"), 2, 1));
+        assert!(both.several_active());
+
+        turn_off(&root, &both, None).unwrap();
+        let off = scan(&root, None, None);
+        assert_eq!(found(&off), (OptiState::Parked, name("dxgi.dll"), 0, 0));
+        assert!(root.join("version.dll.legend-off").is_file() && root.join("winmm.dll").is_file());
+
+        set_enabled(&root, off.proxy.as_deref().unwrap(), true, None).unwrap();
+        assert_eq!(found(&scan(&root, None, None)), (OptiState::Active, name("dxgi.dll"), 1, 0));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Every class of card without OptiScaler, with the official build and with the one for
+    /// Neural Rendering, and with 0, 1 or 2 active proxies: which links, and what blocks the
+    /// Neural Rendering switch.
     #[test]
     fn links_match_the_gpu_and_mark_third_party_mods() {
-        let gpu = |name: &str, vendor| HardwareProbe { gpu_name: name.to_owned(), gpu_vendor: vendor, ..HardwareProbe::default() };
         let names = |links: Vec<ModLink>| links.iter().map(|l| l.name).collect::<Vec<_>>();
+        const DLSS: &str = "NVIDIA DLSS";
+        const SL: &str = "NVIDIA Streamline";
+        const OPTI: &str = "OptiScaler";
+        const FORK: &str = "dlss-unlocked";
+        const NUKEM: &str = "dlssg-to-fsr3";
+        let (nv, amd, intel) = (GpuVendor::Nvidia, GpuVendor::Amd, GpuVendor::Intel);
+        // (card, NVIDIA's files that are missing, OptiScaler's links while it is absent, RTX)
+        let cards: [(&str, GpuVendor, &[&str], &[&str], bool); 6] = [
+            ("NVIDIA GeForce RTX 5080", nv, &[DLSS, SL], &[OPTI, FORK], true),
+            ("NVIDIA GeForce RTX 4080", nv, &[DLSS, SL], &[OPTI, FORK], true),
+            ("NVIDIA GeForce RTX 3060 Ti", nv, &[DLSS], &[OPTI, FORK, NUKEM], true),
+            ("NVIDIA GeForce GTX 1660", nv, &[], &[OPTI], false),
+            ("AMD Radeon RX 7600", amd, &[], &[OPTI, FORK], false),
+            ("Intel(R) Arc(TM) B580 Graphics", intel, &[], &[OPTI, FORK], false),
+        ];
+        for (gpu, vendor, missing, offered, rtx) in cards {
+            let hw = card(gpu, vendor);
+            let absent = OptiScan::default();
+            assert_eq!(names(recommended_links(&hw, &absent)), [missing, offered].concat(), "{gpu}");
 
-        assert_eq!(
-            names(recommended_links(&gpu("NVIDIA GeForce RTX 5080", GpuVendor::Nvidia), false)),
-            ["NVIDIA DLSS", "NVIDIA Streamline", "OptiScaler"]
-        );
-        assert_eq!(
-            names(recommended_links(&gpu("NVIDIA GeForce RTX 4080", GpuVendor::Nvidia), false)),
-            ["NVIDIA DLSS", "NVIDIA Streamline", "OptiScaler", "dlss-unlocked"]
-        );
-        assert_eq!(
-            names(recommended_links(&gpu("NVIDIA GeForce RTX 3060 Ti", GpuVendor::Nvidia), false)),
-            ["NVIDIA DLSS", "OptiScaler", "dlss-unlocked", "dlssg-to-fsr3"]
-        );
-        assert_eq!(names(recommended_links(&gpu("AMD Radeon RX 7600", GpuVendor::Amd), false)), ["OptiScaler", "dlss-unlocked"]);
-        assert_eq!(names(recommended_links(&gpu("NVIDIA GeForce GTX 1660", GpuVendor::Nvidia), false)), ["OptiScaler"]);
+            for active in 0..=2usize {
+                let proxies: Vec<String> = PROXY_NAMES[..active].iter().map(|p| (*p).to_owned()).collect();
+                let official = OptiScan {
+                    state: if active == 0 { OptiState::Parked } else { OptiState::Active },
+                    proxy: Some("dxgi.dll".to_owned()),
+                    active_proxies: proxies,
+                    ini: Some(PathBuf::from(INI_NAME)),
+                    nr_runtime_present: true,
+                    ..OptiScan::default()
+                };
+                assert_eq!(official.conflict_count(), usize::from(active == 2));
+                let block = if rtx { NrBlock::NeedsFork } else { NrBlock::NotNvidia };
+                assert_eq!(official.nr_block(&hw), Some(block), "{gpu}, {active} active");
+                let fork: &[&str] = if rtx { &[FORK] } else { &[] };
+                assert_eq!(names(recommended_links(&hw, &official)), [missing, fork].concat(), "{gpu}, {active} active");
 
-        let full = HardwareProbe { dlss_present: true, dlss_fg_present: true, streamline_present: true, ..gpu("NVIDIA GeForce RTX 4080", GpuVendor::Nvidia) };
-        assert!(recommended_links(&full, true).is_empty());
+                let with_nr = OptiScan { nr_supported: true, ..official };
+                assert_eq!(with_nr.nr_block(&hw), (!rtx).then_some(NrBlock::NotNvidia), "{gpu}, {active} active");
+                assert_eq!(names(recommended_links(&hw, &with_nr)), missing, "{gpu}, {active} active");
+            }
+        }
+
+        let full = HardwareProbe { dlss_present: true, dlss_fg_present: true, streamline_present: true, ..card("NVIDIA GeForce RTX 4080", nv) };
         let third: Vec<bool> = [LINK_DLSS_UNLOCKED, LINK_NUKEM, LINK_OPTISCALER, LINK_DLSS]
             .iter()
             .map(|l| l.third_party)
             .collect();
         assert_eq!(third, [true, true, false, false]);
-        assert!(recommended_links(&full, false).iter().all(|l| l.url.starts_with("https://github.com/")));
+        assert!(recommended_links(&full, &OptiScan::default()).iter().all(|l| l.url.starts_with("https://github.com/")));
     }
 }
