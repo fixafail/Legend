@@ -460,12 +460,19 @@ impl LauncherConfig {
     }
 
     pub fn check_cache_path(&self, path: &Path) -> Result<()> {
-        self.outside_title(path, "cache")
+        self.clear_of_title(path, "cache", Some(&self.resolved_runtime_root()))
     }
 
-    /// Checks that Legend may write into `path`, its `what` folder: not inside the title's, also
-    /// not by way of a link, and not where that cannot be told.
+    /// Checks that Legend may make `path`, its `what` folder, and write there: not inside the
+    /// title's, also not by way of a link or from a Legend that is in there itself, and not where
+    /// that cannot be told.
     pub fn outside_title(&self, path: &Path, what: &str) -> Result<()> {
+        self.clear_of_title(path, what, None)
+    }
+
+    /// [`Self::outside_title`]; a Legend in `port` may have its folder below itself, also where it
+    /// was put into a folder inside the title's.
+    fn clear_of_title(&self, path: &Path, what: &str, port: Option<&Path>) -> Result<()> {
         // Canonicalize the nearest existing ancestor even on a cold cache.
         // Never allow a missing component to conceal an unresolved parent jump.
         anyhow::ensure!(
@@ -481,7 +488,7 @@ impl LauncherConfig {
         anyhow::ensure!(resolved.is_dir(), "The {what} path must be a directory");
         let key = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
         let candidate = key(&resolved.join(path.strip_prefix(existing)?));
-        let port = key(&self.resolved_runtime_root().canonicalize()?);
+        let port = port.map(|p| p.canonicalize()).transpose()?.map(|p| key(&p));
         // Only a distinct installed port can own a folder inside a title tree.
         // Compare resolved paths so a junction out to the assets cannot inherit the exception.
         let allowed = |root: &Path| {
@@ -489,8 +496,8 @@ impl LauncherConfig {
             if game.starts_with(&candidate) {
                 return false;
             }
-            let own_port = port != game && port.starts_with(&game) && candidate.starts_with(&port);
-            !candidate.starts_with(&game) || own_port
+            let own_port = |port: &PathBuf| *port != game && port.starts_with(&game) && candidate.starts_with(port);
+            !candidate.starts_with(&game) || port.as_ref().is_some_and(own_port)
         };
         for root in resolved.ancestors().filter(|p| contains_title(p)) {
             anyhow::ensure!(allowed(root), "Choose a {what} folder outside the game assets");
@@ -527,41 +534,42 @@ impl LauncherConfig {
         self.automatic_storage("cache")
     }
 
-    /// Resolves effective DLSS model directory.
+    /// Resolves effective DLSS model directory. As a full path: the game runs in Legend's folder, the
+    /// launcher wherever it was started.
     pub fn resolved_dlss_dir(&self) -> Option<PathBuf> {
+        let root = self.resolved_runtime_root();
         let trimmed = self.dlss_path.trim();
         if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
+            return Some(root.join(trimmed));
         }
         if let Some(env) = env_path("LARP_DLSS_PATH") {
-            return Some(env);
+            return Some(root.join(env));
         }
-        self.dlss_dir_at(&self.resolved_runtime_root(), &local_storage("dlss"))
+        self.dlss_dir_at(&root, &local_storage("dlss"))
     }
 
     /// The DLSS folder there is for a Legend in `root`; `own` is the one in the user's profile, for
-    /// a Legend in the title's own folder, where it creates none. One there counts if the player put
-    /// a library in: Legend could never fill an empty one.
+    /// a Legend anywhere in the title's folder, where it creates none. One there counts if the player
+    /// put a library in: Legend could never fill an empty one.
     fn dlss_dir_at(&self, root: &Path, own: &Path) -> Option<PathBuf> {
-        let direct = self.direct_install(root);
         let filled = |dir: &Path| crate::dlss_install::ALL.iter().any(|library| dir.join(library.name).is_file());
         let mut beside = [root.join("dlss"), root.join("bin").join("dlss")].into_iter();
         beside
-            .find(|dir| dir.is_dir() && (!direct || filled(dir)))
-            .or_else(|| (direct && own.is_dir()).then(|| own.to_owned()))
+            .find(|dir| dir.is_dir() && (filled(dir) || self.outside_title(dir, "dlss").is_ok()))
+            .or_else(|| Some(self.new_dlss_dir(root, own)).filter(|dir| dir == own && dir.is_dir()))
     }
 
     /// The full path of the folder the game looks in for NVIDIA's DLSS libraries, or will once it
     /// is made. [`Self::outside_title`] says whether Legend may write there.
     pub fn dlss_target(&self) -> PathBuf {
-        let root = self.resolved_runtime_root();
-        let found = self.resolved_dlss_dir();
-        root.join(found.unwrap_or_else(|| self.new_dlss_dir(&root, local_storage("dlss"))))
+        self.resolved_dlss_dir()
+            .unwrap_or_else(|| self.new_dlss_dir(&self.resolved_runtime_root(), &local_storage("dlss")))
     }
 
-    /// Where the DLSS folder of a Legend in `root` is made, if there is none.
-    fn new_dlss_dir(&self, root: &Path, own: PathBuf) -> PathBuf {
-        if self.direct_install(root) { own } else { root.join("dlss") }
+    /// Where the DLSS folder of a Legend in `root` is made, if there is none: there, or in `own`
+    /// where Legend may not write there.
+    fn new_dlss_dir(&self, root: &Path, own: &Path) -> PathBuf {
+        Some(root.join("dlss")).filter(|dir| self.outside_title(dir, "dlss").is_ok()).unwrap_or_else(|| own.to_owned())
     }
 
     /// Resolves a complete NVIDIA Streamline SDK directory containing
@@ -759,13 +767,7 @@ fn is_dir_writable(dir: &Path) -> bool {
     if !dir.is_dir() || contains_title(dir) {
         return false;
     }
-    let probe = dir.join(format!(".legend-write-probe-{}", std::process::id()));
-    if fs::write(&probe, b"").is_ok() {
-        let _ = fs::remove_file(&probe);
-        true
-    } else {
-        false
-    }
+    crate::updater::probe_dir_writable(dir).is_ok()
 }
 
 #[cfg(test)]
@@ -826,21 +828,34 @@ mod tests {
         // A Legend of its own folder: there, beside it or in bin.
         let port = base.join("Legend");
         fs::create_dir_all(&port).unwrap();
-        assert_eq!(cfg.new_dlss_dir(&port, own.clone()), port.join("dlss"));
+        assert_eq!(cfg.new_dlss_dir(&port, &own), port.join("dlss"));
         assert_eq!(cfg.dlss_dir_at(&port, &own), None);
-        // A Legend put into the title's folder: in the user's profile, and it is found there again.
-        assert_eq!(cfg.new_dlss_dir(&title, own.clone()), own);
-        assert_eq!(cfg.dlss_dir_at(&title, &own), None);
+        // Nor is the folder above the title's a problem.
+        assert_eq!(cfg.new_dlss_dir(&base, &own), base.join("dlss"));
+        // A Legend put into the title's folder, or into one in there: in the user's profile, and it
+        // is found there again. The same where no game is chosen yet.
+        let nested = title.join("sub");
+        for cfg in [&cfg, &LauncherConfig::default()] {
+            for inside in [&title, &nested, &nested.join("deeper")] {
+                assert_eq!(cfg.new_dlss_dir(inside, &own), own, "{}", inside.display());
+                assert_eq!(cfg.dlss_dir_at(inside, &own), None);
+            }
+        }
         fs::create_dir_all(&own).unwrap();
-        assert_eq!(cfg.dlss_dir_at(&title, &own), Some(own.clone()));
         assert_eq!(cfg.dlss_dir_at(&port, &own), None, "only for the one that needs it");
-        // One in the title's folder is taken once the player has put a library in.
-        let theirs = title.join("dlss");
-        fs::create_dir_all(&theirs).unwrap();
-        assert_eq!(cfg.dlss_dir_at(&title, &own), Some(own.clone()));
-        fs::write(theirs.join(crate::dlss_install::SUPER_RESOLUTION.name), b"theirs").unwrap();
-        assert_eq!(cfg.dlss_dir_at(&title, &own), Some(theirs.clone()));
-        fs::remove_dir_all(&theirs).unwrap();
+        for inside in [&title, &nested] {
+            assert_eq!(cfg.dlss_dir_at(inside, &own), Some(own.clone()));
+            // One in the title's folder is taken once the player has put a library in.
+            let theirs = inside.join("dlss");
+            fs::create_dir_all(&theirs).unwrap();
+            assert_eq!(cfg.dlss_dir_at(inside, &own), Some(own.clone()));
+            fs::write(theirs.join(crate::dlss_install::SUPER_RESOLUTION.name), b"theirs").unwrap();
+            assert_eq!(cfg.dlss_dir_at(inside, &own), Some(theirs.clone()));
+            fs::remove_dir_all(&theirs).unwrap();
+            // To read. Nothing is written there, though the cache of a Legend in a folder of its own may be.
+            assert!(cfg.outside_title(&theirs, "dlss").is_err());
+            assert_eq!(cfg.clear_of_title(&inside.join("cache"), "cache", Some(inside)).is_ok(), *inside == nested);
+        }
         fs::create_dir_all(port.join("bin").join("dlss")).unwrap();
         assert_eq!(cfg.dlss_dir_at(&port, &own), Some(port.join("bin").join("dlss")));
         fs::create_dir_all(port.join("dlss")).unwrap();
@@ -851,6 +866,8 @@ mod tests {
         assert_eq!(named(&title.join("dlss")).dlss_target(), title.join("dlss"));
         assert_eq!(named(Path::new("dlss")).dlss_target(), cfg.resolved_runtime_root().join("dlss"));
         assert!(named(Path::new("dlss")).dlss_target().is_absolute());
+        // What the launcher looks at and what the game is told are the same then too.
+        assert_eq!(named(Path::new("dlss")).resolved_dlss_dir(), Some(cfg.resolved_runtime_root().join("dlss")));
 
         // Written is only outside the title's: not in it, not above it by a jump, not over a link.
         for bad in [&title, &title.join("dlss"), &title.join("sub").join("new"), &port.join("..").join("title"), &base] {

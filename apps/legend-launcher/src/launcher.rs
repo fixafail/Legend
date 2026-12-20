@@ -705,6 +705,7 @@ mod tests {
                     .env_remove("LARP_CACHE_DIR")
                     .env_remove("LARP_DATA_DIR")
                     .env_remove("LARP_PIPELINE_CACHE_DIR")
+                    .env_remove("LARP_DLSS_PATH")
                     .output().unwrap();
                 fs::remove_dir_all(&base).unwrap();
                 let stdout = String::from_utf8_lossy(&child.stdout);
@@ -719,10 +720,10 @@ mod tests {
         let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
         let storage = if nested { port.to_owned() } else { local.join("Legend") };
         let expected = storage.join("cache");
-        // A probe that ran and deleted its file would also destroy this sentinel.
-        let probe = game.join(format!(".legend-write-probe-{}", std::process::id()));
         assert_eq!(game.parent().unwrap().join("local"), local);
-        fs::write(&probe, b"unchanged").unwrap();
+        // A folder's own time tells of a probe in it, also of one that deleted its file.
+        let time = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
+        let untouched = time(&game);
         let mut cfg = if game.join("alternate.exe").exists() {
             // No marker, only the configured game path identifies this directory.
             LauncherConfig { game_exe: game.join("alternate.exe").display().to_string(), ..LauncherConfig::default() }
@@ -756,7 +757,47 @@ mod tests {
         cfg.choose_cache(Some(&local.join("ssd"))).unwrap();
         cfg.choose_cache(None).unwrap();
         check_launch(&cfg);
-        assert_eq!(fs::read(probe).unwrap(), b"unchanged");
+        assert_eq!(time(&game), untouched);
+
+        // NVIDIA's files go to the user's profile, from a Legend in the title's folder as from one in a
+        // folder in there, and the game is told so. In the whole title nothing is made or changed.
+        fn tree(dir: &Path, time: &dyn Fn(&Path) -> std::time::SystemTime, out: &mut Vec<(PathBuf, std::time::SystemTime)>) {
+            out.push((dir.to_owned(), time(dir)));
+            for path in fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+                if path.is_dir() { tree(&path, time, out) } else { out.push((path.clone(), time(&path))) }
+            }
+        }
+        let whole = || {
+            let mut out = Vec::new();
+            tree(&game, &time, &mut out);
+            out.sort();
+            out
+        };
+        let before = whole();
+        let own = local.join("Legend").join("dlss");
+        let install = |folder: &Path| {
+            let sr = &crate::dlss_install::SUPER_RESOLUTION;
+            crate::dlss_install::Work::default()
+                .install(&[sr], folder, |f| cfg.outside_title(f, "dlss"), |_, _| anyhow::bail!("offline"))
+        };
+        for inside in [port.join("dlss"), port.join("streamline"), game.join("dlss")] {
+            let step = format!("{:?}", install(&inside));
+            assert!(step.contains("outside the game assets") && !inside.exists(), "{step}");
+        }
+        assert_eq!((cfg.dlss_target(), own.exists()), (own.clone(), false));
+        let step = format!("{:?}", install(&own));
+        assert!(step.contains("offline") && own.is_dir(), "allowed, probed and locked: {step}");
+        assert_eq!(fs::read_dir(&own).unwrap().count(), 0);
+        assert_eq!(cfg.resolved_dlss_dir(), Some(own.clone()));
+        let plan = LaunchPlan::build(&cfg, &GraphicsSettings::default(), 16.0, false, false, false).unwrap();
+        assert!(plan.envs.iter().any(|(k, v)| k == "LARP_DLSS_PATH" && Path::new(v) == own));
+        // The look at the launch probes Legend's own folder, which in a folder of its own it may.
+        let seen = whole();
+        let changed: Vec<_> = seen.iter().filter(|entry| !before.contains(entry)).map(|(path, _)| path.clone()).collect();
+        assert_eq!((seen.len(), changed.iter().all(|path| nested && path == port)), (before.len(), true), "{changed:?}");
+        // And the folder's time does tell.
+        crate::updater::probe_dir_writable(&game).unwrap();
+        assert_ne!(time(&game), untouched);
     }
 
     #[test]
