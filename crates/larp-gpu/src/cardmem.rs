@@ -721,6 +721,104 @@ pub(crate) fn host_memory_mb() -> [Option<u64>; 4] {
     [None; 4]
 }
 
+/// The memory as it stood at a fatal GPU error, for the log: most of them are reported without a
+/// word on it, and the frame lines before are seconds old.
+struct FailureNote {
+    card: Option<Figures>,
+    pressure: u32,
+    /// [`crate::pager::refusal_totals`].
+    refused: (u64, u64, u64),
+    /// [`host_memory_mb`].
+    host: [Option<u64>; 4],
+    /// [`crate::rt::failure_totals`].
+    structures: (u64, u64),
+}
+
+impl std::fmt::Display for FailureNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.card {
+            Some(c) => write!(
+                f,
+                "card memory {} of {} MB at the last look (the system's budget {} MB)",
+                c.used >> 20,
+                c.budget >> 20,
+                c.system >> 20
+            )?,
+            None => write!(f, "card memory not known")?,
+        }
+        let mb = |v: Option<u64>| v.map_or_else(|| "unknown".to_owned(), |v| format!("{v} MB"));
+        write!(
+            f,
+            ", streaming pressure level {}, streamed hand-outs refused since the start: {} for the title's \
+             budget, {} for room, {} for a mapping; process working set {}, commit {}; free RAM {}, commit {}; ray-tracing structures since the start: \
+             {} refused as larger than their place, {} built on the layer's scratch for want of the title's",
+            self.pressure,
+            self.refused.0,
+            self.refused.1,
+            self.refused.2,
+            mb(self.host[0]),
+            mb(self.host[1]),
+            mb(self.host[2]),
+            mb(self.host[3]),
+            self.structures.0,
+            self.structures.1,
+        )
+    }
+}
+
+/// The memory now, in a line for the log of a fatal GPU error. Waits for no lock (another thread may
+/// hold it for good by now): what cannot be read is said as not known.
+pub(crate) fn failure_note() -> String {
+    FailureNote {
+        card: last_figures(),
+        pressure: pressure_level(),
+        refused: crate::pager::refusal_totals(),
+        host: host_memory_mb(),
+        structures: crate::rt::failure_totals(),
+    }
+    .to_string()
+}
+
+#[cfg(test)]
+mod failure_note_tests {
+    use super::{Figures, FailureNote, LOOK, failure_note};
+
+    #[test]
+    fn the_note_says_each_figure_and_what_is_not_known() {
+        let note = FailureNote {
+            card: Some(Figures { budget: 7000 << 20, system: 7200 << 20, used: 7100 << 20 }),
+            pressure: 2,
+            refused: (12, 3, 1),
+            host: [Some(9012), Some(14523), Some(2210), Some(5120)],
+            structures: (1, 4),
+        };
+        assert_eq!(
+            note.to_string(),
+            "card memory 7100 of 7000 MB at the last look (the system's budget 7200 MB), streaming pressure level 2, \
+             streamed hand-outs refused since the start: 12 for the title's budget, 3 for room, 1 for a mapping; \
+             process working set 9012 MB, commit 14523 MB; free RAM 2210 MB, commit 5120 MB; ray-tracing structures since the start: 1 refused as \
+             larger than their place, 4 built on the layer's scratch for want of the title's"
+        );
+        let unknown = FailureNote { card: None, host: [None; 4], ..note }.to_string();
+        assert!(unknown.starts_with("card memory not known, ") && unknown.contains("free RAM unknown, commit unknown;"));
+        assert!(!unknown.contains('\n'));
+    }
+
+    /// A thread that died or hangs with the figures in hand does not keep the note from the log.
+    #[test]
+    fn the_note_does_not_wait_for_the_figures() {
+        let held = LOOK.lock().unwrap_or_else(|e| e.into_inner());
+        let note = std::thread::spawn(failure_note);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !note.is_finished() {
+            assert!(std::time::Instant::now() < deadline, "the note waits for the lock");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        drop(held);
+        assert!(note.join().unwrap().starts_with("card memory not known, "));
+    }
+}
+
 /// The budget under which the alias pool's host copies share memory
 /// ([`share_pool`]) and AMD Windows small copies pack ([`packs_on`]): as a
 /// Series S, with a host copy each, the layer held 9.4 to 9.7 GB on the card.

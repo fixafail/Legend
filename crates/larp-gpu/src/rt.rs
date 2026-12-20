@@ -582,6 +582,8 @@ const X_WITHOUT: usize = 8;
 const X_ARRAYS_MOVED: usize = 9;
 static TOTAL_BUILD_CLAMPED: AtomicU64 = AtomicU64::new(0);
 static TOTAL_OVERSIZE: AtomicU64 = AtomicU64::new(0);
+/// Builds on the layer's scratch because the title's was too small ([`scratch_for`]).
+static TOTAL_SCRATCH_SHORT: AtomicU64 = AtomicU64::new(0);
 static PRIVATE_COPIES: AtomicU64 = AtomicU64::new(0);
 static PRIVATE_UPDATES: AtomicU64 = AtomicU64::new(0);
 
@@ -591,6 +593,12 @@ pub(crate) fn placement_totals() -> (u64, u64, u64) {
         PRIVATE_COPIES.load(Ordering::Relaxed),
         PRIVATE_UPDATES.load(Ordering::Relaxed),
     )
+}
+
+/// Since the start: builds and copies refused as larger than their place, and builds on the
+/// layer's scratch for want of the title's.
+pub(crate) fn failure_totals() -> (u64, u64) {
+    (TOTAL_OVERSIZE.load(Ordering::Relaxed), TOTAL_SCRATCH_SHORT.load(Ordering::Relaxed))
 }
 
 pub(crate) fn build_clamped_total() -> u64 {
@@ -4306,6 +4314,7 @@ fn scratch_for(title: Option<(u64, u64)>, need: u64, len: &mut u64) -> Result<u6
         Some((at, range)) if need <= range => return Ok(at),
         Some(_) => {
             C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
+            TOTAL_SCRATCH_SHORT.fetch_add(1, Ordering::Relaxed);
         }
         None => {}
     }

@@ -2160,7 +2160,7 @@ fn refuse(i: usize, bytes: u64) {
 }
 
 /// Monotonic stream-pool refusal totals since startup: `(budget, room, maps)`.
-fn refusal_totals() -> (u64, u64, u64) {
+pub(crate) fn refusal_totals() -> (u64, u64, u64) {
     (
         TOTAL_REFUSED_BUDGET.load(Relaxed),
         TOTAL_REFUSED_ROOM.load(Relaxed),
