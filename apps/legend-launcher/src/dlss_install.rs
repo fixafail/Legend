@@ -99,9 +99,9 @@ pub enum InstallStep {
     Idle,
     /// The `nth` of `of` files is on its way.
     Fetching { nth: usize, of: usize, library: &'static Library },
-    /// Every file asked for is there. Those in `kept` are not the ones of [`TAG`]: somebody else put
-    /// them there in the meantime, and they were left as they are.
-    Done { kept: Vec<&'static str> },
+    /// Every file asked for is there, the ones in `installed` as they are in [`TAG`]. Those in `kept`
+    /// are others: somebody put them there in the meantime, and they were left as they are.
+    Done { installed: Vec<&'static str>, kept: Vec<&'static str> },
     /// It stopped at a file; the ones in `installed` are there, whole.
     Failed { installed: Vec<&'static str>, why: String },
 }
@@ -222,7 +222,7 @@ impl Work {
             Ok(())
         };
         match all() {
-            Ok(()) => InstallStep::Done { kept },
+            Ok(()) => InstallStep::Done { installed, kept },
             Err(e) => InstallStep::Failed { installed, why: format!("{e:#}") },
         }
     }
@@ -400,8 +400,8 @@ mod tests {
         Ok(())
     }
 
-    fn done() -> InstallStep {
-        InstallStep::Done { kept: Vec::new() }
+    fn done(installed: &[&'static str]) -> InstallStep {
+        InstallStep::Done { installed: installed.into(), kept: Vec::new() }
     }
 
     /// Why it failed, with nothing installed before that.
@@ -436,12 +436,12 @@ mod tests {
             asked.push((nth, library.name));
             Ok(b"hello".to_vec())
         });
-        assert_eq!(both, done());
+        assert_eq!(both, done(&["good.dll", "other.dll"]));
         assert_eq!(asked, [(1, "good.dll"), (2, "other.dll")]);
         assert_eq!(files_in(&dir), ["good.dll", "other.dll"]);
         assert_eq!(fs::read(dir.join("good.dll")).unwrap(), b"hello");
         // Both there and whole: nothing is fetched.
-        assert_eq!(work.install(&[&GOOD, &OTHER], &dir, anywhere, |_, _| panic!("a needless download")), done());
+        assert_eq!(work.install(&[&GOOD, &OTHER], &dir, anywhere, |_, _| panic!("a needless download")), done(&["good.dll", "other.dll"]));
 
         // The second fails: the first stays, whole, and is named; nothing half is there.
         fs::remove_dir_all(&dir).unwrap();
@@ -461,7 +461,7 @@ mod tests {
             fs::write(dir.join("other.dll"), b"also mine").unwrap();
             Ok(b"hello".to_vec())
         });
-        assert_eq!(step, InstallStep::Done { kept: vec!["good.dll", "other.dll"] });
+        assert_eq!(step, InstallStep::Done { installed: Vec::new(), kept: vec!["good.dll", "other.dll"] });
         assert_eq!(fs::read(dir.join("good.dll")).unwrap(), b"mine");
         assert_eq!(fs::read(dir.join("other.dll")).unwrap(), b"also mine");
         assert_eq!(files_in(&dir), ["good.dll", "other.dll"]);
@@ -470,7 +470,7 @@ mod tests {
             fs::write(dir.join("other.dll"), b"hello").unwrap();
             Ok(b"hello".to_vec())
         });
-        assert_eq!(step, done());
+        assert_eq!(step, done(&["other.dll"]));
         assert_eq!(files_in(&dir), ["good.dll", "other.dll"]);
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -503,10 +503,10 @@ mod tests {
             assert!(other.contains("another Legend is installing"), "{other}");
             Ok(b"hello".to_vec())
         });
-        assert_eq!(step, done());
+        assert_eq!(step, done(&["good.dll"]));
         // The lock goes with the first, and the second finds the file whole.
         assert_eq!(files_in(&dir), ["good.dll"]);
-        assert_eq!(second.install(&[&GOOD], &dir, anywhere, |_, _| panic!("a needless download")), done());
+        assert_eq!(second.install(&[&GOOD], &dir, anywhere, |_, _| panic!("a needless download")), done(&["good.dll"]));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -560,7 +560,7 @@ mod tests {
     fn nvidias_files_come_as_pinned() {
         let dir = folder("real");
         let get = |_, library: &'static Library| crate::updater::download_from_github(&library.url(), Default::default());
-        assert_eq!(Work::default().install(&ALL, &dir, anywhere, get), done());
+        assert_eq!(Work::default().install(&ALL, &dir, anywhere, get), done(&ALL.map(|library| library.name)));
         assert_eq!(files_in(&dir), ["nvngx_dlss.dll", "nvngx_dlssd.dll", "nvngx_dlssg.dll"]);
         fs::remove_dir_all(&dir).unwrap();
     }

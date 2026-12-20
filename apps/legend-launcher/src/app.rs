@@ -601,8 +601,11 @@ impl LegendApp {
         let t = dlss_strings(self.lang);
         Some(match step {
             InstallStep::Idle | InstallStep::Fetching { .. } => return None,
-            InstallStep::Done { kept } if kept.is_empty() => (t.done.to_owned(), false),
-            InstallStep::Done { kept } => (format!("{} {}", t.done, t.kept.replace("{files}", &kept.join(", "))), false),
+            InstallStep::Done { installed, kept } => {
+                let new = (!installed.is_empty()).then(|| t.done.to_owned());
+                let old = (!kept.is_empty()).then(|| t.kept.replace("{files}", &kept.join(", ")));
+                (new.into_iter().chain(old).collect::<Vec<_>>().join(" "), false)
+            }
             InstallStep::Failed { installed, why } if installed.is_empty() => (format!("{} ({why})", t.failed), true),
             InstallStep::Failed { installed, why } => {
                 (format!("{} ({why})", t.partly.replace("{files}", &installed.join(", "))), true)
@@ -613,13 +616,25 @@ impl LegendApp {
     /// Opens a folder for the player's own files, made first if it is not there. None is made in the
     /// title's folder.
     fn open_own_folder(&mut self, folder: &Path) {
-        let made = folder.is_dir()
-            || self.cfg.outside_title(folder, "dlss").is_ok() && std::fs::create_dir_all(folder).is_ok();
-        if made {
-            open_with_shell(&folder.to_string_lossy());
+        let made = if folder.is_dir() {
+            Ok(())
+        } else if self.cfg.outside_title(folder, "dlss").is_err() {
+            Err(dlss_strings(self.lang).in_game_folder.to_owned())
         } else {
-            let t = dlss_strings(self.lang);
-            self.set_status(format!("{} ({})", t.in_game_folder, folder.display()), true);
+            std::fs::create_dir_all(folder).map_err(|e| e.to_string())
+        };
+        match made {
+            Ok(()) => open_with_shell(&folder.to_string_lossy()),
+            Err(why) => self.set_status(format!("{why} ({})", folder.display()), true),
+        }
+    }
+
+    /// What an update of Legend itself is doing, if one is on its way: it closes the launcher when it
+    /// is done, so nothing that takes a while is begun under it.
+    fn update_on_its_way(&self) -> Option<String> {
+        match &*self.install_state.lock().ok()? {
+            InstallState::Working { stage, .. } => Some(stage.clone()),
+            _ => None,
         }
     }
 
@@ -3501,7 +3516,13 @@ impl LegendApp {
                                 .text(format!("{} / {}", mib(done), mib(library.size))),
                         );
                     } else {
-                        ui.add_enabled_ui(popup.accepted, |ui| install = orange_button(ui, t.download).clicked());
+                        let update = self.update_on_its_way();
+                        ui.add_enabled_ui(popup.accepted && update.is_none(), |ui| {
+                            install = orange_button(ui, t.download).clicked();
+                        });
+                        if let Some(stage) = update {
+                            callout_banner(ui, LedStatus::Info, &stage);
+                        }
                         if let Some((said, true)) = self.dlss_outcome(&step) {
                             callout_banner(ui, LedStatus::Error, &said);
                         }
@@ -4706,15 +4727,18 @@ mod layout_tests {
 
             let (sr, rr) = (dlss_install::SUPER_RESOLUTION.name, dlss_install::RAY_RECONSTRUCTION.name);
             for (step, names, is_error) in [
-                (InstallStep::Done { kept: vec![] }, vec![], false),
-                (InstallStep::Done { kept: vec![sr] }, vec![sr], false),
+                (InstallStep::Done { installed: vec![sr, rr], kept: vec![] }, vec![t.done], false),
+                (InstallStep::Done { installed: vec![rr], kept: vec![sr] }, vec![t.done, sr], false),
+                (InstallStep::Done { installed: vec![], kept: vec![sr] }, vec![sr], false),
                 (InstallStep::Failed { installed: vec![], why: "offline".into() }, vec!["offline"], true),
                 (InstallStep::Failed { installed: vec![sr, rr], why: "offline".into() }, vec![sr, rr, "offline"], true),
             ] {
                 let (said, error) = app.dlss_outcome(&step).unwrap();
                 assert!(names.iter().all(|name| said.contains(name)) && !said.contains('{'), "{lang:?} {said}");
                 assert_eq!(error, is_error);
-                // "Not installed" only where nothing was.
+                // "Installed" only where something was, "not installed" only where nothing was.
+                let some = matches!(&step, InstallStep::Done { installed, .. } if !installed.is_empty());
+                assert_eq!(said.contains(t.done), some, "{lang:?} {said}");
                 assert_eq!(said.contains(t.failed), matches!(&step, InstallStep::Failed { installed, .. } if installed.is_empty()));
             }
         }
@@ -4735,8 +4759,9 @@ mod layout_tests {
         let why = "nvngx_dlss.dll: SHA-256 mismatch: expected ".to_owned() + &"0".repeat(64) + ", got " + &"f".repeat(64);
         let failed = InstallStep::Failed { installed: Vec::new(), why: why.clone() };
         let partly = InstallStep::Failed { installed: vec!["nvngx_dlss.dll", "nvngx_dlssd.dll"], why };
-        let done = InstallStep::Done { kept: Vec::new() };
-        let kept = InstallStep::Done { kept: dlss_install::ALL.map(|library| library.name).into() };
+        let names = dlss_install::ALL.map(|library| library.name);
+        let done = InstallStep::Done { installed: names.into(), kept: Vec::new() };
+        let kept = InstallStep::Done { installed: names.into(), kept: names.into() };
         for system_fonts in [false, true] {
             for lang in UiLang::ALL {
                 let t = dlss_strings(lang);
@@ -4812,6 +4837,13 @@ mod layout_tests {
         assert!(!app.dlss_popup.unwrap().accepted);
         click(&mut app, t.accept);
         assert!(app.dlss_popup.unwrap().accepted);
+        // Nor is it begun under an update of Legend, which would close the launcher; that is said.
+        let stage = "Downloading & verifying v9.9.9...";
+        *app.install_state.lock().unwrap() = InstallState::Working { stage: stage.to_owned(), bytes_total: 1 };
+        click(&mut app, t.download);
+        assert_eq!(app.dlss_work.step(), InstallStep::Idle);
+        assert!(picture(&mut app, Vec::new()).iter().any(|(text, _, _)| text == stage));
+        *app.install_state.lock().unwrap() = InstallState::Idle;
         click(&mut app, strings(UiLang::En).btn_close);
         assert!(app.dlss_popup.is_none());
         // The warning's own button opens it again, with the licence to be accepted anew.

@@ -540,10 +540,15 @@ impl LauncherConfig {
     }
 
     /// The DLSS folder there is for a Legend in `root`; `own` is the one in the user's profile, for
-    /// a Legend in the title's own folder, where it creates none.
+    /// a Legend in the title's own folder, where it creates none. One there counts if the player put
+    /// a library in: Legend could never fill an empty one.
     fn dlss_dir_at(&self, root: &Path, own: &Path) -> Option<PathBuf> {
-        let own = self.direct_install(root).then(|| own.to_owned());
-        [root.join("dlss"), root.join("bin").join("dlss")].into_iter().chain(own).find(|dir| dir.is_dir())
+        let direct = self.direct_install(root);
+        let filled = |dir: &Path| crate::dlss_install::ALL.iter().any(|library| dir.join(library.name).is_file());
+        let mut beside = [root.join("dlss"), root.join("bin").join("dlss")].into_iter();
+        beside
+            .find(|dir| dir.is_dir() && (!direct || filled(dir)))
+            .or_else(|| (direct && own.is_dir()).then(|| own.to_owned()))
     }
 
     /// The full path of the folder the game looks in for NVIDIA's DLSS libraries, or will once it
@@ -829,6 +834,13 @@ mod tests {
         fs::create_dir_all(&own).unwrap();
         assert_eq!(cfg.dlss_dir_at(&title, &own), Some(own.clone()));
         assert_eq!(cfg.dlss_dir_at(&port, &own), None, "only for the one that needs it");
+        // One in the title's folder is taken once the player has put a library in.
+        let theirs = title.join("dlss");
+        fs::create_dir_all(&theirs).unwrap();
+        assert_eq!(cfg.dlss_dir_at(&title, &own), Some(own.clone()));
+        fs::write(theirs.join(crate::dlss_install::SUPER_RESOLUTION.name), b"theirs").unwrap();
+        assert_eq!(cfg.dlss_dir_at(&title, &own), Some(theirs.clone()));
+        fs::remove_dir_all(&theirs).unwrap();
         fs::create_dir_all(port.join("bin").join("dlss")).unwrap();
         assert_eq!(cfg.dlss_dir_at(&port, &own), Some(port.join("bin").join("dlss")));
         fs::create_dir_all(port.join("dlss")).unwrap();
