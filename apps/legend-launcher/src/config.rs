@@ -294,6 +294,9 @@ pub struct LauncherConfig {
     /// automatically receive newly verified preset improvements on update
     /// while custom (`active_preset == None`) configs stay untouched.
     pub active_preset_revision: u32,
+    /// `active_preset` was set on an NVIDIA card without the DLSS files, so it took the
+    /// upscaler for cards without DLSS (`settings_ini::give_preset_dlss`).
+    pub preset_waits_for_dlss: bool,
     /// `Legend Max FPS` set the engine's quality levels to `low`
     /// (`settings_ini::ENGINE_LOWEST_KEYS`); the next preset gives them back.
     pub engine_lowest: bool,
@@ -345,6 +348,7 @@ impl Default for LauncherConfig {
             ui_language: None,
             active_preset: None,
             active_preset_revision: 0,
+            preset_waits_for_dlss: false,
             engine_lowest: false,
             optiscaler_saved: None,
         }

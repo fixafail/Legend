@@ -51,7 +51,7 @@ use crate::settings_ini::{
     AUDIO_BUFFER_CHOICES, AUDIO_REVERB_CHOICES, EXPOSURE_CHOICES, EngineLowest, FRAME_RATE_CHOICES,
     GraphicsSettings, HUD_PLACEMENT_CHOICES, HUD_SCALE_CHOICES, HardwarePreset, LANGUAGE_CHOICES,
     REFLEX_CHOICES, SHARPENING_CHOICES, SWITCH_CHOICES, SettingsIniAudit, SettingsIniFile,
-    TEXTURE_DETAIL_CHOICES, apply_preset, audit_settings_ini, default_preset_for_hardware,
+    TEXTURE_DETAIL_CHOICES, apply_preset, audit_settings_ini, default_preset_for_hardware, give_preset_dlss,
     is_ultrawide_resolution, low_vram_1440p_class, low_vram_1440p_possible,
     migrate_active_preset_if_needed, monitor_aspect_label, monitor_is_ultrawide,
     native_4k_ultra_pool_warning, safe_frame_generation_choices, safe_frame_generator_choices,
@@ -206,7 +206,9 @@ impl LegendApp {
         } else {
             let migrated = migrate_active_preset_if_needed(&hw, &mut cfg, &mut gfx);
             let fixes = sanitize_for_stability(&hw, &mut cfg, &mut gfx);
-            if migrated.is_some() || !fixes.is_empty() {
+            let waited = cfg.preset_waits_for_dlss;
+            let dlss_given = give_preset_dlss(&hw, &mut cfg, &mut gfx);
+            if migrated.is_some() || !fixes.is_empty() || dlss_given || waited != cfg.preset_waits_for_dlss {
                 let _ = cfg.save(&cfg_path);
                 gfx.apply_to_ini(&mut ini);
                 let _ = ini.save(&ini_path);
@@ -219,6 +221,7 @@ impl LegendApp {
                         "Updated preset \"{}\" and auto-repaired {n} setting(s).",
                         preset.title()
                     ),
+                    (None, 0) => String::new(),
                     (None, n) => format!("Stability Guard auto-repaired {n} setting(s)."),
                 };
             }
@@ -337,6 +340,7 @@ impl LegendApp {
     fn refresh_probe(&mut self) {
         self.nv_heap_pending |= self.hw.needs_nvidia_shader_heap_fix();
         self.hw = inspect_system(&self.cfg, &self.gfx.pipeline_cache_dir);
+        self.settle_preset();
         self.nv_heap_pending = self.hw.heap_action(self.nv_heap_pending) != HeapAction::Ready;
         self.settings_audit = audit_settings_ini(&self.ini, &self.hw);
         self.opti = scan_optiscaler(
@@ -344,6 +348,27 @@ impl LegendApp {
             self.game_dir().as_deref(),
             self.opti.nvidia_driver,
         );
+    }
+
+    /// Whether the folders were changed to ones with a `settings.ini` that was not read yet: ours
+    /// must not be written over it.
+    fn unread_ini_there(&self) -> bool {
+        let ini = self.cfg.resolved_settings_ini();
+        ini != self.ini_path && ini.is_file()
+    }
+
+    /// A preset set without DLSS takes it as soon as a look at the system finds the files, however
+    /// they came there.
+    fn settle_preset(&mut self) {
+        if self.unread_ini_there() {
+            return;
+        }
+        let waited = self.cfg.preset_waits_for_dlss;
+        if give_preset_dlss(&self.hw, &mut self.cfg, &mut self.gfx) {
+            let _ = self.write_settings();
+        } else if waited != self.cfg.preset_waits_for_dlss {
+            let _ = self.cfg.save(&self.cfg_path);
+        }
     }
 
     fn reload_ini_from_disk(&mut self) {
@@ -367,6 +392,15 @@ impl LegendApp {
         if self.hw.gpu_warning.is_none() {
             let _ = sanitize_for_stability(&self.hw, &mut self.cfg, &mut self.gfx);
         }
+        if !self.write_settings() {
+            return false;
+        }
+        self.refresh_probe();
+        true
+    }
+
+    /// The launcher's own file and the game's, as the settings are now.
+    fn write_settings(&mut self) -> bool {
         if let Err(e) = self.cfg.save(&self.cfg_path) {
             self.set_status(format!("Could not save launcher config: {e}"), true);
             return false;
@@ -379,7 +413,6 @@ impl LegendApp {
         }
         self.gfx.engine_lowest = EngineLowest::Keep;
         self.dirty_settings = false;
-        self.refresh_probe();
         true
     }
 
@@ -575,16 +608,6 @@ impl LegendApp {
         });
     }
 
-    /// Files may have come into the DLSS folder. Without DLSS a preset falls back to FSR, so the
-    /// one that is on is set again once DLSS is there; an upscaler the player picked stays.
-    fn recheck_dlss(&mut self) {
-        let before = self.hw.dlss_present;
-        self.refresh_probe();
-        if let Some(preset) = preset_to_set_again(before, self.hw.dlss_present, self.cfg.active_preset) {
-            self.apply_selected_preset(preset);
-        }
-    }
-
     fn trigger_zip_logs(&mut self, ctx: egui::Context) {
         if self.zip_logs_running.swap(true, Ordering::AcqRel) {
             return;
@@ -616,7 +639,7 @@ impl LegendApp {
             }
         }
         if self.dlss_over.swap(false, Ordering::AcqRel) {
-            self.recheck_dlss();
+            self.refresh_probe();
             let t = dlss_strings(self.lang);
             match self.dlss_step() {
                 InstallStep::Failed(e) => self.set_status(format!("{} ({e})", t.failed), true),
@@ -3515,7 +3538,7 @@ impl LegendApp {
             self.trigger_dlss_install(ctx.clone());
         }
         if recheck {
-            self.recheck_dlss();
+            self.refresh_probe();
         }
         if use_dlss {
             self.gfx.upscaler = "dlss".to_owned();
@@ -4008,19 +4031,13 @@ impl eframe::App for LegendApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if self.dirty_settings {
-            let new_ini = self.cfg.resolved_settings_ini();
-            if new_ini != self.ini_path && new_ini.is_file() {
+            if self.unread_ini_there() {
                 let _ = self.cfg.save(&self.cfg_path);
             } else {
                 let _ = self.save_all();
             }
         }
     }
-}
-
-/// The preset to set again after a look into the DLSS folder: the one that is on, if DLSS came.
-fn preset_to_set_again(before: bool, now: bool, active: Option<HardwarePreset>) -> Option<HardwarePreset> {
-    active.filter(|_| now && !before)
 }
 
 fn summary_row(ui: &mut Ui, label: &str, value: &str) {
@@ -4741,22 +4758,37 @@ mod layout_tests {
         assert!(!app.dlss_popup.unwrap().accepted);
     }
 
+    /// A look at the system that finds the files writes the preset's DLSS into both files, also the
+    /// one that follows a save made with an older look.
     #[test]
-    fn a_preset_takes_dlss_once_it_is_there() {
-        let auto = Some(HardwarePreset::AutoRecommended);
-        assert_eq!(preset_to_set_again(false, true, auto), auto);
-        for (before, now, active) in [(true, true, auto), (false, false, auto), (true, false, auto), (false, true, None)] {
-            assert_eq!(preset_to_set_again(before, now, active), None);
-        }
-        let mut cfg = LauncherConfig::default();
-        let mut gfx = GraphicsSettings::default();
-        let without = nvidia_missing_dlls(16);
-        for preset in HardwarePreset::ALL {
-            apply_preset(preset, &without, &mut cfg, &mut gfx);
-            assert_eq!(gfx.upscaler, "fsr", "{preset:?}");
-            apply_preset(preset, &HardwareProbe { dlss_present: true, ..without.clone() }, &mut cfg, &mut gfx);
-            assert_eq!(gfx.upscaler, "dlss", "{preset:?}");
-        }
+    fn a_preset_set_without_dlss_takes_it_when_the_files_are_found() {
+        let root = std::env::temp_dir().join(format!("legend_preset_dlss_{}", std::process::id()));
+        let cfg = LauncherConfig { data_dir: root.join("data").to_string_lossy().into_owned(), ..LauncherConfig::default() };
+        let ini_path = cfg.resolved_settings_ini();
+        std::fs::create_dir_all(ini_path.parent().unwrap()).unwrap();
+        let mut app = LegendApp::for_layout_test(cfg, GraphicsSettings::default(), nvidia_missing_dlls(16), UiLang::De);
+        app.cfg_path = root.join("legend-launcher.json");
+        app.ini_path = ini_path.clone();
+        app.cfg.active_preset = Some(HardwarePreset::AutoRecommended);
+        apply_preset(HardwarePreset::AutoRecommended, &app.hw, &mut app.cfg, &mut app.gfx);
+        let on_disk = |app: &LegendApp| {
+            let cfg: LauncherConfig = serde_json::from_str(&std::fs::read_to_string(&app.cfg_path).unwrap()).unwrap();
+            let ini = GraphicsSettings::from_ini(&SettingsIniFile::load_or_default(&ini_path).unwrap());
+            (cfg.preset_waits_for_dlss, ini.upscaler)
+        };
+        assert!(app.write_settings());
+        app.settle_preset();
+        assert_eq!(on_disk(&app), (true, "fsr".to_owned()));
+        app.hw.dlss_present = true;
+        // Folders changed, and what is there not read yet.
+        app.ini_path = root.join("settings.ini");
+        app.settle_preset();
+        assert_eq!(on_disk(&app), (true, "fsr".to_owned()));
+        app.ini_path = ini_path.clone();
+        app.settle_preset();
+        assert_eq!(on_disk(&app), (false, "dlss".to_owned()));
+        assert_eq!(app.cfg.active_preset, Some(HardwarePreset::AutoRecommended));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     trait FindTextExt {

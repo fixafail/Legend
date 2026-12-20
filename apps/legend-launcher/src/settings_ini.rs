@@ -1177,6 +1177,37 @@ pub fn migrate_active_preset_if_needed(
     Some(preset)
 }
 
+/// Gives the active preset its DLSS once the files are there: where they were missing it took the
+/// upscaler for cards without DLSS. Only what that changes is set, and only where it still is as the
+/// preset left it: the game's own menu writes the same file, and what the player picked there stays.
+/// So does an upscaler picked while DLSS was there. True if a setting changed.
+pub fn give_preset_dlss(hw: &HardwareProbe, cfg: &mut LauncherConfig, gfx: &mut GraphicsSettings) -> bool {
+    let Some(preset) = cfg.active_preset.filter(|_| hw.gpu_vendor == GpuVendor::Nvidia) else {
+        return false;
+    };
+    if !hw.dlss_present {
+        cfg.preset_waits_for_dlss = true;
+        return false;
+    }
+    if !std::mem::take(&mut cfg.preset_waits_for_dlss) {
+        return false;
+    }
+    let preset_sets = |dlss_present| {
+        let (mut cfg, mut gfx) = (cfg.clone(), gfx.clone());
+        apply_preset(preset, &HardwareProbe { dlss_present, ..hw.clone() }, &mut cfg, &mut gfx);
+        gfx
+    };
+    let (without, with) = (preset_sets(false), preset_sets(true));
+    if gfx.upscaler != without.upscaler {
+        return false;
+    }
+    gfx.upscaler = with.upscaler;
+    if gfx.upscaler_sharpening == without.upscaler_sharpening {
+        gfx.upscaler_sharpening = with.upscaler_sharpening;
+    }
+    true
+}
+
 /// `[untested]` quality keys whose `ultra` tier needs more of the title's
 /// render-target pool ([`render_target_pool_is_large`] says how large it is).
 pub const RENDER_TARGET_POOL_ULTRA_KEYS: &[&str] = &[
@@ -1264,6 +1295,7 @@ pub fn apply_preset(
         (_, false) => EngineLowest::Keep,
     };
     cfg.engine_lowest = preset == HardwarePreset::MaxFps;
+    cfg.preset_waits_for_dlss = hw.gpu_vendor == GpuVendor::Nvidia && !hw.dlss_present;
 
     match preset {
         HardwarePreset::AutoRecommended => {
@@ -2341,6 +2373,61 @@ mod tests {
         let fixes = sanitize_for_stability(&gpu_8gb, &mut cfg, &mut gfx);
         assert_eq!(gfx.rt_local_shadows, "default");
         assert!(fixes.iter().any(|f| f.contains("RT local shadows")));
+    }
+
+    #[test]
+    fn a_preset_takes_dlss_once_it_is_there_and_nothing_else_changes() {
+        let with = nvidia("NVIDIA GeForce RTX 4080", 16, true);
+        let without = HardwareProbe { dlss_present: false, ..with.clone() };
+        let set = |preset, hw: &HardwareProbe| {
+            let mut cfg = LauncherConfig { active_preset: Some(preset), ..LauncherConfig::default() };
+            let mut gfx = GraphicsSettings::default();
+            apply_preset(preset, hw, &mut cfg, &mut gfx);
+            (cfg, gfx)
+        };
+        for preset in HardwarePreset::ALL {
+            // As if the files had been there when it was set, and only once.
+            let (mut cfg, mut gfx) = set(preset, &without);
+            assert_eq!(gfx.upscaler, "fsr", "{preset:?}");
+            assert!(!give_preset_dlss(&without, &mut cfg, &mut gfx));
+            assert!(give_preset_dlss(&with, &mut cfg, &mut gfx), "{preset:?}");
+            let (_, meant) = set(preset, &with);
+            assert_eq!((&gfx.upscaler, &gfx.upscaler_sharpening), (&meant.upscaler, &meant.upscaler_sharpening), "{preset:?}");
+            assert_eq!(gfx.upscaler, "dlss");
+            gfx.upscaler = "fsr".to_owned();
+            assert!(!give_preset_dlss(&with, &mut cfg, &mut gfx), "FSR picked with DLSS there stays");
+
+            // Picked in the game's own menu while the files were missing.
+            let (mut cfg, mut gfx) = set(preset, &without);
+            gfx.resolution = "1280x720".to_owned();
+            gfx.motion_blur = "on".to_owned();
+            gfx.upscaler_sharpening = "0.7".to_owned();
+            let mut meant = gfx.clone();
+            meant.upscaler = "dlss".to_owned();
+            assert!(give_preset_dlss(&with, &mut cfg, &mut gfx));
+            assert_eq!(gfx, meant, "{preset:?}");
+
+            let (mut cfg, mut gfx) = set(preset, &without);
+            gfx.upscaler = "off".to_owned();
+            assert!(!give_preset_dlss(&with, &mut cfg, &mut gfx));
+            assert_eq!(gfx.upscaler, "off", "{preset:?}");
+        }
+
+        // A file from before 0.4.1 does not say whether its preset waits: a look without the files does.
+        let (mut cfg, mut gfx) = set(HardwarePreset::LowLatency, &without);
+        cfg.preset_waits_for_dlss = false;
+        assert!(!give_preset_dlss(&with, &mut cfg.clone(), &mut gfx.clone()));
+        assert!(!give_preset_dlss(&without, &mut cfg, &mut gfx));
+        assert!(give_preset_dlss(&with, &mut cfg, &mut gfx));
+
+        // Settings of the player's own, and other cards.
+        let (mut cfg, mut gfx) = set(HardwarePreset::LowLatency, &without);
+        cfg.active_preset = None;
+        assert!(!give_preset_dlss(&with, &mut cfg, &mut gfx));
+        let radeon = HardwareProbe { gpu_vendor: GpuVendor::Amd, ..without.clone() };
+        let (mut cfg, mut gfx) = set(HardwarePreset::LowLatency, &radeon);
+        assert!(!cfg.preset_waits_for_dlss && !give_preset_dlss(&radeon, &mut cfg, &mut gfx));
+        assert!(!cfg.preset_waits_for_dlss);
     }
 
     #[test]
