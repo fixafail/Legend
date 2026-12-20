@@ -685,6 +685,13 @@ const WC_HEAP: u64 = 0xF000_0000;
 /// The alias pool's pages given to the title in place of the console's
 /// (2 GiB): the title turns the count into bytes in 32 bits.
 const ALIAS_PAGES: u32 = 0x8000;
+/// The same at 3840x2160 on a card with room for it (2.5 GiB).
+const ALIAS_PAGES_UHD: u32 = 0xa000;
+/// The most pages the title can count: it shifts the count by 16 in a
+/// 32-bit register (`shl`, the page allocation at `+0x1D488A0`), and a bit
+/// more would leave it a pool of no size.
+const MOST_ALIAS_PAGES: u32 = u32::MAX >> 16;
+const _: () = assert!(ALIAS_PAGES <= MOST_ALIAS_PAGES && ALIAS_PAGES_UHD <= MOST_ALIAS_PAGES);
 
 // The UHD Ultra set asked for 0x937d pages. These are physical page IDs
 // for render targets (XMemAllocatePhysicalPages), never offsets into the
@@ -693,7 +700,7 @@ const ALIAS_PAGES: u32 = 0x8000;
 fn render_target_pages(series_x: bool, output: Option<(u32, u32)>, dedicated: u64) -> u32 {
     // DXGI reports 16,050 MiB on the 16 GB RTX 4080.
     if series_x && output == Some((3840, 2160)) && dedicated >= 16_000_000_000 {
-        0xa000
+        ALIAS_PAGES_UHD
     } else {
         ALIAS_PAGES
     }
@@ -833,64 +840,186 @@ pub fn alias_capacity(blake3_hex: &str, base: usize, series_x: bool) {
             return;
         }
     };
-    // An instruction that addresses the table, aimed at `to`.
-    let lea = |rva: usize, head: [u8; 3], to: usize| -> Option<[u8; 7]> {
-        let disp = i32::try_from(to as i64 - (base + rva + 7) as i64).ok()?;
-        let mut code = [0u8; 7];
-        code[..3].copy_from_slice(&head);
-        code[3..].copy_from_slice(&disp.to_le_bytes());
-        Some(code)
-    };
-    let image = base + c.alias_page_table;
-    let mut moved = 0;
-    for &(rva, head) in &c.alias_page_table_uses {
-        let done = match (lea(rva, head, image), lea(rva, head, table)) {
-            (Some(old), Some(new)) => unsafe { larp_loader::patch(base + rva, &old, &new) }.map_err(|e| e.to_string()),
-            _ => Err("the table of ours is out of reach".to_owned()),
-        };
-        if let Err(e) = done {
-            tracing::warn!("hook: alias pool not enlarged: its page table's use at title+{rva:#x}: {e}");
-            break;
-        }
-        moved += 1;
-    }
-    if moved < c.alias_page_table_uses.len() {
-        // All four or none: the page allocation fills the table the placer reads.
-        for &(rva, head) in &c.alias_page_table_uses[..moved] {
-            if let (Some(old), Some(new)) = (lea(rva, head, image), lea(rva, head, table)) {
-                // SAFETY: as above; the bytes written a moment ago.
-                let _ = unsafe { larp_loader::patch(base + rva, &new, &old) };
-            }
-        }
+    let done = alias_sites(c, base, table, count_pages).and_then(|sites| {
+        patch_all(
+            &sites,
+            // SAFETY: the table is for this exact image (its hash), mapped at `base`.
+            |s| unsafe { std::slice::from_raw_parts((base + s.rva) as *const u8, s.old.len()) } == s.old,
+            // SAFETY: as above; whole instructions for as many, and no title code runs yet.
+            |rva, old, new| unsafe { larp_loader::patch(base + rva, old, new) }.map_err(|e| e.to_string()),
+        )
+    });
+    if let Err(e) = done {
+        tracing::warn!("hook: alias pool not enlarged: {e}");
         return;
     }
-    let pages = c
-        .alias_pages
-        .iter()
-        .filter(|&&(rva, opcode, count)| {
-            let code = |n: u32| {
-                let mut code = [opcode; 5];
-                code[1..].copy_from_slice(&n.to_le_bytes());
-                code
-            };
-            match unsafe { larp_loader::patch(base + rva, &code(count), &code(count_pages)) } {
-                Ok(()) => true,
-                Err(e) => {
-                    tracing::warn!("hook: alias pool page count at title+{rva:#x} not patched: {e}");
-                    false
-                }
-            }
-        })
-        .count();
-    if pages > 0 {
-        larp_hle::alias_pool_pages(count_pages as usize);
-    }
+    // Only now: the count names the pool's allocation, and the title asks for it only if every
+    // place that loads it was changed.
+    larp_hle::alias_pool_pages(count_pages as usize);
     tracing::info!(
-        ?output, dedicated, tables = moved,
-        "hook: alias pool of {count_pages:#x} pages ({} MiB) in {pages} of {} console models' counts, its page table moved to {table:#x}",
+        ?output, dedicated, tables = c.alias_page_table_uses.len(),
+        "hook: alias pool of {count_pages:#x} pages ({} MiB) in both console models' counts, its page table moved to {table:#x}",
         count_pages as usize >> 4,
-        c.alias_pages.len()
     );
+}
+
+/// Title code to change: where (an offset in the image), the bytes there
+/// and the bytes to go there.
+#[derive(Debug, PartialEq, Eq)]
+struct Site {
+    rva: usize,
+    old: Vec<u8>,
+    new: Vec<u8>,
+}
+
+/// Every place to change for an alias pool of `pages` pages whose page
+/// numbers lie at `table`, in the image at `base`: the instructions that
+/// address the table, then those that load the count.
+fn alias_sites(c: &larp_game::hooks::Capacities, base: usize, table: usize, pages: u32) -> Result<Vec<Site>, String> {
+    if pages > MOST_ALIAS_PAGES {
+        return Err(format!("{pages:#x} pages are more than the title can count ({MOST_ALIAS_PAGES:#x})"));
+    }
+    // An instruction that addresses the table, aimed at `to`.
+    let lea = |rva: usize, head: [u8; 3], to: usize| -> Option<Vec<u8>> {
+        let disp = i32::try_from(to as i64 - (base + rva + 7) as i64).ok()?;
+        Some([&head[..], &disp.to_le_bytes()].concat())
+    };
+    let mut sites = Vec::with_capacity(c.alias_page_table_uses.len() + c.alias_pages.len());
+    for &(rva, head) in &c.alias_page_table_uses {
+        let (Some(old), Some(new)) = (lea(rva, head, base + c.alias_page_table), lea(rva, head, table)) else {
+            return Err(format!("the table of ours is out of reach of title+{rva:#x}"));
+        };
+        sites.push(Site { rva, old, new });
+    }
+    for &(rva, opcode, count) in &c.alias_pages {
+        let load = |n: u32| [&[opcode][..], &n.to_le_bytes()].concat();
+        sites.push(Site { rva, old: load(count), new: load(pages) });
+    }
+    Ok(sites)
+}
+
+/// Changes every site or none: the page allocation fills the table the
+/// placer reads, and the count goes with both. All are compared
+/// (`matches`) before the first is written (`write(rva, old, new)`); if a
+/// write fails, those before it are put back. The error says what went
+/// wrong and which sites, if any, could not be put back.
+fn patch_all(
+    sites: &[Site],
+    matches: impl Fn(&Site) -> bool,
+    mut write: impl FnMut(usize, &[u8], &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    if let Some(s) = sites.iter().find(|s| !matches(s)) {
+        return Err(format!("the code at title+{:#x} is not what the table names; nothing changed", s.rva));
+    }
+    for (i, s) in sites.iter().enumerate() {
+        let Err(e) = write(s.rva, &s.old, &s.new) else { continue };
+        let stuck: Vec<String> = sites[..i]
+            .iter()
+            .filter_map(|s| write(s.rva, &s.new, &s.old).err().map(|e| format!("title+{:#x} ({e})", s.rva)))
+            .collect();
+        let back = if stuck.is_empty() {
+            format!("the {i} before it put back")
+        } else {
+            tracing::error!("hook: title code left half changed, the title may stop: {}", stuck.join(", "));
+            format!("of the {i} before it NOT put back: {}", stuck.join(", "))
+        };
+        return Err(format!("title+{:#x} not changed: {e}; {back}", s.rva));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod alias_pool_tests {
+    use super::{ALIAS_PAGES, ALIAS_PAGES_UHD, MOST_ALIAS_PAGES, RETAIL_BUILD, Site, alias_sites, patch_all};
+    use std::cell::RefCell;
+
+    const BASE: usize = 0x1_4000_0000;
+
+    fn capacities() -> &'static larp_game::hooks::Capacities {
+        larp_game::hooks::hooks(RETAIL_BUILD).and_then(|h| h.capacities.as_ref()).expect("the build's entry")
+    }
+
+    #[test]
+    fn every_place_of_the_table_and_the_count_is_changed() {
+        let c = capacities();
+        let table = BASE + 0x1000_0000;
+        let sites = alias_sites(c, BASE, table, ALIAS_PAGES_UHD).unwrap();
+        assert_eq!(sites.len(), c.alias_page_table_uses.len() + c.alias_pages.len());
+        for (s, &(rva, head)) in sites.iter().zip(&c.alias_page_table_uses) {
+            let aims_at = |code: &[u8]| (BASE + rva + 7).wrapping_add_signed(i32::from_le_bytes(code[3..].try_into().unwrap()) as isize);
+            assert_eq!((s.rva, &s.old[..3], &s.new[..3]), (rva, &head[..], &head[..]));
+            assert_eq!((aims_at(&s.old), aims_at(&s.new)), (BASE + c.alias_page_table, table));
+        }
+        for (s, &(rva, opcode, count)) in sites[c.alias_page_table_uses.len()..].iter().zip(&c.alias_pages) {
+            assert_eq!((s.rva, s.old[0], s.new[0]), (rva, opcode, opcode));
+            assert_eq!(s.old[1..], count.to_le_bytes());
+            assert_eq!(s.new[1..], ALIAS_PAGES_UHD.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn a_count_the_title_cannot_shift_is_refused() {
+        let c = capacities();
+        let table = BASE + 0x1000_0000;
+        for pages in [ALIAS_PAGES, ALIAS_PAGES_UHD, MOST_ALIAS_PAGES] {
+            assert_eq!(u64::from(pages << 16), u64::from(pages) << 16);
+            assert!(alias_sites(c, BASE, table, pages).is_ok());
+        }
+        assert_eq!(MOST_ALIAS_PAGES, 0xffff);
+        assert!(alias_sites(c, BASE, table, MOST_ALIAS_PAGES + 1).is_err());
+        assert!(alias_sites(c, BASE, BASE + (4 << 30), ALIAS_PAGES).is_err(), "a table out of the instructions' reach");
+    }
+
+    /// The code at each site.
+    fn image(sites: &[Site]) -> RefCell<Vec<(usize, Vec<u8>)>> {
+        RefCell::new(sites.iter().map(|s| (s.rva, s.old.clone())).collect())
+    }
+
+    /// [`patch_all`] on `image`; the writes in `fails` (where, the byte to be written) fail.
+    fn run(image: &RefCell<Vec<(usize, Vec<u8>)>>, sites: &[Site], fails: &[(usize, u8)]) -> Result<(), String> {
+        patch_all(
+            sites,
+            |s| image.borrow().iter().any(|(rva, code)| *rva == s.rva && *code == s.old),
+            |rva, old, new| {
+                if fails.contains(&(rva, new[0])) {
+                    return Err("protected".to_owned());
+                }
+                let mut image = image.borrow_mut();
+                let code = &mut image.iter_mut().find(|(r, _)| *r == rva).unwrap().1;
+                assert_eq!(code, old);
+                *code = new.to_vec();
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn the_sites_change_together_or_not_at_all() {
+        let sites: Vec<Site> = [0x10, 0x20, 0x30].map(|rva| Site { rva, old: vec![1], new: vec![2] }).into();
+        let code = |image: &RefCell<Vec<(usize, Vec<u8>)>>| image.borrow().iter().map(|(_, c)| c[0]).collect::<Vec<_>>();
+
+        let all = image(&sites);
+        assert_eq!(run(&all, &sites, &[]), Ok(()));
+        assert_eq!(code(&all), [2, 2, 2]);
+
+        // Another code at the last: seen before the first is written.
+        let other = image(&sites);
+        other.borrow_mut()[2].1 = vec![9];
+        assert!(run(&other, &sites, &[]).unwrap_err().contains("nothing changed"));
+        assert_eq!(code(&other), [1, 1, 9]);
+
+        // The last cannot be written: the two before it go back.
+        let part = image(&sites);
+        let e = run(&part, &sites, &[(0x30, 2)]).unwrap_err();
+        assert!(e.contains("title+0x30") && e.contains("the 2 before it put back"), "{e}");
+        assert_eq!(code(&part), [1, 1, 1]);
+
+        // And one of them cannot go back: that is said.
+        let stuck = image(&sites);
+        let e = run(&stuck, &sites, &[(0x30, 2), (0x10, 1)]).unwrap_err();
+        assert!(e.contains("NOT put back: title+0x10"), "{e}");
+        assert_eq!(code(&stuck), [2, 1, 1]);
+    }
 }
 
 /// `sub_140BC0380(this, size, slot)` as it was.
