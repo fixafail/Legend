@@ -826,9 +826,11 @@ pub fn capacities(blake3_hex: &str, base: usize) {
 
 /// Install after upscaler preparation, while the title is still stopped.
 /// An unknown device keeps the original limit without probing a second GPU.
-pub fn alias_capacity(blake3_hex: &str, base: usize, series_x: bool) {
+/// Where it cannot be done the title keeps its own pool. An error if its code
+/// was left half changed: the title must not run then.
+pub fn alias_capacity(blake3_hex: &str, base: usize, series_x: bool) -> anyhow::Result<()> {
     let Some(c) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.capacities.as_ref()) else {
-        return;
+        return Ok(());
     };
     let output = larp_hle::settings::requested_resolution();
     let dedicated = larp_hle::cardmem::adapter_memory_bytes();
@@ -837,21 +839,29 @@ pub fn alias_capacity(blake3_hex: &str, base: usize, series_x: bool) {
         Ok(table) => table,
         Err(e) => {
             tracing::warn!("hook: alias pool not enlarged: {e}");
-            return;
+            return Ok(());
         }
     };
-    let done = alias_sites(c, base, table, count_pages).and_then(|sites| {
+    let done = alias_sites(c, base, table, count_pages).map_err(NotPatched::AsItWas).and_then(|sites| {
         patch_all(
             &sites,
-            // SAFETY: the table is for this exact image (its hash), mapped at `base`.
-            |s| unsafe { std::slice::from_raw_parts((base + s.rva) as *const u8, s.old.len()) } == s.old,
+            // SAFETY: the table is for this exact image (its hash), mapped at `base`; every site is
+            // as long after the change as before it.
+            |s| unsafe { std::slice::from_raw_parts((base + s.rva) as *const u8, s.old.len()) }.to_vec(),
             // SAFETY: as above; whole instructions for as many, and no title code runs yet.
             |rva, old, new| unsafe { larp_loader::patch(base + rva, old, new) }.map_err(|e| e.to_string()),
         )
     });
-    if let Err(e) = done {
-        tracing::warn!("hook: alias pool not enlarged: {e}");
-        return;
+    match done {
+        Ok(()) => {}
+        Err(NotPatched::AsItWas(e)) => {
+            tracing::warn!("hook: alias pool not enlarged: {e}");
+            return Ok(());
+        }
+        Err(NotPatched::HalfChanged(e)) => {
+            tracing::error!("hook: title code left half changed: {e}");
+            anyhow::bail!("The game was not started: its code in memory was left half changed ({e}). Please start it again.");
+        }
     }
     // Only now: the count names the pool's allocation, and the title asks for it only if every
     // place that loads it was changed.
@@ -861,6 +871,16 @@ pub fn alias_capacity(blake3_hex: &str, base: usize, series_x: bool) {
         "hook: alias pool of {count_pages:#x} pages ({} MiB) in both console models' counts, its page table moved to {table:#x}",
         count_pages as usize >> 4,
     );
+    Ok(())
+}
+
+/// Why [`patch_all`] changed nothing, and what stands there now.
+#[derive(Debug, PartialEq, Eq)]
+enum NotPatched {
+    /// The title's own code at every site.
+    AsItWas(String),
+    /// Some sites changed and others not: the title must not run.
+    HalfChanged(String),
 }
 
 /// Title code to change: where (an offset in the image), the bytes there
@@ -899,38 +919,41 @@ fn alias_sites(c: &larp_game::hooks::Capacities, base: usize, table: usize, page
 }
 
 /// Changes every site or none: the page allocation fills the table the
-/// placer reads, and the count goes with both. All are compared
-/// (`matches`) before the first is written (`write(rva, old, new)`); if a
-/// write fails, those before it are put back. The error says what went
-/// wrong and which sites, if any, could not be put back.
+/// placer reads, and the count goes with both. All are compared (`code`, the
+/// bytes at a site) before the first is written (`write(rva, old, new)`); if
+/// a write fails, those before it are put back. What the error says of the
+/// code is read from it after that, not taken from the writes' word.
 fn patch_all(
     sites: &[Site],
-    matches: impl Fn(&Site) -> bool,
+    code: impl Fn(&Site) -> Vec<u8>,
     mut write: impl FnMut(usize, &[u8], &[u8]) -> Result<(), String>,
-) -> Result<(), String> {
-    if let Some(s) = sites.iter().find(|s| !matches(s)) {
-        return Err(format!("the code at title+{:#x} is not what the table names; nothing changed", s.rva));
+) -> Result<(), NotPatched> {
+    if let Some(s) = sites.iter().find(|s| code(s) != s.old) {
+        return Err(NotPatched::AsItWas(format!(
+            "the code at title+{:#x} is not what the table names; nothing changed",
+            s.rva
+        )));
     }
     for (i, s) in sites.iter().enumerate() {
         let Err(e) = write(s.rva, &s.old, &s.new) else { continue };
-        let stuck: Vec<String> = sites[..i]
+        let failed: Vec<String> = sites[..i]
             .iter()
-            .filter_map(|s| write(s.rva, &s.new, &s.old).err().map(|e| format!("title+{:#x} ({e})", s.rva)))
+            .filter_map(|s| write(s.rva, &s.new, &s.old).err().map(|e| format!("title+{:#x}: {e}", s.rva)))
             .collect();
-        let back = if stuck.is_empty() {
-            format!("the {i} before it put back")
+        let e = format!("title+{:#x} not changed: {e}", s.rva);
+        let other: Vec<String> = sites.iter().filter(|s| code(s) != s.old).map(|s| format!("title+{:#x}", s.rva)).collect();
+        return Err(if other.is_empty() {
+            NotPatched::AsItWas(format!("{e}; the {i} before it put back"))
         } else {
-            tracing::error!("hook: title code left half changed, the title may stop: {}", stuck.join(", "));
-            format!("of the {i} before it NOT put back: {}", stuck.join(", "))
-        };
-        return Err(format!("title+{:#x} not changed: {e}; {back}", s.rva));
+            NotPatched::HalfChanged(format!("{e}; NOT put back: {} [{}]", other.join(", "), failed.join("; ")))
+        });
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod alias_pool_tests {
-    use super::{ALIAS_PAGES, ALIAS_PAGES_UHD, MOST_ALIAS_PAGES, RETAIL_BUILD, Site, alias_sites, patch_all};
+    use super::{ALIAS_PAGES, ALIAS_PAGES_UHD, MOST_ALIAS_PAGES, NotPatched, RETAIL_BUILD, Site, alias_sites, patch_all};
     use std::cell::RefCell;
 
     const BASE: usize = 0x1_4000_0000;
@@ -976,10 +999,10 @@ mod alias_pool_tests {
     }
 
     /// [`patch_all`] on `image`; the writes in `fails` (where, the byte to be written) fail.
-    fn run(image: &RefCell<Vec<(usize, Vec<u8>)>>, sites: &[Site], fails: &[(usize, u8)]) -> Result<(), String> {
+    fn run(image: &RefCell<Vec<(usize, Vec<u8>)>>, sites: &[Site], fails: &[(usize, u8)]) -> Result<(), NotPatched> {
         patch_all(
             sites,
-            |s| image.borrow().iter().any(|(rva, code)| *rva == s.rva && *code == s.old),
+            |s| image.borrow().iter().find(|(rva, _)| *rva == s.rva).unwrap().1.clone(),
             |rva, old, new| {
                 if fails.contains(&(rva, new[0])) {
                     return Err("protected".to_owned());
@@ -1005,20 +1028,56 @@ mod alias_pool_tests {
         // Another code at the last: seen before the first is written.
         let other = image(&sites);
         other.borrow_mut()[2].1 = vec![9];
-        assert!(run(&other, &sites, &[]).unwrap_err().contains("nothing changed"));
+        assert!(matches!(run(&other, &sites, &[]), Err(NotPatched::AsItWas(e)) if e.contains("nothing changed")));
         assert_eq!(code(&other), [1, 1, 9]);
 
-        // The last cannot be written: the two before it go back.
-        let part = image(&sites);
-        let e = run(&part, &sites, &[(0x30, 2)]).unwrap_err();
-        assert!(e.contains("title+0x30") && e.contains("the 2 before it put back"), "{e}");
-        assert_eq!(code(&part), [1, 1, 1]);
+        // Each in turn cannot be written: the ones before it go back.
+        for (i, s) in sites.iter().enumerate() {
+            let part = image(&sites);
+            let Err(NotPatched::AsItWas(e)) = run(&part, &sites, &[(s.rva, 2)]) else { panic!("{i}") };
+            assert!(e.contains(&format!("title+{:#x}", s.rva)) && e.contains(&format!("the {i} before it put back")), "{e}");
+            assert_eq!(code(&part), [1, 1, 1]);
+        }
+    }
 
-        // And one of them cannot go back: that is said.
-        let stuck = image(&sites);
-        let e = run(&stuck, &sites, &[(0x30, 2), (0x10, 1)]).unwrap_err();
-        assert!(e.contains("NOT put back: title+0x10"), "{e}");
-        assert_eq!(code(&stuck), [2, 1, 1]);
+    /// Where a site cannot go back either the code is mixed, and only that is an error of its own:
+    /// the title does not run on it.
+    #[test]
+    fn code_left_half_changed_is_told_from_code_as_it_was() {
+        let sites: Vec<Site> = [0x10, 0x20, 0x30].map(|rva| Site { rva, old: vec![1], new: vec![2] }).into();
+        for (fails, stuck, left) in [
+            (&[(0x20, 2), (0x10, 1)][..], "NOT put back: title+0x10 [", [2, 1, 1]),
+            (&[(0x30, 2), (0x10, 1)], "NOT put back: title+0x10 [", [2, 1, 1]),
+            (&[(0x30, 2), (0x20, 1)], "NOT put back: title+0x20 [", [1, 2, 1]),
+            (&[(0x30, 2), (0x10, 1), (0x20, 1)], "NOT put back: title+0x10, title+0x20 [", [2, 2, 1]),
+        ] {
+            let image = image(&sites);
+            let Err(NotPatched::HalfChanged(e)) = run(&image, &sites, fails) else { panic!("{fails:?}") };
+            assert!(e.contains(stuck) && e.contains("protected"), "{e}");
+            assert_eq!(image.borrow().iter().map(|(_, c)| c[0]).collect::<Vec<_>>(), left);
+        }
+
+        // A write that says it failed but changed the code, and one back that says it worked and did
+        // not: the code is read again, so neither passes for the title's own.
+        let code = RefCell::new(vec![1u8, 1]);
+        let two = &sites[..2];
+        let at = |s: &Site| vec![code.borrow()[s.rva / 0x10 - 1]];
+        let half = patch_all(two, at, |rva, _, new| {
+            code.borrow_mut()[rva / 0x10 - 1] = new[0];
+            if rva == 0x20 { Err("torn".to_owned()) } else { Ok(()) }
+        });
+        assert!(matches!(half, Err(NotPatched::HalfChanged(e)) if e.contains("title+0x20")));
+        *code.borrow_mut() = vec![1, 1];
+        let half = patch_all(two, at, |rva, _, new| {
+            if rva != 0x10 {
+                return Err("protected".to_owned());
+            }
+            if new[0] == 2 {
+                code.borrow_mut()[0] = 2;
+            }
+            Ok(())
+        });
+        assert!(matches!(half, Err(NotPatched::HalfChanged(e)) if e.contains("NOT put back: title+0x10")));
     }
 }
 
