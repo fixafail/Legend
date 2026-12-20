@@ -7,10 +7,12 @@
 // please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
 
 //! DLSS Ray Reconstruction in the launcher: an experimental switch, off by default, that the next
-//! start of the game takes (`LARP_RR=on`). The game decides for itself whether it can run: without
-//! `nvngx_dlssd.dll`, without an RTX card or on a driver that refuses it, DLSS Super Resolution
-//! runs and the title is not patched (`larp_gpu::rr`). This module only says beforehand what is
-//! missing. Legend ships no NVIDIA library.
+//! start of the game takes (`LARP_RR=on`), and only where `nvngx_dlssd.dll` is there: without it the
+//! game is not asked, so DLSS Super Resolution runs and the title is not patched. That has to be
+//! decided here, because NVIDIA's newer drivers bring a library of their own (`ngx-builtins`,
+//! 310.9.0 with driver 621.47) that NGX takes where the folder has none. Without an RTX card or on a
+//! driver that refuses it the game does the same by itself (`larp_gpu::rr`). Legend ships no NVIDIA
+//! library.
 
 use crate::config::LauncherConfig;
 use crate::settings_ini::GraphicsSettings;
@@ -18,6 +20,13 @@ use crate::system_probe::{GpuVendor, HardwareProbe, NvidiaArch, classify_nvidia_
 
 /// NVIDIA's Ray Reconstruction library, which the player adds.
 pub const LIBRARY: &str = "nvngx_dlssd.dll";
+
+/// Whether [`LIBRARY`] is where the game looks for DLSS's libraries: in the DLSS folder or beside
+/// the program.
+pub fn library_present(cfg: &LauncherConfig) -> bool {
+    let beside = cfg.resolved_runtime_root();
+    cfg.resolved_dlss_dir().into_iter().chain([beside]).any(|dir| dir.join(LIBRARY).is_file())
+}
 
 /// What the launcher can tell about the next start, the first that applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,11 +57,10 @@ fn dlss_chosen(gfx: &GraphicsSettings) -> bool {
     matches!(gfx.upscaler.trim().to_ascii_lowercase().as_str(), "" | "default" | "dlss")
 }
 
-/// What the game is started with: only where the switch is on and DLSS is the upscaler asked for.
-/// A missing library does not hold it back: the game then runs DLSS Super Resolution and its log
-/// says why.
+/// What the game is started with: only where the switch is on, DLSS is the upscaler asked for and
+/// [`LIBRARY`] is there.
 pub fn env(cfg: &LauncherConfig, gfx: &GraphicsSettings) -> Option<(String, String)> {
-    (cfg.ray_reconstruction && dlss_chosen(gfx)).then(|| ("LARP_RR".to_owned(), "on".to_owned()))
+    (cfg.ray_reconstruction && dlss_chosen(gfx) && library_present(cfg)).then(|| ("LARP_RR".to_owned(), "on".to_owned()))
 }
 
 #[cfg(test)]
@@ -92,14 +100,22 @@ mod tests {
     }
 
     #[test]
-    fn the_game_is_told_only_where_the_switch_is_on_and_dlss_is_the_upscaler() {
+    fn the_game_is_told_only_where_the_switch_is_on_dlss_is_the_upscaler_and_the_library_is_there() {
+        let dir = std::env::temp_dir().join(format!("legend-rr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(LIBRARY);
+        std::fs::write(&file, b"test").unwrap();
+        let dlss_path = dir.to_string_lossy().into_owned();
+
         // Off by default, also for a settings file from before the switch.
         assert!(!LauncherConfig::default().ray_reconstruction);
         let old: LauncherConfig = serde_json::from_str(r#"{"hdr10":true}"#).unwrap();
         assert!(old.hdr10 && !old.ray_reconstruction);
+        let old = LauncherConfig { dlss_path: dlss_path.clone(), ..old };
+        assert!(library_present(&old));
         assert_eq!(env(&old, &upscaler("dlss")), None);
 
-        let on = LauncherConfig { ray_reconstruction: true, ..LauncherConfig::default() };
+        let on = LauncherConfig { ray_reconstruction: true, dlss_path, ..LauncherConfig::default() };
         let kept: LauncherConfig = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
         assert!(kept.ray_reconstruction);
         let asked = Some(("LARP_RR".to_owned(), "on".to_owned()));
@@ -107,5 +123,11 @@ mod tests {
         assert_eq!(env(&kept, &upscaler("default")), asked);
         assert_eq!(env(&kept, &upscaler("fsr")), None);
         assert_eq!(env(&kept, &upscaler("off")), None);
+
+        // Without the library the game is not asked, also where the driver has one of its own.
+        std::fs::remove_file(&file).unwrap();
+        assert!(!library_present(&kept));
+        assert_eq!(env(&kept, &upscaler("dlss")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

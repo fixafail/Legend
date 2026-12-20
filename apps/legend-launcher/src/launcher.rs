@@ -747,8 +747,14 @@ mod tests {
             skip_game_intro: true,
             disable_dof: true,
             ray_reconstruction: true,
+            dlss_path: base.join("dlss").to_string_lossy().into_owned(),
             ..cfg.clone()
         };
+        // Ray Reconstruction is asked for only once its library is there.
+        let plan = LaunchPlan::build(&opted_in, &gfx, 8.0, false, false).unwrap();
+        assert!(!plan.envs.iter().any(|(k, _)| k == "LARP_RR"));
+        fs::create_dir_all(base.join("dlss")).unwrap();
+        fs::write(base.join("dlss").join(crate::ray_reconstruction::LIBRARY), b"test").unwrap();
         let plan = LaunchPlan::build(&opted_in, &gfx, 8.0, false, false).unwrap();
         assert!(plan.show_cold_intro);
         for (key, value) in [("LARP_HDR", "1"), ("LARP_HDR_PAPER_WHITE", "240"), ("LARP_SKIP_INTRO", "1"), ("LARP_DISABLE_DOF", "1"), ("LARP_RR", "on")] {

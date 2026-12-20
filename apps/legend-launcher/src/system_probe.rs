@@ -264,8 +264,7 @@ pub fn inspect_system(cfg: &LauncherConfig, settings_pipeline_dir: &str) -> Hard
     let dlss_present = dll_present(dlss_dir.as_deref(), Some(&runtime_root), "nvngx_dlss.dll");
     let dlss_fg_present = dll_present(dlss_dir.as_deref(), Some(&runtime_root), "nvngx_dlssg.dll")
         || dll_present(streamline_dir.as_deref(), None, "nvngx_dlssg.dll");
-    let dlss_rr_present =
-        dll_present(dlss_dir.as_deref(), Some(&runtime_root), crate::ray_reconstruction::LIBRARY);
+    let dlss_rr_present = crate::ray_reconstruction::library_present(cfg);
     let streamline_present = streamline_dir.is_some();
     let hags = hags_state(kernel_hags, registry_hags_mode());
     let fsr_dir = runtime_root.join("fsr");
