@@ -62,7 +62,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::Interface;
 
@@ -261,6 +261,8 @@ fn give(wanted: u8) {
             }
         }
     };
+    // A mode set anew is a new chance for the driver's sleep.
+    *sleep_guard() = SleepGuard::default();
     ACTIVE.store(active, Relaxed);
     GIVEN.store(wanted, Relaxed);
 }
@@ -418,6 +420,39 @@ fn sleep_override() -> Option<bool> {
     })
 }
 
+/// A sleep longer than this is not pacing any more: the driver sleeps for a part of a frame (33 ms
+/// was the longest of all our measured runs), and this is the whole of one at 4 fps.
+const LONG_SLEEP: Duration = Duration::from_millis(250);
+/// So many long sleeps in a row and the driver is taken to hang. One alone, or a few with others
+/// between them, also comes of a loading screen or a window being moved.
+const LONG_SLEEPS: u32 = 5;
+
+/// Looks after the driver's sleep: where it holds the title's update thread for long again and
+/// again, the game is better off without it. (A sleep that never returns cannot be helped here:
+/// its thread is in the driver.)
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SleepGuard {
+    /// Long sleeps since the last that was not.
+    long: u32,
+    /// No sleeps any more, until the mode changes.
+    given_up: bool,
+}
+
+impl SleepGuard {
+    /// A sleep of `took` is over. True for the one that has the sleeps given up.
+    fn slept(&mut self, took: Duration) -> bool {
+        self.long = if took > LONG_SLEEP { self.long + 1 } else { 0 };
+        let give_up = !self.given_up && self.long >= LONG_SLEEPS;
+        self.given_up |= give_up;
+        give_up
+    }
+}
+
+fn sleep_guard() -> std::sync::MutexGuard<'static, SleepGuard> {
+    static GUARD: Mutex<SleepGuard> = Mutex::new(SleepGuard { long: 0, given_up: false });
+    GUARD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Whether [`tick_begin`] invokes the driver's pre-tick sleep (`LARP_REFLEX_SLEEP`).
 /// By default (`LARP_REFLEX_SLEEP` unset), pre-tick sleep is enabled in
 /// [`Mode::Boost`] and while NVIDIA Streamline DLSS-G generates frames (its
@@ -433,7 +468,7 @@ fn sleep_enabled() -> bool {
 pub fn tick_begin() {
     let Some(api) = api() else { return };
     let frame = number();
-    if sleep_enabled() {
+    if sleep_enabled() && !sleep_guard().given_up {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let refused = if api.streamline {
@@ -445,7 +480,17 @@ pub fn tick_begin() {
         if refused {
             REFUSED.fetch_add(1, Relaxed);
         }
-        slept(before.elapsed().as_micros() as u64);
+        let took = before.elapsed();
+        slept(took.as_micros() as u64);
+        if sleep_guard().slept(took) {
+            tracing::warn!(
+                through_streamline = api.streamline,
+                "Reflex: the driver held the update thread for more than {} ms {LONG_SLEEPS} times in a row (the last \
+                 for {:.0} ms); no more sleeps before a game tick until the mode changes, the markers go on",
+                LONG_SLEEP.as_millis(),
+                took.as_secs_f64() * 1e3,
+            );
+        }
     }
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
@@ -612,7 +657,35 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mode, parse_sleep_override, sleep_enabled_for};
+    use super::{LONG_SLEEP, LONG_SLEEPS, Mode, SleepGuard, parse_sleep_override, sleep_enabled_for};
+    use std::time::Duration;
+
+    #[test]
+    fn only_a_sleep_that_hangs_again_and_again_is_given_up() {
+        let mut guard = SleepGuard::default();
+        // Pacing, also that of generated frames and at a low frame rate, for an hour and more.
+        for i in 0..500_000u64 {
+            assert!(!guard.slept(Duration::from_micros(i % 250_001)));
+        }
+        assert_eq!(guard, SleepGuard::default());
+        // Single long ones, and rows one short of it.
+        for _ in 0..100 {
+            for _ in 1..LONG_SLEEPS {
+                assert!(!guard.slept(Duration::from_secs(2)));
+            }
+            assert!(!guard.slept(LONG_SLEEP), "the limit itself is not over it");
+            assert!(!guard.given_up);
+        }
+        // A row of them: given up, and said once.
+        let said: Vec<bool> = (0..LONG_SLEEPS + 2).map(|_| guard.slept(Duration::from_millis(251))).collect();
+        assert_eq!(said.iter().position(|&s| s), Some(LONG_SLEEPS as usize - 1));
+        assert_eq!(said.iter().filter(|&&s| s).count(), 1);
+        assert!(guard.given_up);
+        // A short one after it changes nothing; a change of the mode (`give`) starts anew.
+        assert!(!guard.slept(Duration::ZERO) && guard.given_up);
+        guard = SleepGuard::default();
+        assert!(!guard.slept(Duration::from_secs(1)) && !guard.given_up);
+    }
 
     #[test]
     fn reflex_sleep_defaults_off_in_on_mode_on_in_boost_and_honors_override() {
