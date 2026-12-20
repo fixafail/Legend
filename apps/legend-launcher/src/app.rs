@@ -676,6 +676,7 @@ impl LegendApp {
             &self.gfx,
             self.hw.vram_gib(),
             self.hw.hags == Some(true),
+            ray_reconstruction::wanted(&self.cfg, &self.hw, &self.gfx),
             false,
         ) {
             Ok(plan) => {

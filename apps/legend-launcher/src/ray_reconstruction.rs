@@ -57,10 +57,13 @@ pub fn dlss_chosen(gfx: &GraphicsSettings) -> bool {
     matches!(gfx.upscaler.trim().to_ascii_lowercase().as_str(), "" | "default" | "dlss")
 }
 
-/// What the game is started with: only where the switch is on, DLSS is the upscaler asked for and
-/// [`LIBRARY`] is there.
-pub fn env(cfg: &LauncherConfig, gfx: &GraphicsSettings) -> Option<(String, String)> {
-    (cfg.ray_reconstruction && dlss_chosen(gfx) && library_present(cfg)).then(|| ("LARP_RR".to_owned(), "on".to_owned()))
+/// The variable the game takes the switch from.
+pub const VARIABLE: &str = "LARP_RR";
+
+/// Whether the game is started with it: where the switch is on and the card beside it says
+/// [`RrState::Ready`].
+pub fn wanted(cfg: &LauncherConfig, hw: &HardwareProbe, gfx: &GraphicsSettings) -> bool {
+    cfg.ray_reconstruction && state(hw, gfx) == RrState::Ready
 }
 
 #[cfg(test)]
@@ -101,7 +104,7 @@ mod tests {
     }
 
     #[test]
-    fn the_game_is_told_only_where_the_switch_is_on_dlss_is_the_upscaler_and_the_library_is_there() {
+    fn the_game_is_told_only_where_the_switch_is_on_and_the_card_says_ready() {
         let dir = std::env::temp_dir().join(format!("legend-rr-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join(LIBRARY);
@@ -114,21 +117,22 @@ mod tests {
         assert!(old.hdr10 && !old.ray_reconstruction);
         let old = LauncherConfig { dlss_path: dlss_path.clone(), ..old };
         assert!(library_present(&old));
-        assert_eq!(env(&old, &upscaler("dlss")), None);
+        assert!(!wanted(&old, &rtx(), &upscaler("dlss")));
 
         let on = LauncherConfig { ray_reconstruction: true, dlss_path, ..LauncherConfig::default() };
         let kept: LauncherConfig = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
         assert!(kept.ray_reconstruction);
-        let asked = Some(("LARP_RR".to_owned(), "on".to_owned()));
-        assert_eq!(env(&kept, &upscaler("dlss")), asked);
-        assert_eq!(env(&kept, &upscaler("default")), asked);
-        assert_eq!(env(&kept, &upscaler("fsr")), None);
-        assert_eq!(env(&kept, &upscaler("off")), None);
+        assert!(wanted(&kept, &rtx(), &upscaler("dlss")) && wanted(&kept, &rtx(), &upscaler("default")));
+        assert!(!wanted(&kept, &rtx(), &upscaler("fsr")) && !wanted(&kept, &rtx(), &upscaler("off")));
+        // A switch left on from before, with DLSS itself gone since, or another card in the PC.
+        assert!(!wanted(&kept, &HardwareProbe { dlss_present: false, ..rtx() }, &upscaler("dlss")));
+        let amd = HardwareProbe { gpu_name: "AMD Radeon RX 7900 XTX".to_owned(), gpu_vendor: GpuVendor::Amd, ..rtx() };
+        assert!(!wanted(&kept, &amd, &upscaler("dlss")));
 
         // Without the library the game is not asked, also where the driver has one of its own.
         std::fs::remove_file(&file).unwrap();
         assert!(!library_present(&kept));
-        assert_eq!(env(&kept, &upscaler("dlss")), None);
+        assert!(!wanted(&kept, &HardwareProbe { dlss_rr_present: library_present(&kept), ..rtx() }, &upscaler("dlss")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

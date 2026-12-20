@@ -29,6 +29,7 @@ use crate::c64_intro::{
     run_native_gdi_window, should_show_cold_intro, status_from_log_line,
 };
 use crate::config::{DlssFgBackend, LauncherConfig, c64_hud_title};
+use crate::ray_reconstruction::VARIABLE as RR_VARIABLE;
 use crate::settings_ini::GraphicsSettings;
 use crate::system_probe::inspect_cache;
 
@@ -47,11 +48,13 @@ pub struct LaunchPlan {
 
 impl LaunchPlan {
     /// Builds a validated `LaunchPlan` from the current launcher and graphics settings.
+    /// `ray_reconstruction` is [`crate::ray_reconstruction::wanted`].
     pub fn build(
         cfg: &LauncherConfig,
         gfx: &GraphicsSettings,
         vram_gib: f64,
         hags_enabled: bool,
+        ray_reconstruction: bool,
         prewarm_requested: bool,
     ) -> Result<Self> {
         let runtime_exe = cfg
@@ -123,7 +126,9 @@ impl LaunchPlan {
         if cfg.skip_game_intro {
             envs.push(("LARP_SKIP_INTRO".to_owned(), "1".to_owned()));
         }
-        envs.extend(crate::ray_reconstruction::env(cfg, gfx));
+        if ray_reconstruction {
+            envs.push((RR_VARIABLE.to_owned(), "on".to_owned()));
+        }
 
         let fps_cap = cfg.frame_rate_cap.trim();
         if !fps_cap.is_empty() && !fps_cap.eq_ignore_ascii_case("default") {
@@ -154,6 +159,16 @@ impl LaunchPlan {
         })
     }
 
+    /// Adds [`Self::envs`] to the launcher's own environment, which the game inherits. But for the
+    /// Ray Reconstruction switch: it is the launcher's word, so one set outside does not turn it on
+    /// where the switch is off or the library is missing. (A start without the launcher takes it.)
+    fn give_environment(&self, cmd: &mut Command) {
+        cmd.env_remove(RR_VARIABLE);
+        for (k, v) in &self.envs {
+            cmd.env(k, v);
+        }
+    }
+
     /// Spawns `Legend-FAC.exe prewarm <game_dir>` with piped stdout for live C64 progress
     /// and stderr captured to `<logs_dir>/prewarm.log` so startup/GPU errors are never lost.
     pub fn spawn_prewarm(&self) -> Result<(Child, PathBuf)> {
@@ -171,9 +186,7 @@ impl LaunchPlan {
             .stdout(Stdio::piped())
             .stderr(Stdio::from(err_file));
 
-        for (k, v) in &self.envs {
-            cmd.env(k, v);
-        }
+        self.give_environment(&mut cmd);
 
         #[cfg(windows)]
         {
@@ -207,9 +220,7 @@ impl LaunchPlan {
             .stdout(Stdio::from(log_stdout))
             .stderr(Stdio::from(log_stderr));
 
-        for (k, v) in &self.envs {
-            cmd.env(k, v);
-        }
+        self.give_environment(&mut cmd);
 
         #[cfg(windows)]
         {
@@ -725,7 +736,7 @@ mod tests {
         let check_launch = |cfg: &LauncherConfig| {
             assert_eq!(cfg.resolved_cache_dir(), expected);
             assert_eq!(cfg.checked_cache_dir().unwrap(), expected);
-            let plan = LaunchPlan::build(cfg, &GraphicsSettings::default(), 16.0, false, false).unwrap();
+            let plan = LaunchPlan::build(cfg, &GraphicsSettings::default(), 16.0, false, false, false).unwrap();
             assert!(plan.envs.iter().any(|(k, v)| k == "LARP_CACHE_DIR" && Path::new(v) == expected));
             assert_eq!(cfg.resolved_data_dir(), storage.join("data"));
             assert!(plan.envs.iter().any(|(k, v)| k == "LARP_DATA_DIR" && Path::new(v) == storage.join("data")));
@@ -740,7 +751,7 @@ mod tests {
             pipeline_cache_dir: game.join("assets").display().to_string(),
             ..GraphicsSettings::default()
         };
-        assert!(LaunchPlan::build(&cfg, &assets, 16.0, false, false).is_err());
+        assert!(LaunchPlan::build(&cfg, &assets, 16.0, false, false, false).is_err());
         assert_eq!(cfg.choose_cache(Some(&port.join("cache"))).is_ok(), nested);
         cfg.choose_cache(Some(&local.join("ssd"))).unwrap();
         cfg.choose_cache(None).unwrap();
@@ -779,10 +790,10 @@ mod tests {
 
         // Empty cache => cold => show_cold_intro == true & needs_shader_prewarm == true.
         // Simulated 8 GB GPU (e.g. RTX 3060 8 GB) with default Auto -> LARP_MAX_TEXTURE_DIM=1024.
-        let plan_cold = LaunchPlan::build(&cfg, &gfx, 8.0, false, false).unwrap();
+        let plan_cold = LaunchPlan::build(&cfg, &gfx, 8.0, false, false, false).unwrap();
         assert!(plan_cold.show_cold_intro);
         let invalid = LauncherConfig { cache_dir: game_dir.display().to_string(), ..cfg.clone() };
-        assert!(LaunchPlan::build(&invalid, &gfx, 8.0, false, false).is_err());
+        assert!(LaunchPlan::build(&invalid, &gfx, 8.0, false, false, false).is_err());
         assert!(!plan_cold.envs.iter().any(|(k, _)| k.starts_with("LARP_HDR") || k.starts_with("LARP_RR") || k == "LARP_SKIP_INTRO" || k == "LARP_DISABLE_DOF"));
         let opted_in = LauncherConfig {
             hdr10: true,
@@ -793,12 +804,18 @@ mod tests {
             dlss_path: base.join("dlss").to_string_lossy().into_owned(),
             ..cfg.clone()
         };
-        // Ray Reconstruction is asked for only once its library is there.
-        let plan = LaunchPlan::build(&opted_in, &gfx, 8.0, false, false).unwrap();
+        // Where Ray Reconstruction is not to run, the game is not told so by somebody else either.
+        let given = |plan: &LaunchPlan| {
+            let mut cmd = Command::new("game.exe");
+            cmd.env("LARP_RR", "on");
+            plan.give_environment(&mut cmd);
+            cmd.get_envs().find(|(k, _)| *k == "LARP_RR").unwrap().1.map(|v| v.to_string_lossy().into_owned())
+        };
+        let plan = LaunchPlan::build(&opted_in, &gfx, 8.0, false, false, false).unwrap();
         assert!(!plan.envs.iter().any(|(k, _)| k == "LARP_RR"));
-        fs::create_dir_all(base.join("dlss")).unwrap();
-        fs::write(base.join("dlss").join(crate::ray_reconstruction::LIBRARY), b"test").unwrap();
-        let plan = LaunchPlan::build(&opted_in, &gfx, 8.0, false, false).unwrap();
+        assert_eq!(given(&plan), None);
+        let plan = LaunchPlan::build(&opted_in, &gfx, 8.0, false, true, false).unwrap();
+        assert_eq!(given(&plan).as_deref(), Some("on"));
         assert!(plan.show_cold_intro);
         for (key, value) in [("LARP_HDR", "1"), ("LARP_HDR_PAPER_WHITE", "240"), ("LARP_SKIP_INTRO", "1"), ("LARP_DISABLE_DOF", "1"), ("LARP_RR", "on")] {
             assert!(plan.envs.iter().any(|(k, v)| k == key && v == value));
@@ -824,7 +841,7 @@ mod tests {
         fs::write(cache_dir.join("shaders").join("s1.dxil"), b"dxil").unwrap();
         fs::write(cache_dir.join("pipelines").join("created-pipelines.bin"), b"VICPSOS1").unwrap();
         // Simulated 16 GB GPU (e.g. RTX 4080) with default Auto -> no cap (full quality).
-        let plan_warm = LaunchPlan::build(&cfg, &gfx, 16.0, true, false).unwrap();
+        let plan_warm = LaunchPlan::build(&cfg, &gfx, 16.0, true, false, false).unwrap();
         assert!(!plan_warm.show_cold_intro);
         assert!(!plan_warm.needs_shader_prewarm);
         assert!(
@@ -918,15 +935,15 @@ mod tests {
         };
         let has = |plan: &LaunchPlan| plan.envs.iter().any(|(k, _)| k == "LARP_NO_TEARING");
 
-        let plain = LaunchPlan::build(&cfg, &GraphicsSettings::default(), 16.0, true, false).unwrap();
+        let plain = LaunchPlan::build(&cfg, &GraphicsSettings::default(), 16.0, true, false, false).unwrap();
         assert!(has(&plain), "default launch must be tear-free: {:?}", plain.envs);
 
         let fg = GraphicsSettings { frame_generation: "2x".to_owned(), ..GraphicsSettings::default() };
-        let fg_plan = LaunchPlan::build(&cfg, &fg, 16.0, true, false).unwrap();
+        let fg_plan = LaunchPlan::build(&cfg, &fg, 16.0, true, false, false).unwrap();
         assert!(!has(&fg_plan), "FG launch keeps ALLOW_TEARING: {:?}", fg_plan.envs);
 
         let tearing = LauncherConfig { allow_tearing: true, ..cfg };
-        let tear_plan = LaunchPlan::build(&tearing, &GraphicsSettings::default(), 16.0, true, false).unwrap();
+        let tear_plan = LaunchPlan::build(&tearing, &GraphicsSettings::default(), 16.0, true, false, false).unwrap();
         assert!(!has(&tear_plan), "Allow Tearing must not pass LARP_NO_TEARING: {:?}", tear_plan.envs);
 
         let _ = fs::remove_dir_all(&base);
