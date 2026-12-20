@@ -543,10 +543,33 @@ pub fn validate_github_https_url(url: &str) -> Result<()> {
     Ok(())
 }
 
+/// A request that ran into its time limit before the server had it: there is no answer, and not a
+/// byte of one.
+#[derive(Debug)]
+struct NotSentInTime(u32);
+
+impl std::fmt::Display for NotSentInTime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "WinHttpSendRequest failed (err {})", self.0)
+    }
+}
+
+impl std::error::Error for NotSentInTime {}
+
+/// What `get` brings, asked a second time where the first request was [`NotSentInTime`]. On two
+/// PCs the first download of the DLSS files ended there, and the next one went through at once.
+fn once_more_if_not_sent<T>(mut get: impl FnMut() -> Result<T>) -> Result<T> {
+    match get() {
+        Err(e) if e.is::<NotSentInTime>() => get(),
+        first => first,
+    }
+}
+
 /// The body of a file on GitHub, over HTTPS. What it holds is the caller's to prove.
 pub(crate) fn download_from_github(url: &str, progress_bytes: Arc<AtomicU64>) -> Result<Vec<u8>> {
     validate_github_https_url(url)?;
-    let response = winhttp_get_bytes(url, 5_000, 30_000, false, Some(progress_bytes))?;
+    let response =
+        once_more_if_not_sent(|| winhttp_get_bytes(url, 5_000, 30_000, false, Some(progress_bytes.clone())))?;
     ensure!(response.status == 200, "GitHub answered HTTP {}", response.status);
     Ok(response.body)
 }
@@ -842,7 +865,7 @@ fn winhttp_get_bytes(
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_FLAG_SECURE,
+        ERROR_WINHTTP_TIMEOUT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_FLAG_SECURE,
         WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
         WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders,
         WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
@@ -947,7 +970,13 @@ fn winhttp_get_bytes(
             0,
         )
     };
-    ensure!(sent != 0, "WinHttpSendRequest failed (err {})", unsafe { GetLastError() });
+    if sent == 0 {
+        let code = unsafe { GetLastError() };
+        if code == ERROR_WINHTTP_TIMEOUT {
+            return Err(NotSentInTime(code).into());
+        }
+        bail!("WinHttpSendRequest failed (err {code})");
+    }
 
     let recv = unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) };
     ensure!(recv != 0, "WinHttpReceiveResponse failed (err {})", unsafe { GetLastError() });
@@ -1238,6 +1267,27 @@ mod tests {
         assert_ne!(p1, p2);
 
         let _ = fs::remove_dir_all(&stage);
+    }
+
+    #[test]
+    fn a_request_that_was_not_sent_in_time_is_made_once_more() {
+        let run = |answers: &[Result<u32, u32>]| {
+            let mut asked = 0;
+            let got = once_more_if_not_sent(|| {
+                asked += 1;
+                match answers[asked - 1] {
+                    Ok(v) => Ok(v),
+                    Err(12002) => Err(NotSentInTime(12002).into()),
+                    Err(code) => bail!("WinHttpSendRequest failed (err {code})"),
+                }
+            });
+            (got.map_err(|e| format!("{e:#}")), asked)
+        };
+        assert_eq!(run(&[Ok(1)]), (Ok(1), 1));
+        assert_eq!(run(&[Err(12002), Ok(2)]), (Ok(2), 2));
+        // Never a third time, and the reason stays the one the player can look up.
+        assert_eq!(run(&[Err(12002), Err(12002)]), (Err("WinHttpSendRequest failed (err 12002)".to_owned()), 2));
+        assert_eq!(run(&[Err(12029), Ok(3)]), (Err("WinHttpSendRequest failed (err 12029)".to_owned()), 1));
     }
 
     #[test]
