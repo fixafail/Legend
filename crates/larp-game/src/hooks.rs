@@ -1415,6 +1415,15 @@ pub struct Hooks {
     pub audio_anti_crackle: Option<AudioAntiCrackle>,
     pub first_person: Option<FirstPerson>,
     pub q3_guard: Option<Q3Guard>,
+    /// The jump (`ja`) to where the title turns the last frame's camera towards
+    /// this one when the turn between them is above a rate (the title's default is
+    /// 220 degrees a second, read in Ghidra) times the frame's time. Motion
+    /// vectors are made from that clamped camera, so a fast turn gets motion
+    /// vectors far too short, and the upscaler and frame generation smear and
+    /// break up what moves with the camera. Made nops (`apps/larp` `hooks.rs`
+    /// `turn_limit`). From larp-more-better and VODKA (larpcity/larp PR #3362),
+    /// as 808squigg/Fidelity 1.4.2 has it (GPL-3.0-or-later).
+    pub turn_limit: Option<Load>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2212,6 +2221,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         tile_buf_b: 0x876_E680,
         tile_view_b: 0x876_E6A0,
     }),
+    // `ja +326h` in the function at title+0x874E80 becomes nops.
+    turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2359,5 +2370,22 @@ mod tests {
         assert_eq!(a.inline_mix_rva, 0x43A_64DD);
         assert_eq!(a.underrun_cmp_rva, 0x43A_E4A5);
         assert_eq!(a.audio_thread.rva, 0x1E9_5040);
+    }
+
+    /// The turn limit is one `ja rel32` made nops of the same length: the way
+    /// of a slow turn, with nothing else in the function moved.
+    #[test]
+    fn the_turn_limit_is_a_ja_made_nops_of_its_length() {
+        for h in HOOKS {
+            let Some(l) = h.turn_limit else { continue };
+            assert_eq!(l.old.len(), l.new.len());
+            assert_eq!(l.old[..2], [0x0F, 0x87], "a ja rel32");
+            assert!(l.new.iter().all(|&b| b == 0x90));
+        }
+        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.turn_limit)
+            .expect("the build's entry");
+        assert_eq!(l.rva, 0x87_52D4);
+        assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
     }
 }

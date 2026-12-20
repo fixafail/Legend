@@ -364,3 +364,14 @@ Each is credited beside the code it contributed to.
   controller haptics and triggers, movie skip (written by C-GDev, fork PR 613).
 - **VGLALALA/vodka-rdna** (#80, ddxsuperman) and **VictoryX-dev/Revive** (#107):
   DirectStorage staging floor.
+
+## Water reflections at full resolution, ray pre-pass waves and the camera's turn limit
+
+The five rules for `CS_TemporalResolve2_Water` (`9a33a94e28209a2f`) and the dispatch of its full-size record
+(`crates/larp-gpu/src/draw/water.rs`) come from [skuza-oss/vodka 0.7.3](https://github.com/skuza-oss/vodka) (8ae22b0): Nerr
+(larp-nerr f73e22b) via aqu1nex (VODKA #533), the history and store rules by PoolBoyVI (VODKA #1285), and TibixDev
+(larp-amd #720). Running `CS_RayPrePass_Opaque_SSR` (`7168dd781ca7efb9`) and `CS_RayPrePass_Alpha` (`d2b169b82f67ec5b`)
+as whole console waves follows larpcity/larp #4059 (issue #2935). Taking away the title's limit on the camera's turn between
+two frames follows larp-more-better and VODKA (larpcity/larp PR #3362). All were taken in the form 808squigg/Fidelity 1.4.2
+(4d6b8d4) has them; all are GPL-3.0-or-later. Legend read the jump and the title's limit in Ghidra from the 1.0.2.1 image, and
+leaves `CS_RayPrePass_Opaque` (`fd8393c7f4e0e3da`) as it is: its translation keeps every branch the other two leave out.

@@ -2833,6 +2833,28 @@ pub fn q3_guard(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Takes away the title's limit on the camera's turn between two frames
+/// (220 degrees a second by the title's default), which makes the motion
+/// vectors of fast turns far too short: DLSS and frame generation then smear
+/// and break up what moves with the camera. From larp-more-better and VODKA
+/// (larpcity/larp PR #3362), as 808squigg/Fidelity 1.4.2 has it
+/// (GPL-3.0-or-later). Call before the title runs.
+pub fn turn_limit(blake3_hex: &str, base: usize) {
+    let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
+        tracing::warn!("hook: none for this build (turn limit): the motion vectors of fast turns stay short");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; the bytes are checked before they are changed.
+    match unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
+        Err(e) => tracing::warn!(
+            "hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short",
+            l.rva
+        ),
+    }
+}
+
 /// Detours the title's settings apply and its settings manager's update
 /// in the image at `base`, if it is a build we have them for: the layer's
 /// settings (the settings file and the menu, `larp_hle::settings`,

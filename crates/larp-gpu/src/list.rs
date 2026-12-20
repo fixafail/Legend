@@ -2699,17 +2699,18 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
+    let start = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
     let mut ran = false;
-    if let ([[kind, ..]], Some(address)) = (args, address)
+    if let ([[kind, ..]], Some(start)) = (args, start)
         && (count.is_null() || counter.is_some())
     {
+        let address = start + offset;
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            ran = s.execute_indirect(list, (kind, stride, max), (start, address), counter);
             if kind != DISPATCH {
                 s.queried(list, ran);
             }
@@ -2718,7 +2719,7 @@ extern "system" fn execute_indirect(
         #[cfg(feature = "diagnostics")]
         crate::pipeline::note_why(format!(
             "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
-            address.is_some(),
+            start.is_some(),
             count.is_null() || counter.is_some()
         ));
     }
@@ -2735,7 +2736,7 @@ extern "system" fn execute_indirect(
             stride,
             ?args,
             max,
-            address = ?address.map(|a| format!("{a:#x}")),
+            address = ?start.map(|a| format!("{:#x}", a + offset)),
             counted = !count.is_null(),
             "indirect execution: dropped (said once per signature)"
         );
