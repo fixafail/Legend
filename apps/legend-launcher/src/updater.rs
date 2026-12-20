@@ -39,6 +39,8 @@ const PROTECTED_FILENAMES: &[&str] = &[
 
 /// `dlss` and `streamline` hold NVIDIA's libraries, which the player adds and no release brings.
 const PROTECTED_TOP_DIRS: &[&str] = &["data", "cache", "saves", "storage", "logs", "mods", "dlss", "streamline"];
+/// The same two where the launcher also looks for them: in `bin`.
+const PROTECTED_IN_BIN: &[&str] = &["dlss", "streamline"];
 
 /// Semantic version (`vMAJOR.MINOR.PATCH[-prerelease]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -374,13 +376,15 @@ pub fn validate_archive_member_path(raw_name: &str) -> Result<PathBuf> {
 /// Returns `true` if a relative path refers to user data, saves, or launcher config
 /// that updates MUST NEVER overwrite.
 pub fn is_protected_user_path(rel_path: &Path) -> bool {
-    if let Some(first) = rel_path.components().next()
-        && let Component::Normal(name) = first
+    let mut folders = rel_path.components().map(|c| match c {
+        Component::Normal(name) => name.to_string_lossy().to_ascii_lowercase(),
+        _ => String::new(),
+    });
+    let first = folders.next().unwrap_or_default();
+    if PROTECTED_TOP_DIRS.contains(&first.as_str())
+        || first == "bin" && folders.next().is_some_and(|second| PROTECTED_IN_BIN.contains(&second.as_str()))
     {
-        let low = name.to_string_lossy().to_ascii_lowercase();
-        if PROTECTED_TOP_DIRS.iter().any(|&d| d == low) {
-            return true;
-        }
+        return true;
     }
     if let Some(fname) = rel_path.file_name() {
         let low = fname.to_string_lossy().to_ascii_lowercase();
@@ -860,15 +864,17 @@ fn winhttp_get_bytes(
     });
     ensure!(!session.0.is_null(), "WinHttpOpen failed (err {})", unsafe { GetLastError() });
 
-    unsafe {
+    // Without them a server that says nothing would hold the download for ever.
+    let timed = unsafe {
         WinHttpSetTimeouts(
             session.0,
             connect_timeout_ms,
             connect_timeout_ms,
             connect_timeout_ms,
             receive_timeout_ms,
-        );
-    }
+        )
+    };
+    ensure!(timed != 0, "WinHttpSetTimeouts failed (err {})", unsafe { GetLastError() });
 
     let host_w = wide(&host);
     let conn = HandleGuard(unsafe { WinHttpConnect(session.0, host_w.as_ptr(), port, 0) });
@@ -891,14 +897,15 @@ fn winhttp_get_bytes(
 
     // Never downgrade HTTPS redirects to plain HTTP.
     let policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-    unsafe {
+    let kept_secure = unsafe {
         WinHttpSetOption(
             req.0,
             WINHTTP_OPTION_REDIRECT_POLICY,
             (&policy as *const u32).cast::<c_void>(),
             std::mem::size_of::<u32>() as u32,
-        );
-    }
+        )
+    };
+    ensure!(kept_secure != 0, "WinHttpSetOption(redirect policy) failed (err {})", unsafe { GetLastError() });
 
     let raw_headers = if is_github_api {
         "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n"
@@ -906,14 +913,15 @@ fn winhttp_get_bytes(
         "Accept: application/octet-stream, */*\r\n"
     };
     let headers = wide(raw_headers);
-    unsafe {
+    let added = unsafe {
         WinHttpAddRequestHeaders(
             req.0,
             headers.as_ptr(),
             (headers.len() - 1) as u32,
             WINHTTP_ADDREQ_FLAG_ADD,
-        );
-    }
+        )
+    };
+    ensure!(added != 0, "WinHttpAddRequestHeaders failed (err {})", unsafe { GetLastError() });
 
     let sent = unsafe {
         WinHttpSendRequest(
@@ -1082,6 +1090,8 @@ mod tests {
             ("data/7952987A/saves/slot0.sav", b"overwrite-attempt"),
             ("dlss/nvngx_dlssd.dll", b"overwrite-attempt"),
             ("Streamline/sl.interposer.dll", b"overwrite-attempt"),
+            ("bin/dlss/nvngx_dlss.dll", b"overwrite-attempt"),
+            ("Bin/StreamLine/sl.common.dll", b"overwrite-attempt"),
             ("README.txt", b"legend notes"),
         ]);
         let stage_ok = std::env::temp_dir().join(format!("legend-zipok-{}", std::process::id()));
@@ -1094,6 +1104,10 @@ mod tests {
         assert!(!stage_ok.join("data").exists());
         // NVIDIA's libraries are the player's, also where a release's own folder is around them.
         assert!(!stage_ok.join("dlss").exists() && !stage_ok.join("Streamline").exists());
+        assert!(!stage_ok.join("bin/dlss").exists() && !stage_ok.join("bin/streamline").exists());
+        for (path, protected) in [("bin/dlss/x.dll", true), ("bin/larp.exe", false), ("bin/fsr/x.dll", false), ("other/dlss/x.dll", false)] {
+            assert_eq!(is_protected_user_path(Path::new(path)), protected, "{path}");
+        }
         let _ = fs::remove_dir_all(&stage_ok);
 
         let wrapped = make_test_zip(&[
