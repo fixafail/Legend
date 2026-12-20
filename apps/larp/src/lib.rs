@@ -295,6 +295,10 @@ pub fn run_cli() -> Result<()> {
             card_budget,
             title_args,
         } => {
+            // A title that was started again: the old process must be gone first. It is still
+            // there for seconds while its title saves, and until then it holds the mods' files
+            // and writes the menu's, the driver's records and the log.
+            larp_hle::modules::lifecycle::wait_for_previous();
             // The log's first lines: which larp this is and what it runs on.
             header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
             // Save the real executable path, then apply the mod alias before

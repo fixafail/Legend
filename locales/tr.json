@@ -115,6 +115,7 @@
         "look.reset.yes": "Evet",
         "look.quit.about": "Oyunu kapatır. Kaydedilmemiş ilerleme kaybolur.",
         "look.quit.again": "Çıkmak için tekrar basın (kaydedilmemişler kaybolur).",
+        "look.quit.ending": "Oyun kapatılıyor...",
         "look.quit.label": "Oyundan çık",
         "look.quit.value": "Şimdi çık",
         "look.restart.about": "Oyunu kapatıp hemen yeniden açar; bir sonraki başlangıcı bekleyen değişiklikler uygulanır. Kaydedilmemiş ilerleme kaybolur.",

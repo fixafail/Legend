@@ -114,6 +114,7 @@
         "look.reset.yes": "Sim",
         "look.quit.about": "Fecha o jogo. O progresso não salvo é perdido.",
         "look.quit.again": "Pressione de novo para sair (o progresso não salvo é perdido).",
+        "look.quit.ending": "O jogo está fechando...",
         "look.quit.label": "Sair do jogo",
         "look.quit.value": "Sair agora",
         "look.restart.about": "Fecha o jogo e o abre de novo na hora, para aplicar as mudanças que aguardam a próxima inicialização. O progresso não salvo é perdido.",

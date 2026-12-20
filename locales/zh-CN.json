@@ -118,6 +118,7 @@
         "look.reset.yes": "是",
         "look.quit.about": "关闭游戏。未保存的进度将丢失。",
         "look.quit.again": "再按一次以退出（未保存的进度将丢失）。",
+        "look.quit.ending": "正在关闭游戏...",
         "look.quit.label": "退出游戏",
         "look.quit.value": "立即退出",
         "look.restart.about": "关闭游戏并立即重新启动，以应用等待下次启动的更改。未保存的进度将丢失。",

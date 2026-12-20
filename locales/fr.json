@@ -118,6 +118,7 @@
         "look.reset.yes": "Oui",
         "look.quit.about": "Ferme le jeu. La progression non sauvegardée est perdue.",
         "look.quit.again": "Appuyez encore pour quitter (le non-sauvegardé est perdu).",
+        "look.quit.ending": "Le jeu se ferme...",
         "look.quit.label": "Quitter le jeu",
         "look.quit.value": "Quitter",
         "look.restart.about": "Ferme le jeu et le relance aussitôt, pour appliquer les changements qui attendent le prochain démarrage. La progression non sauvegardée est perdue.",

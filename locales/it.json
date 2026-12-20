@@ -115,6 +115,7 @@
         "look.reset.yes": "Sì",
         "look.quit.about": "Chiude il gioco. I progressi non salvati vanno persi.",
         "look.quit.again": "Premi di nuovo per uscire (i progressi non salvati vanno persi).",
+        "look.quit.ending": "Chiusura del gioco in corso...",
         "look.quit.label": "Esci dal gioco",
         "look.quit.value": "Esci ora",
         "look.restart.about": "Chiude il gioco e lo riavvia subito, per usare le modifiche che aspettano il prossimo avvio. I progressi non salvati vanno persi.",

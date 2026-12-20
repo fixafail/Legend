@@ -1680,6 +1680,7 @@ mod dialog_cap_tests {
             assert_eq!(super::super::extra::QUITS.get(), 0, "{style}: ended without being asked twice");
             act_on(&mut s, CONFIRM);
             assert_eq!(super::super::extra::QUITS.get(), 1, "{style}");
+            assert_eq!(s.menu.note.as_deref(), Some(larp_core::i18n::text("look.quit.ending")), "{style}");
         }
     }
 }

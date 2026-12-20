@@ -805,11 +805,14 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(Item::Restart) => {
                 menu::settle(s);
                 if act & CONFIRM != 0 {
-                    if !armed {
-                        s.menu.note = Some(t("look.restart.again").to_owned());
-                    } else if !super::extra::restart() {
-                        s.menu.note = Some(t("look.restart.failed").to_owned());
-                    }
+                    let note = if !armed {
+                        "look.restart.again"
+                    } else if super::extra::restart() {
+                        "look.quit.ending"
+                    } else {
+                        "look.restart.failed"
+                    };
+                    s.menu.note = Some(t(note).to_owned());
                 }
             }
             Some(Item::Quit) => {

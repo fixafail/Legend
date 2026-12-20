@@ -633,6 +633,7 @@ pub(super) fn toggle_performance_preset(s: &mut State) {
 pub(super) fn restart() -> bool {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     restart_with(
+        lifecycle::title_ending(),
         || lifecycle::relaunch(&args, &menu_variables()),
         || lifecycle::end_title("menu: restarting", Box::new(|| {})),
     )
@@ -644,8 +645,13 @@ pub(super) fn restart() -> bool {
 }
 
 /// The new run is started first: it waits for this one to be gone, and a
-/// start that fails must not cost the player the game.
-fn restart_with(start: impl FnOnce() -> std::io::Result<()>, end: impl FnOnce()) -> bool {
+/// start that fails must not cost the player the game. Nothing is started
+/// while the title is `ending` already: the menu still takes presses then,
+/// and two new runs would both go on once this one is gone.
+fn restart_with(ending: bool, start: impl FnOnce() -> std::io::Result<()>, end: impl FnOnce()) -> bool {
+    if ending {
+        return true;
+    }
     match start() {
         Ok(()) => {
             say("menu: restarting");
@@ -689,11 +695,12 @@ fn quit() {
 /// `asked` is the line the menu showed when the press came.
 pub(super) fn quit_pressed(s: &mut State, asked: Option<&str>) {
     let again = larp_core::i18n::text("look.quit.again");
-    if asked == Some(again) {
+    s.menu.note = Some(if asked == Some(again) {
         quit();
+        larp_core::i18n::text("look.quit.ending").to_owned()
     } else {
-        s.menu.note = Some(again.to_owned());
-    }
+        again.to_owned()
+    });
 }
 
 // ------------------------------------------------------------ shader heap
@@ -795,6 +802,7 @@ mod tests {
     fn a_restart_ends_this_run_only_after_the_new_one_was_started() {
         let steps = std::cell::RefCell::new(Vec::new());
         let failed = restart_with(
+            false,
             || {
                 steps.borrow_mut().push("start");
                 Err(std::io::Error::other("no such file"))
@@ -805,6 +813,7 @@ mod tests {
         assert_eq!(*steps.borrow(), ["start"]);
         steps.borrow_mut().clear();
         let started = restart_with(
+            false,
             || {
                 steps.borrow_mut().push("start");
                 Ok(())
@@ -813,6 +822,8 @@ mod tests {
         );
         assert!(started);
         assert_eq!(*steps.borrow(), ["start", "end"]);
+        // Pressed again while the title saves, or after its window was closed.
+        assert!(restart_with(true, || panic!("a second new run"), || panic!("ended twice")));
     }
 
     /// The heap's size reaches the log at the start (#2925), and nothing is
