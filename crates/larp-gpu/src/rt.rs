@@ -767,8 +767,9 @@ const C_UNPLACED: usize = 45;
 const C_FREED_NEITHER: usize = 46;
 const C_ASIDE: usize = 47;
 /// Builds refused for their scratch ([`title_scratch`]): the description names none, the
-/// address is in no memory the card owns, the range is smaller than the host's need, the host
-/// address is not on 256 bytes.
+/// address is in no memory the card owns, the host address is not on 256 bytes. And those built
+/// with the layer's scratch because the title's range is smaller than the host's need
+/// ([`scratch_for`]).
 const C_SCRATCH_NONE: usize = 48;
 const C_SCRATCH_NOT_OWNED: usize = 49;
 const C_SCRATCH_SHORT: usize = 50;
@@ -3738,21 +3739,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 continue;
             }
             let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
-            let scratch_pos = match job.scratch {
-                // (an update the layer makes a full build needs the full build's scratch, more
-                // than the title gave it)
-                Some((_, range)) if need > range => {
-                    C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
-                    gone(m, job.dest);
-                    continue;
-                }
-                Some((at, _)) => Ok(at),
-                None => {
-                    let offset = scratch_len;
-                    scratch_len += need.max(1).next_multiple_of(256);
-                    Err(offset)
-                }
-            };
+            let scratch_pos = scratch_for(job.scratch, need, &mut scratch_len);
             // (a range of a slab keeps its size; an update keeps the structure's)
             let size = match &lease {
                 Some(l) => l.len,
@@ -3909,20 +3896,30 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if descs.is_empty() {
         return passes;
     }
-    // The layer's scratch, for a rehydrate call's builds.
+    // The layer's scratch, for a rehydrate call's builds and those the title gave too little.
     SCRATCH_MOST.fetch_max(scratch_len, Ordering::Relaxed);
     let scratch = if scratch_len == 0 {
         None
     } else {
-        let Some(scratch) = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
-            // The structures stay mapped but unbuilt this time: they are taken out.
+        let made = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch");
+        if made.is_none() {
+            // The structures that need it stay mapped but unbuilt this time: they are taken
+            // out. Those on the title's scratch are built.
+            let lost = on_layer_scratch(descs.iter().map(|(_, k, _)| *k).zip(scratch_at.iter().map(|s| s.0)));
             let mut m = map();
-            for (_, k, _) in &descs {
-                m.as_mut().and_then(|m| gone(m, jobs[*k].dest));
+            for &k in &lost {
+                m.as_mut().and_then(|m| gone(m, jobs[k].dest));
             }
-            return passes;
-        };
-        Some(scratch)
+            drop(m);
+            descs.retain(|(_, k, _)| !lost.contains(k));
+            scratch_at.retain(|(at, ..)| at.is_ok());
+            writes.retain(|(k, _)| !lost.contains(k));
+            tops.retain(|(dest, ..)| lost.iter().all(|&k| jobs[k].dest != *dest));
+            if descs.is_empty() {
+                return passes;
+            }
+        }
+        made
     };
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
@@ -4298,6 +4295,28 @@ fn ranges_overlap((a0, a1): (u64, u64), (b0, b1): (u64, u64)) -> bool {
 // The positions pool is allocated separately from AS, postbuild and scratch resources.
 fn position_write_target<'a, W, R>(writes: &[W], pool: &'a R) -> Option<&'a R> {
     (!writes.is_empty()).then_some(pool)
+}
+
+/// Where a build that needs `need` bytes of scratch gets them: at the title's (its host address)
+/// if `title` (address, bytes) is enough, else in the next range of the layer's buffer, `len`
+/// bytes so far (an offset in it). The title's is too small where the layer makes an update a
+/// full build, which needs more: that build must not be lost for it (counted).
+fn scratch_for(title: Option<(u64, u64)>, need: u64, len: &mut u64) -> Result<u64, u64> {
+    match title {
+        Some((at, range)) if need <= range => return Ok(at),
+        Some(_) => {
+            C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
+        }
+        None => {}
+    }
+    let offset = *len;
+    *len += need.max(1).next_multiple_of(256);
+    Err(offset)
+}
+
+/// Of a call's builds (job, scratch), the jobs whose scratch is in the layer's buffer.
+fn on_layer_scratch(builds: impl Iterator<Item = (usize, Result<u64, u64>)>) -> Vec<usize> {
+    builds.filter(|(_, at)| at.is_err()).map(|(k, _)| k).collect()
 }
 
 /// Returns `true` when the next acceleration-structure build in a batch overlaps any scratch or
@@ -5532,7 +5551,7 @@ pub(crate) fn report(frames: f64) {
          {:.2} (the table of the bottom levels made again {:.2} times), rehydrates {:.2}, copies {:.2}, rehydrates in the range of the structure they replace {:.2}, packed index buffers decoded {:.2}, quantised \
          (format 16) geometries decoded {:.2} with {:.0} vertices; updates without a structure (full builds) {:.2}, \
          copies without a source {:.2}; refused: {}; instances naming no host structure {:.1}; structures alive \
-         {alive} ({tops} top levels), {:.1} MB; the layer's scratch (rehydrates) at most {:.1} MB a call; frees {:.2} of a structure, {:.2} \
+         {alive} ({tops} top levels), {:.1} MB; the layer's scratch (rehydrates, builds the title gave too little) at most {:.1} MB a call; frees {:.2} of a structure, {:.2} \
          of other memory; no buffer {:.2}, not one of our lists {:.2}; rehydrated leaves' opaque bit against \
          their geometry's flag, per frame (since the start): structures read {}, leaves {}, opaque {}, differing \
          {} of which leaf opaque and geometry not {} and geometry opaque and leaf not {}, naming no geometry {}; \
@@ -5687,8 +5706,8 @@ pub(crate) fn report(frames: f64) {
              address in no range the title handed out {:.2}; frees of an address neither a range of the arena nor \
              a block {:.2}; structure buffers kept aside for meeting streamed memory's range {:.2}, met it when it \
              was reserved {} (must be 0); the title's failed allocations {}; builds refused for their scratch in \
-             the title's buffer: none named {:.2}, not memory the card owns {:.2}, smaller than the host's need \
-             {:.2}, a host address not on 256 bytes {:.2} (all must be 0)",
+             the title's buffer: none named {:.2}, not memory the card owns {:.2}, a host address not on 256 bytes \
+             {:.2} (all must be 0); built with the layer's scratch, the title's smaller than the host's need {:.2}",
             mb(arena_bytes),
             mb(other_bytes),
             per(C_BLOCKS_MADE),
@@ -5705,8 +5724,8 @@ pub(crate) fn report(frames: f64) {
             },
             per(C_SCRATCH_NONE),
             per(C_SCRATCH_NOT_OWNED),
-            per(C_SCRATCH_SHORT),
             per(C_SCRATCH_UNALIGNED),
+            per(C_SCRATCH_SHORT),
         );
     }
     for (class, what) in [(Class::Positions, "the positions' pool"), (Class::Structures, "blocks of the title's structure memory")] {
@@ -5958,6 +5977,32 @@ mod live_parts_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    /// A build the title gave too little scratch takes the layer's and is counted; it is not lost.
+    #[test]
+    fn a_build_with_too_little_scratch_of_the_title_takes_the_layers() {
+        use super::{C, C_SCRATCH_SHORT, on_layer_scratch, scratch_for};
+        use std::sync::atomic::Ordering;
+
+        let short = || C[C_SCRATCH_SHORT].load(Ordering::Relaxed);
+        let before = short();
+        let mut len = 0;
+        // Enough, and exactly enough: the title's, and nothing of the layer's.
+        assert_eq!(scratch_for(Some((0x1000, 512)), 300, &mut len), Ok(0x1000));
+        assert_eq!(scratch_for(Some((0x1000, 512)), 512, &mut len), Ok(0x1000));
+        assert_eq!((len, short() - before), (0, 0));
+        // One byte short: a range of the layer's of the whole need, on 256 bytes.
+        assert_eq!(scratch_for(Some((0x1000, 512)), 513, &mut len), Err(0));
+        assert_eq!((len, short() - before), (768, 1));
+        // None of the title's (a rehydrate): the next range, not counted as short.
+        assert_eq!(scratch_for(None, 1, &mut len), Err(768));
+        assert_eq!(scratch_for(None, 0, &mut len), Err(1024), "a need of 0 gets a range of its own too");
+        assert_eq!((len, short() - before), (1280, 1));
+        // Without the layer's buffer only the builds in it are taken out.
+        let builds = [(0, Ok(0x1000)), (2, Err(0)), (3, Ok(0x2000)), (5, Err(768))];
+        assert_eq!(on_layer_scratch(builds.into_iter()), [2, 5]);
+        assert!(on_layer_scratch([(0, Ok(0x1000))].into_iter()).is_empty());
     }
 
     #[test]
