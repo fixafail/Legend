@@ -291,22 +291,22 @@ impl C64Renderer {
         self.fields = updated;
     }
 
-    /// Renders tick `tick` (one picture, 4 pixels) with the centered top HUD line.
-    pub fn draw(&mut self, tick: u64, hud: &str) {
-        self.draw_with_progress(tick, hud, "", 0);
+    /// Renders the scroller `distance` pixels in, with the centered top HUD line.
+    pub fn draw(&mut self, distance: u64, hud: &str) {
+        self.draw_with_progress(distance, hud, "", 0);
     }
 
-    /// Renders tick `tick` (one picture, 4 pixels) with top HUD, optional prewarm status text,
+    /// Renders the scroller `distance` pixels in, with top HUD, optional prewarm status text,
     /// and a crisp retro C64/Amiga copperbar progress bar (`progress_permille` in `1..=1000`).
     pub fn draw_with_progress(
         &mut self,
-        tick: u64,
+        distance: u64,
         hud: &str,
         sub_hud: &str,
         progress_permille: u32,
     ) {
-        // At 4 pixels a tick each 32px-wide character crosses the right edge in 8 ticks.
-        let chars = tick.div_ceil(8);
+        // Characters are 32 pixels wide: so many have come in over the right edge.
+        let chars = distance.div_ceil(32);
         while self.emitted < chars {
             if self.cursor >= self.current.len() {
                 if self.fields.is_empty() {
@@ -328,7 +328,8 @@ impl C64Renderer {
 
         const LEFT: usize = (WIDTH - 640) / 2;
         const TOP: usize = 489;
-        let distance = tick * 4;
+        // The shine moves on once every 4 pixels, so it keeps the scroller's speed.
+        let shine = distance / 4;
 
         for y in 0..32 {
             let start = (TOP + y) * WIDTH + LEFT;
@@ -342,7 +343,7 @@ impl C64Renderer {
                 let pos = dx - 640;
                 let glyph = screen_code(self.visible[((pos / 32) as usize) % self.visible.len()]);
                 if (self.font[glyph][y / 4] & (0x8000u16 >> ((pos % 32) / 2))) != 0 {
-                    let shade = (((x as u64 / 16 + tick) % 30) / 5) as usize;
+                    let shade = (((x as u64 / 16 + shine) % 30) / 5) as usize;
                     self.frame[start + x] = METALLIC_COLORS[shade];
                 }
             }
@@ -538,6 +539,48 @@ impl Raster {
 
     fn slept(&mut self, now: Instant) {
         self.last = Some(now);
+    }
+}
+
+/// The scroller's speed: 4 pixels a picture at 60 a second, on every monitor.
+const PIXELS_PER_SECOND: f64 = 240.0;
+/// A picture that took longer was a hang (the window being dragged, say): it does not make a jump.
+const LONGEST_PICTURE: f64 = 0.050;
+/// A picture's own time counts for so much of the next step, the ones before it for the rest:
+/// the wait's end is off by a millisecond now and then, and the eye sees uneven steps.
+const OWN_SHARE: f64 = 1.0 / 16.0;
+/// So close to whole pixels a picture, and each gets exactly those: 59.94 Hz is 60 here.
+const WHOLE_STEP: f64 = 0.01;
+
+/// How far the scroller is: as fast as time goes, in steps as even as whole pixels can be.
+struct Scroll {
+    /// What a picture takes, the mean of the last ones (seconds).
+    picture: f64,
+    last: Option<Instant>,
+    pixels: f64,
+}
+
+impl Scroll {
+    /// For a monitor of `hz` that gets a picture every `divisor` refreshes.
+    fn new(hz: u32, divisor: u32) -> Scroll {
+        let hz = if hz <= 1 { 60 } else { hz };
+        Scroll {
+            picture: (f64::from(divisor) / f64::from(hz)).min(LONGEST_PICTURE),
+            last: None,
+            pixels: 0.0,
+        }
+    }
+
+    /// The next picture is drawn `now`: the pixels the scroller is in by then.
+    fn next(&mut self, now: Instant) -> u64 {
+        if let Some(last) = self.last.replace(now) {
+            let took = now.duration_since(last).as_secs_f64().min(LONGEST_PICTURE);
+            self.picture += (took - self.picture) * OWN_SHARE;
+        }
+        let step = self.picture * PIXELS_PER_SECOND;
+        let whole = step.round();
+        self.pixels += if (step - whole).abs() <= whole * WHOLE_STEP { whole } else { step };
+        self.pixels as u64
     }
 }
 
@@ -793,7 +836,7 @@ pub fn run_native_gdi_window(
     };
     let hz = monitor_hz();
     let mut raster = Raster::new(hz);
-    let mut tick = 0u64;
+    let mut scroll = Scroll::new(hz, raster.divisor);
 
     while !handle.is_closed() {
         take_messages();
@@ -812,16 +855,16 @@ pub fn run_native_gdi_window(
             break;
         }
 
-        // One step a picture, whatever the clock says: no jump, no picture twice.
+        // A step with every picture: no jump, no picture twice, and the same speed at every rate.
         if beat.draw {
-            tick = tick.wrapping_add(1);
+            let distance = scroll.next(Instant::now());
             let status = handle.current_status();
             let sub_hud = handle.current_sub_hud();
             let progress = handle.current_progress_permille();
             state.renderer.message(&status);
             state
                 .renderer
-                .draw_with_progress(tick, hud_title, &sub_hud, progress);
+                .draw_with_progress(distance, hud_title, &sub_hud, progress);
             let hdc = unsafe { GetDC(hwnd) };
             if !hdc.is_null() {
                 unsafe {
@@ -921,7 +964,7 @@ mod tests {
 
         // Advance past right edge so scroller glyphs visibly enter rows 489..521.
         for tick in 1..=200 {
-            r.draw(tick, "LEGEND V0.1.0 (TESTSHA)");
+            r.draw(4 * tick, "LEGEND V0.1.0 (TESTSHA)");
         }
         let scroller_changed = (489 * WIDTH..521 * WIDTH).any(|i| r.pixels()[i] != initial[i]);
         assert!(scroller_changed, "the metallic scroller must draw into rows 489..521");
@@ -964,6 +1007,62 @@ mod tests {
         }
         assert_eq!(slept, 100 - TOO_EARLY as usize + 1);
         assert!(!raster.beat(true, at(now + 6944)).sleep);
+    }
+
+    /// The steps of `seconds` of scroller at `hz` (as the monitor runs, not as Windows rounds it),
+    /// every wait's end off by up to `jitter` seconds.
+    fn steps(hz: f64, seconds: f64, jitter: f64) -> Vec<u64> {
+        let said = hz.round() as u32;
+        let divisor = vsync_divisor(said);
+        let mut scroll = Scroll::new(said, divisor);
+        let start = Instant::now();
+        let picture = f64::from(divisor) / hz;
+        let mut before = 0;
+        (1..=(seconds / picture).round() as u32)
+            .map(|i| {
+                let off = [0.0, 1.0, 0.3, 0.8, 0.1][i as usize % 5] * jitter;
+                let now = scroll.next(start + Duration::from_secs_f64(f64::from(i) * picture + off));
+                let step = now - before;
+                before = now;
+                step
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_scroller_is_as_fast_on_every_monitor() {
+        for hz in [50.0, 59.94, 60.0, 75.0, 100.0, 120.0, 144.0, 165.0, 180.0, 240.0, 360.0] {
+            for jitter in [0.0, 0.001] {
+                let steps = steps(hz, 10.0, jitter);
+                let way: u64 = steps.iter().sum();
+                assert!((2376..=2424).contains(&way), "{hz} Hz: {way} pixels in 10 s");
+                // Even: the two whole pixels around the mean, nothing else.
+                let mean = 2400.0 / steps.len() as f64;
+                let (least, most) = (steps.iter().min().unwrap(), steps.iter().max().unwrap());
+                assert!(*least + 1 >= *most, "{hz} Hz: steps of {least} to {most}, {mean:.2} on average");
+            }
+        }
+        // Where the pixels come out even, every picture gets the same: as it always was at 60 Hz.
+        for hz in [59.94, 60.0, 120.0, 240.0] {
+            assert!(steps(hz, 10.0, 0.001).iter().all(|&step| step == 4), "{hz} Hz");
+        }
+    }
+
+    #[test]
+    fn a_hang_makes_no_jump_and_a_wrong_rate_is_found_out() {
+        let start = Instant::now();
+        let mut scroll = Scroll::new(60, 1);
+        let before = scroll.next(start);
+        let after = scroll.next(start + Duration::from_secs(5));
+        assert!((4..=5).contains(&(after - before)), "{} pixels", after - before);
+        // Windows says 60, the desktop comes 30 times a second (over remote desktop, say).
+        let mut scroll = Scroll::new(60, 1);
+        let at = |i: u32| start + Duration::from_secs_f64(f64::from(i) / 30.0);
+        let settled = (0..=60).map(|i| scroll.next(at(i))).last().unwrap();
+        let way = (61..=360).map(|i| scroll.next(at(i))).last().unwrap() - settled;
+        assert!((2376..=2424).contains(&way), "{way} pixels in 10 s");
+        // A rate not known counts as 60.
+        assert_eq!(Scroll::new(0, vsync_divisor(0)).next(start), 4);
     }
 
     #[test]
@@ -1009,11 +1108,11 @@ mod tests {
         let mut r = C64Renderer::new().unwrap();
         r.message("PHASE ONE  DETAIL A");
         for tick in 0..80 {
-            r.draw(tick, "LEGEND");
+            r.draw(4 * tick, "LEGEND");
         }
         let emitted_before = r.emitted;
         r.message("PHASE TWO  DETAIL B");
-        r.draw(81, "LEGEND");
+        r.draw(4 * 81, "LEGEND");
         assert!(r.emitted >= emitted_before);
         assert_eq!(r.fields[0], "PHASE TWO");
     }
@@ -1035,7 +1134,7 @@ mod tests {
                 _ => scan.as_str(),
             });
             let before = r.emitted;
-            r.draw(tick, "LEGEND");
+            r.draw(4 * tick, "LEGEND");
             for i in before..r.emitted {
                 shown.push(r.visible[i as usize % r.visible.len()]);
             }
