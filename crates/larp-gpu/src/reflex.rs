@@ -266,7 +266,7 @@ fn give(wanted: u8) {
 }
 
 fn load() -> Result<Api, String> {
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
     let host = crate::host::host().ok_or("no host device")?;
     if crate::slfg::reflex_ready() {
         unsafe extern "C" fn unused_mode(_: *mut c_void, _: *mut SleepMode) -> i32 {
@@ -282,8 +282,11 @@ fn load() -> Result<Api, String> {
         return Ok(Api { streamline: true, device: 0, set_sleep_mode: unused_mode, sleep: unused_sleep, marker: unused_marker });
     }
     let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
+    // The driver's own, from System32 (Proton puts dxvk-nvapi there), and what it needs from
+    // there too: the plain search starts in the program's folder, where a mod's `winmm.dll` or
+    // `version.dll` would come in through it.
     // SAFETY: a terminated name.
-    let module = unsafe { LoadLibraryW(name.as_ptr()) };
+    let module = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
     if module.is_null() {
         return Err("no nvapi64.dll: the card's driver is not NVIDIA's".into());
     }

@@ -49,6 +49,13 @@ pub fn native_nvidia_profiles() -> bool {
     cfg!(windows) && header::system().wine.is_none()
 }
 
+/// What `read` finds of NVIDIA's driver profiles, where the host has any of its own
+/// (`native`, [`native_nvidia_profiles`]); elsewhere NVAPI is not loaded for it at all.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn from_native_profiles<T>(native: bool, read: impl FnOnce() -> Option<T>) -> Option<T> {
+    if native { read() } else { None }
+}
+
 /// Silent read-only query of the running executable's NVIDIA DRS shader heap (in MiB).
 /// Returns `None` on non-NVIDIA GPUs or when NVAPI is unavailable, `Some((None, _))` when the
 /// driver's 512 MiB default applies, and `Some((Some(mb), same_profile))` when configured.
@@ -308,7 +315,7 @@ pub fn run_cli() -> Result<()> {
             let own_exe: Option<std::path::PathBuf> = None;
             let host = execute.then(host_name::apply);
             #[cfg(windows)]
-            let read = nvprofile::startup_heap(own);
+            let read = from_native_profiles(native_nvidia_profiles(), || nvprofile::startup_heap(own));
             #[cfg(not(windows))]
             let read: Option<(Option<u32>, bool)> = None;
             let heap = read.map(|(mb, _)| mb);
@@ -377,6 +384,12 @@ mod tests {
         for reading in [None, Some(Some(1024)), Some(Some(2048)), Some(Some(4096))] {
             assert!(!super::small_nvidia_heap(reading));
         }
+    }
+
+    #[test]
+    fn driver_profiles_are_read_only_where_the_host_has_its_own() {
+        assert_eq!(super::from_native_profiles(true, || Some(7)), Some(7));
+        assert_eq!(super::from_native_profiles(false, || -> Option<u32> { panic!("NVAPI asked under Wine") }), None);
     }
 
     #[cfg(windows)]
