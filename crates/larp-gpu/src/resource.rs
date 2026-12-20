@@ -1856,6 +1856,19 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     made.clone()
 }
 
+/// The host copy of the title texture at `address`, noted earlier by whoever
+/// asks (`crate::rr`: the G-buffer's targets, the reflections' hit distance),
+/// if that texture is still alive and its copy made; not made here. Looked up
+/// under the table's lock, which a texture leaves before it is freed: the
+/// address may name nothing by now.
+pub(crate) fn host_copy_alive(address: usize) -> Option<std::sync::Arc<HostTexture>> {
+    let all = textures();
+    if !all.contains(&address) {
+        return None;
+    }
+    hosted(address as This, false).map(|made| made.0)
+}
+
 /// A statement of the title's said the memory of texture `resource` written
 /// while it had no host copy (`crate::texevents` `feed`), or a slot made
 /// inside a submission's drain found it so (`crate::descriptor`

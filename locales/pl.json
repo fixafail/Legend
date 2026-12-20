@@ -297,6 +297,7 @@
         "pool.fed_heap": "sterta graficzna gry",
         "pool.frame_gen": "generowanie klatek",
         "pool.geometry": "fragmenty geometrii",
+        "pool.ray_reconstruction": "rekonstrukcja promieni",
         "pool.ray_tracing": "ray tracing",
         "pool.read_back": "odczyt do CPU",
         "pool.sharpen": "wyostrzanie",

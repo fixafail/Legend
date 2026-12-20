@@ -375,3 +375,17 @@ as whole console waves follows larpcity/larp #4059 (issue #2935). Taking away th
 two frames follows larp-more-better and VODKA (larpcity/larp PR #3362). All were taken in the form 808squigg/Fidelity 1.4.2
 (4d6b8d4) has them; all are GPL-3.0-or-later. Legend read the jump and the title's limit in Ghidra from the 1.0.2.1 image, and
 leaves `CS_RayPrePass_Opaque` (`fd8393c7f4e0e3da`) as it is: its translation keeps every branch the other two leave out.
+
+## DLSS Ray Reconstruction (`LARP_RR`)
+
+`crates/larp-gpu/src/rr.rs` and `rr/`, the feature's making and evaluation in `dlss.rs`, the camera for it in `dlssfg.rs` and
+the hooks in `draw.rs`, `list.rs`, `rt.rs`, `pipeline/host.rs` and `apps/larp/src/hooks.rs` are taken from 808squigg/Fidelity 1.4.2
+(4d6b8d4), GPL-3.0-or-later. What it builds on, as its code says: Foxhound's beer 0.13.0 (readmet3xt-lab/Beer-by-Foxhound) for
+the water and glass layers, the reflected objects' motion, the skin guide and the title's mask as the current-frame bias; the
+G-buffer's layout as larpcity/larp PR #5866, Rick's `dlssrr.rs` and Frontier's guide decode (as sov87's patch shows it) read it;
+sov87's larp-rt-ultra for the table of the ray-tracing tiers. All are GPL-3.0-or-later. The specular albedo is NVIDIA's reference
+formula from the DLSS-RR programming guide; Legend ships no NVIDIA library.
+Legend's own: the mask is moved outside the list's state, the pause test applies to Ray Reconstruction alone, the feature is part of
+Legend's NGX shutdown and evaluation count, its textures are released when it upscales no more, and the addresses it reads
+(tier, shifts, resolve byte, frame counter) were read again in Ghidra from the 1.0.2.1 image. Fidelity's rewritten sun shadow
+programs for Ray Reconstruction are not taken.

@@ -297,6 +297,7 @@
         "pool.fed_heap": "heap gráfico alim.",
         "pool.frame_gen": "geração de quadros",
         "pool.geometry": "partes de geometria",
+        "pool.ray_reconstruction": "reconstrução de raios",
         "pool.ray_tracing": "ray tracing",
         "pool.read_back": "leituras de retorno",
         "pool.sharpen": "nitidez",

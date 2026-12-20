@@ -433,6 +433,9 @@ pub(crate) struct Stage {
     /// (`larp_shader::emit::sites::listed`) and binds no host structure
     /// view: what `crate::rt::walks_bound` is told of at each bind.
     pub(crate) walks_listed: bool,
+    /// One of the programs whose user data holds a word of Ray
+    /// Reconstruction's (`crate::rr::word`): asked at each bind.
+    pub(crate) rr_word: bool,
     /// Its replacement picks structures from the view heap
     /// (`crate::shader_replace::heap_structures`): each bind keeps what the
     /// heap's structure slots show (`crate::rt::heap_structures`).
@@ -640,6 +643,9 @@ pub(crate) struct HostPipeline {
     /// A quad mask variant (`super::quad_pipeline`) of a title pipeline with
     /// no pixel stage, which it was given (`super::quad_mask_stage`).
     pub(crate) quad_stage: bool,
+    /// Draws the title's skin light resolve: the skin guide's passes go
+    /// around its runs (`crate::rr::skin`, `crate::draw::State::skin_guide`).
+    pub(crate) skin_resolve: bool,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
@@ -821,6 +827,7 @@ impl HostPipeline {
                 root_uavs: Vec::new(),
                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
+                rr_word: crate::rr::has_word(&shader.hash),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                 quad,
                 plan: Plan::of(translated),
@@ -1050,6 +1057,7 @@ impl HostPipeline {
                 samples: 1,
                 sample_mask: u32::MAX,
                 quad_stage: false,
+                skin_resolve: false,
                 card_name: std::sync::OnceLock::new(),
             });
         }
@@ -1129,6 +1137,7 @@ impl HostPipeline {
                 mesh: true,
                 pso,
                 root,
+                skin_resolve: crate::rr::skin::resolves(&bound),
                 stages: bound,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
@@ -1254,6 +1263,7 @@ impl HostPipeline {
             mesh: false,
             pso,
             root,
+            skin_resolve: crate::rr::skin::resolves(&bound),
             stages: bound,
             name: format!("{shaders:?}").into(),
             slots: g.slots(),

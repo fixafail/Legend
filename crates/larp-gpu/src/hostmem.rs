@@ -100,10 +100,13 @@ pub(crate) enum Pool {
     /// (`crate::poolheap`); without sharing those copies are with the
     /// texture objects and the title memory copies.
     AliasPool,
+    /// DLSS Ray Reconstruction's guides and its copies of the reflections'
+    /// hit distance (`crate::rr`).
+    RayReconstruction,
 }
 
 /// Every pool, in [`Pool`]'s order.
-pub(crate) const POOLS: [Pool; 13] = [
+pub(crate) const POOLS: [Pool; 14] = [
     Pool::Streamed,
     Pool::Textures,
     Pool::Copies,
@@ -117,6 +120,7 @@ pub(crate) const POOLS: [Pool; 13] = [
     Pool::ReadBack,
     Pool::Diagnostics,
     Pool::AliasPool,
+    Pool::RayReconstruction,
 ];
 const N: usize = POOLS.len();
 
@@ -137,6 +141,7 @@ impl Pool {
             Pool::ReadBack => ("pool.read_back", "read-backs"),
             Pool::Diagnostics => ("pool.diagnostics", "diagnostics"),
             Pool::AliasPool => ("pool.alias_pool", "alias pool, shared"),
+            Pool::RayReconstruction => ("pool.ray_reconstruction", "ray reconstruction"),
         };
         larp_core::i18n::lookup(key).unwrap_or(fallback)
     }

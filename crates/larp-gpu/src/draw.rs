@@ -581,6 +581,9 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// The run of the title's skin light draws under way in the list, whose
+    /// end the skin guide waits for ([`State::skin_guide`]).
+    skin: Option<crate::rr::skin::Run>,
     /// True only right after [`State::clear_for_recycle`], so [`State::reset`]
     /// on an untouched spare state can skip a redundant [`State::clear`].
     recycled_clean: bool,
@@ -2966,6 +2969,7 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            skin,
             recycled_clean,
             direct_slots,
         } = self;
@@ -3052,6 +3056,7 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
+        *skin = None;
         *recycled_clean = false;
         direct_slots.reuse();
     }
@@ -3414,6 +3419,15 @@ impl State {
             Some((texture, desc))
         });
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
+        // DLSS Ray Reconstruction's guides come from the title's G-buffer
+        // pass, found by its six targets (`crate::rr::gbuffer`).
+        if self.target_views.len() == crate::rr::gbuffer::PASS.len() && crate::rr::watching() {
+            let views: [(usize, u32); 6] = std::array::from_fn(|i| {
+                let record = &self.target_views[i];
+                (record.resource as usize, record.desc().map_or(0, |d| d.Format.0 as u32))
+            });
+            crate::rr::gbuffer::bound(&views, self.depth);
+        }
         if !overflow && !list.has_pass_state_left() && self.host_targets.matches(&next_bound) {
             return;
         }
@@ -3659,6 +3673,20 @@ impl State {
         }
     }
 
+    /// The reflection trace is bound with the host top level `top_level`
+    /// (`crate::rr::objects::traced`): with the view of its hit words.
+    fn reflection_trace(&self, compute: bool, top_level: u64) {
+        if !crate::rr::watching() {
+            return;
+        }
+        let (slot, dword) = crate::rr::objects::WORDS;
+        if let Some(&Root::Table(table)) = self.roots_ref(compute).get(slot)
+            && let Some(words) = crate::descriptor::view(table + dword * 4)
+        {
+            crate::rr::objects::traced(top_level, &words);
+        }
+    }
+
     /// The title address of the ray-tracing structure the view at dword `dword` of the
     /// descriptor table of root parameter `slot` names (`crate::bvh::structure_view`).
     fn structure_view_address(&self, compute: bool, slot: u8, dword: u32) -> Option<u64> {
@@ -3799,6 +3827,9 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("rectangle pipeline: drawn with another topology");
         }
+        if p.skin_resolve || self.skin.is_some() {
+            self.skin_guide(list, p);
+        }
         let p = self.quad_pipeline(p);
         if !self.bind(list, p, false) {
             return None;
@@ -3815,6 +3846,52 @@ impl State {
             crate::barriers::drawn(list, key.finish());
         }
         Some(rects)
+    }
+
+    /// Before a draw with `p` (`crate::rr::skin`): before the first of a run
+    /// of the title's skin light draws, with Ray Reconstruction watched, the
+    /// colour's brightness is stored; before the next other draw into that
+    /// colour (as any of its targets), or a run's draw into another, the
+    /// guide is finished. Either pass leaves the host list in a state of its
+    /// own, so the draw sets its own again.
+    fn skin_guide(&mut self, list: &HostList, p: &HostPipeline) {
+        if !p.skin_resolve {
+            if self.skin.as_ref().is_some_and(|run| self.targets.contains(&run.target)) {
+                self.skin_finish(list, true);
+            }
+            return;
+        }
+        let Some(&target) = self.targets.first() else { return };
+        if self.skin.as_ref().is_some_and(|run| run.target != target) {
+            self.skin_finish(list, true);
+        }
+        if self.skin.is_none() && crate::rr::watching() {
+            self.skin = crate::rr::skin::before(list, target);
+            if self.skin.is_some() {
+                self.after_foreign(list);
+            }
+        }
+    }
+
+    /// The skin guide of a run under way finished (`crate::rr::skin::after`),
+    /// with the list's state set again after the pass if `again` (not where
+    /// the list closes).
+    pub(crate) fn skin_finish(&mut self, list: &HostList, again: bool) {
+        if let Some(run) = self.skin.take()
+            && crate::rr::skin::after(list, run)
+            && again
+        {
+            self.after_foreign(list);
+        }
+    }
+
+    /// A barrier of the title's that names the textures `names` says yes to
+    /// is about to be recorded: a run under way into one of them is
+    /// finished first, while its colour is still in the target layout.
+    pub(crate) fn skin_barrier(&mut self, list: &HostList, names: impl Fn(usize) -> bool) {
+        if self.skin.as_ref().is_some_and(|run| names(run.target)) {
+            self.skin_finish(list, true);
+        }
     }
 
     /// The vertex buffers the pipeline's input layout reads (`slots`) and,
@@ -4131,7 +4208,19 @@ impl State {
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
                 values.resize(dwords as usize, 0);
+                // The reflections' filters and resolves read a word of the layer's where the title
+                // has root constants they do not read (`crate::rr::raw`), and so do the water's ray
+                // pre-passes (`crate::rr::rays`).
+                let raw = (compute && stage.rr_word)
+                    .then(|| crate::rr::word(&stage.shader.hash, &t.host.user_data))
+                    .flatten();
                 for u in &t.host.user_data {
+                    if let Some((dword, word)) = raw
+                        && u.index == dword
+                    {
+                        values[u.index as usize] = word;
+                        continue;
+                    }
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
                         let roots = if compute { &self.compute } else { &self.graphics };
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
@@ -4181,6 +4270,11 @@ impl State {
                         };
                         // (its instance array, from the same look-up, for `u<SLOT_INSTANCES + k>`)
                         arrays[k as usize] = Some(array);
+                        // (DLSS Ray Reconstruction follows the instances of the structure the
+                        // reflection rays trace: `crate::rr::objects`.)
+                        if k == crate::rr::objects::VIEW && stage.shader.hash == crate::rr::objects::TRACE {
+                            self.reflection_trace(compute, gpu);
+                        }
                         // SAFETY: a held structure, or DXR's explicit null AS address.
                         unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
                         continue;
@@ -4996,6 +5090,7 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.cmd().Dispatch(x, y, z) },
         }
+        self.after_resolve(list, p);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -5005,6 +5100,48 @@ impl State {
             let stored = self.stored_volume(p);
             crate::lut::after(list, self, stored);
         }
+    }
+
+    /// After a dispatch of `p`: if it was one of the reflections' two opaque
+    /// resolves, DLSS Ray Reconstruction copies the view it takes the hit
+    /// distance from (`crate::rr::hit`), with the depth and motion vectors
+    /// it read to pair the copy with the upscaler's dispatch. Copies and
+    /// barriers only: the list's bindings stay as they are.
+    fn after_resolve(&self, list: &HostList, p: &HostPipeline) {
+        if !crate::rr::watching() {
+            return;
+        }
+        // The water's and the glass's programs: their views
+        // (`crate::rr::layers`).
+        if let Some(hash) = p.stages.first().map(|s| s.shader.hash.as_str())
+            && crate::rr::layers::notes(hash)
+        {
+            crate::rr::layers::noted(hash, |(slot, dwords)| match self.roots_ref(true).get(slot) {
+                Some(&Root::Table(base)) => crate::descriptor::view(base + dwords * 4),
+                _ => None,
+            });
+            return;
+        }
+        let Some((kind, view)) = p.stages.first().and_then(|s| crate::rr::hit::resolve_of(&s.shader.hash)) else {
+            return;
+        };
+        // The shader view `dwords` into the table root parameter `slot` names.
+        let srv = |(slot, dwords): (usize, u64)| -> usize {
+            match self.roots_ref(true).get(slot) {
+                Some(&Root::Table(base)) => match crate::descriptor::view(base + dwords * 4) {
+                    Some(View::Shader(resource, _)) => resource,
+                    _ => 0,
+                },
+                _ => 0,
+            }
+        };
+        crate::rr::hit::captured(
+            list,
+            kind,
+            srv(view),
+            srv(crate::rr::hit::DEPTH_VIEW),
+            srv(crate::rr::hit::VECTORS_VIEW),
+        );
     }
 
     /// The host copy of the first texture with three dimensions that the compute pipeline `p`,
@@ -8236,6 +8373,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
+            self.after_resolve(list, p);
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);

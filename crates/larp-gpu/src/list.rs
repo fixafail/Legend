@@ -1195,6 +1195,10 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
+    // A run of the skin light's draws ends with the list at the latest.
+    if crate::rr::skin::running() {
+        with_state(this, |host, state| state.skin_finish(host, false));
+    }
     if let Some(host) = recording_host(this) {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(&**host) as usize);
         host.close();
@@ -1324,6 +1328,12 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        if crate::rr::skin::running() {
+            const TRANSITION: u32 = 0;
+            with_state(this, |host, state| {
+                state.skin_barrier(host, |t| barriers.iter().any(|b| b.kind == TRANSITION && b.first as usize == t));
+            });
+        }
         let mut tex_transitions: Vec<(usize, u32, u32, u32)> = Vec::new();
         let mut host: Vec<Barrier> = barriers
             .iter()
@@ -2930,6 +2940,9 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
     }
     if count > 0 && recording_host(this).is_some() {
+        if crate::rr::skin::running() {
+            with_state(this, |host, state| state.skin_barrier(host, |t| crate::barriers::names(count, groups, t)));
+        }
         let _orders = crate::barriers::title_groups(this, count, groups);
         #[cfg(feature = "diagnostics")]
         if _orders && let Some(list) = recording_host(this) {

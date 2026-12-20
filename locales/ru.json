@@ -295,6 +295,7 @@
     "pool.fed_heap": "граф. куча",
     "pool.frame_gen": "генерация кадров",
     "pool.geometry": "геометрия",
+    "pool.ray_reconstruction": "реконструкция лучей",
     "pool.ray_tracing": "трассировка лучей",
     "pool.read_back": "обратное чтение",
     "pool.sharpen": "резкость",

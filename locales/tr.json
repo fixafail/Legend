@@ -298,6 +298,7 @@
         "pool.fed_heap": "grafik yığını",
         "pool.frame_gen": "kare üretimi",
         "pool.geometry": "geometri",
+        "pool.ray_reconstruction": "ışın yeniden yapılandırma",
         "pool.ray_tracing": "ışın izleme",
         "pool.read_back": "geri okumalar",
         "pool.sharpen": "keskinleştirme",

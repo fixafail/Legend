@@ -301,6 +301,7 @@
         "pool.fed_heap": "图形提交堆",
         "pool.frame_gen": "帧生成",
         "pool.geometry": "几何体数据",
+        "pool.ray_reconstruction": "光线重建",
         "pool.ray_tracing": "光线追踪",
         "pool.read_back": "回读",
         "pool.sharpen": "锐化",

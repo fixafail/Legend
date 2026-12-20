@@ -301,6 +301,7 @@
         "pool.fed_heap": "tas graphique",
         "pool.frame_gen": "gén. d'images",
         "pool.geometry": "géométrie",
+        "pool.ray_reconstruction": "reconstruction de rayons",
         "pool.ray_tracing": "ray tracing",
         "pool.read_back": "relectures",
         "pool.sharpen": "netteté",

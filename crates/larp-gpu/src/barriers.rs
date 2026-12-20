@@ -468,6 +468,15 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
     ]
 }
 
+/// The two barriers that take subresource 0 of `texture`, a title texture
+/// that draws of the title's in the list render to, from the target layout
+/// to one a shader of the layer's reads it in, and back: around the skin
+/// guide's passes between the title's draws (`crate::rr::skin`), where no
+/// barrier of the title's has named the texture since those draws.
+pub(crate) fn target_read(texture: &ID3D12Resource) -> [Texture; 2] {
+    around(texture, [0, 0, 0, 0, 0, 0], LAYOUT_RENDER_TARGET, ACCESS_SHADER_RESOURCE)
+}
+
 /// Diagnostics (the pass recorder's and the capture's copies inside a
 /// title list): the two barriers around a copy out of the first
 /// subresource of title texture `texture` where a command of the title's
@@ -760,6 +769,28 @@ pub(crate) struct Read {
     told: Vec<(usize, u32)>,
     #[cfg(feature = "diagnostics")]
     ranged_named: Vec<usize>,
+}
+
+/// Whether the title's barrier groups `(count, groups)` have a texture
+/// barrier on title texture `resource` (one the layer could not read
+/// counts as one).
+pub(crate) fn names(count: u32, groups: *const u8, resource: usize) -> bool {
+    if groups.is_null() || count > MOST_GROUPS {
+        return true;
+    }
+    // SAFETY: the title passes `count` groups.
+    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+    groups.iter().any(|group| {
+        if group.kind != GROUP_TEXTURE || group.count == 0 {
+            return false;
+        }
+        if group.records.is_null() || group.count > MOST_RECORDS {
+            return true;
+        }
+        // SAFETY: the group holds `count` texture barriers.
+        let records = unsafe { std::slice::from_raw_parts(group.records.cast::<TextureRecord>(), group.count as usize) };
+        records.iter().any(|r| r.resource == resource)
+    })
 }
 
 /// The groups of a title call `(count, groups)`, read into `read` (emptied
@@ -1958,7 +1989,6 @@ pub(crate) fn title_groups(this: crate::object::This, count: u32, groups: *const
 /// gives the two states, with every access either holds, recorded as a
 /// title entry is ([`title_groups`]). A title texture is driven by
 /// enhanced barriers alone.
-#[allow(dead_code)]
 pub(crate) fn title_transition(this: crate::object::This, resource: usize, subresource: u32, before: u32, after: u32) {
     title_transitions(this, &[(resource, subresource, before, after)]);
 }

@@ -298,6 +298,7 @@
         "pool.fed_heap": "heap alimentato",
         "pool.frame_gen": "generazione di frame",
         "pool.geometry": "pezzi di geometria",
+        "pool.ray_reconstruction": "ricostruzione dei raggi",
         "pool.ray_tracing": "ray tracing",
         "pool.read_back": "letture di ritorno",
         "pool.sharpen": "nitidezza",

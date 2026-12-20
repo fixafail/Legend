@@ -1,0 +1,492 @@
+//! The title's own reflection denoising while Ray Reconstruction takes the
+//! frames.
+//!
+//! The title denoises its ray-traced reflections before the lighting reads
+//! them, in two steps: a spatial filter (`SpatialFilter_Std` or
+//! `SpatialFilter`) that gives each pixel a weighted mean of its own ray and
+//! of 2 to N rays of its neighbours, and a temporal resolve
+//! (`CS_TemporalResolve2_Opaque_FrameStatistics`) that mixes the result with
+//! the earlier frames', never by less than a quarter. Ray Reconstruction is a
+//! denoiser of its own and is given the finished frame, so it gets
+//! reflections another denoiser has already been over: what that one blurred
+//! is gone, and what it left boiling Ray Reconstruction cannot tell from the
+//! scene.
+//!
+//! So while Ray Reconstruction takes the frames the two filters are told so
+//! by a word in their user data ([`DWORDS`]), which the draw state writes
+//! where it fills a program's user data (`crate::draw`, `State::bind`):
+//! [`ON`] while the last upscaler dispatch was Ray Reconstruction's, 0 while
+//! it was Super Resolution's or Ray Reconstruction is not asked for
+//! ([`word`]). What the programs do with it is in their rules
+//! (`crates/larp-shader/src/emit/by_hash/code.rs`, "Raw reflections"): a
+//! pixel that has a ray of its own this frame keeps that ray's colour and hit
+//! distance with no neighbour's mixed in. With the word 0 they compute what
+//! they did before.
+//!
+//! The resolve has a rule of its own: given [`ON`], it mixes no earlier frame
+//! in, and a pixel's reflection is its one ray of the frame. It is given
+//! [`ON`] only where each pixel's reflection reaches the lighting as a texel
+//! of its own ([`super::reflections_per_pixel`]): the active tier traces the
+//! reflections at the screen's resolution (GI Ultra) and the title resolves
+//! them directly, not through its 2x upscaler of half-resolution reflections
+//! (`apps/larp`'s `ultra_reflections` makes it so at Ultra). Elsewhere it is
+//! given 0 ([`runs_raw`]) and mixes each pixel's ray with the earlier frames
+//! as the title mixes its filtered colour.
+//!
+//! Resolved directly, though, the reflections go through neither filter nor
+//! that resolve: the title runs a resolve of its own for them,
+//! `CS_TemporalResolveOpaque_FrameStatistics`, then `BilateralBlur`, which
+//! stores a weighted mean of each pixel's neighbours where the pixel passes
+//! three tests of the title's, and the pixel's colour as it read it
+//! elsewhere (the log of a run of December 19 at GI Ultra names the two, the
+//! resolve first). Each is given the word too, with a rule of its own: given
+//! [`ON`] that resolve mixes no earlier frame in where the pixel has a ray
+//! this frame, and the blur takes no mean. That resolve reads dword 6 itself
+//! (the title's argument), so its word is at dword 7 ([`DWORDS`]).
+//!
+//! From the rays on. At GI Ultra the word goes to six programs more, before and
+//! beside that resolve, where Foxhound's beer 0.13.0 changes them for its raw
+//! reflections (their rules: `code.rs`, "Raw reflections at GI Ultra, from the
+//! rays on"). Given [`ON`], the ray budget's cull
+//! (`CS_RayBudgeting_Cull_RayBinning`) gives every pixel with a reflection a ray,
+//! not the title's pick of each 2x2 block; the material mask marks no pixel for
+//! no ray by a dither; the two opaque ray pre-passes (`CS_RayPrePass_Opaque_SSR`
+//! and the one without screen-space steps) move the texel of their sample table
+//! every 8 frames, so a pixel's rays do not come round in a pattern fixed to the
+//! screen; and the water's and the glass's resolves (`CS_TemporalResolveWater`,
+//! `CS_TemporalResolveAlpha`) store each pixel's own ray, where the title mixes
+//! earlier frames in or stores the mean of the texels around it. Each reads its
+//! word at dword 7 ([`DWORDS`]) and is given [`ON`] only where each pixel's
+//! reflection is its own. Below GI Ultra, where the cull and the SSR pre-pass
+//! run too (a log of December 19), each is given 0.
+//!
+//! Why the two. The first version of this module gave the resolve [`ON`] at
+//! every tier. In a run of December 15, at GI Ultra but before the direct
+//! resolve was in that build, puddles held still only while the view did and
+//! shimmered as it moved. The clip of that run shows what shimmered: blocks
+//! of 2x2 pixels, each lit or dark as a whole (the edges of the pattern
+//! repeat every 2.6 pixels of the 3440-wide output, 2 of the 2656-wide
+//! render), that is one ray standing for four pixels, the way the upscaler
+//! reads a full-resolution result by half-resolution tiles. Blocks fixed to
+//! the screen's pixel grid are no noise Ray Reconstruction can average over
+//! its jitter: it takes them for detail of the scene, and they slide over the
+//! surface as the view moves. The second version gave the resolve 0
+//! everywhere, which hid the blocks under the title's blend (up to 94% of a
+//! pixel from the earlier frames at 16 frames kept) and softened every
+//! reflection with it. Where a pixel's reflection is its own, nothing stands
+//! for four pixels, and the one ray a pixel is the input Ray Reconstruction
+//! is made for; at half resolution a texel always stands for four pixels,
+//! and the blend stays.
+//!
+//! What stays the title's:
+//! - a pixel the title traced no ray for this frame (the filter's packed
+//!   word, bit 29) is still filled from its neighbours' rays: it has nothing
+//!   else;
+//! - where the resolve is given 0, its blend with the earlier frames;
+//! - a pixel the resolve has no earlier frame for still stores the mean of
+//!   the texels around it for that frame;
+//! - at GI Ultra, a pixel with no ray this frame keeps what the resolve
+//!   mixes for it, the earlier frames' colour: it has nothing else;
+//! - below GI Ultra, the glass and water reflections' resolve
+//!   (`TemporalResolve1_Alpha`), and all the six programs above do: the title's
+//!   pick of pixels to trace, its dither and its sample table.
+//!
+//! The word follows the last upscaler dispatch recorded, so a frame Super
+//! Resolution takes back has its reflections unfiltered once.
+//!
+//! Not known, the game not being run here: how the picture looks, whether
+//! rippled water with one ray a pixel of its own still shimmers as the view
+//! moves, and whether the boiling on reflective floors seen before raw
+//! reflections, with Ray Reconstruction and without it, was the filters' or
+//! the resolve's. Nor whether the colour `BilateralBlur` reads is the
+//! resolve's result or the traced colour the resolve read (the same
+//! register): given [`ON`] it stores what it read, which is the frame's ray
+//! either way at a pixel that has one.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+use larp_shader::emit::UserData;
+
+/// The programs, sorted: the ray budget's cull, the glass's resolve at GI
+/// Ultra, the opaque resolve at GI Ultra ([`super::hit::ULTRA_RESOLVE`]), the
+/// water's resolve at GI Ultra, `SpatialFilter_Std`, the SSR pre-pass, the
+/// opaque temporal resolve ([`super::hit::RESOLVE`]), `BilateralBlur` (after
+/// the resolve at GI Ultra), the material mask, the opaque pre-pass and
+/// `SpatialFilter`.
+pub(crate) const PROGRAMS: [&str; 11] = [
+    "03e3e26783a5799b",
+    "1069ceb574bc92ca",
+    "4031c6c05fa7ec48",
+    "441c0b3940ddfa2d",
+    "63381c3250b287fa",
+    "7168dd781ca7efb9",
+    "71883e40620a567a",
+    "dce085c07b9414b6",
+    "f0c91b4d2578f5bf",
+    "fd8393c7f4e0e3da",
+    "ff6fdf23ce0b9048",
+];
+/// What the log calls them; the two it does not watch, by what they do.
+const NAMES: [&str; 11] = [
+    "RayBudgeting_Cull_RayBinning",
+    "TemporalResolveAlpha",
+    "TemporalResolveOpaque_FrameStatistics",
+    "TemporalResolveWater",
+    "SpatialFilter_Std",
+    "RayPrePass_Opaque_SSR",
+    "TemporalResolve2_Opaque_FrameStatistics",
+    "BilateralBlur",
+    "the material mask",
+    "the opaque ray pre-pass",
+    "SpatialFilter",
+];
+/// Whether each of [`PROGRAMS`] runs raw while Ray Reconstruction takes the
+/// frames, where each pixel's reflection is a texel of its own
+/// ([`super::reflections_per_pixel`]): all of them.
+const RUNS_RAW_PER_PIXEL: [bool; 11] = [true; 11];
+/// The same where a texel stands for a block of pixels (half resolution, or
+/// the title's 2x upscaler): the two filters and the blur. The resolves are
+/// given 0 and keep the title's blend with the earlier frames (the module's
+/// notes), and the six of GI Ultra's rays are given 0 as well; their rules
+/// read the dword, which then holds 0 and not the title's argument.
+const RUNS_RAW_SHARED: [bool; 11] = [false, false, false, false, true, false, false, true, false, false, true];
+
+/// Whether program `program` of [`PROGRAMS`] runs raw while Ray
+/// Reconstruction takes the frames, with each pixel's reflection its own
+/// (`per_pixel`) or not.
+fn runs_raw(program: usize, per_pixel: bool) -> bool {
+    if per_pixel { RUNS_RAW_PER_PIXEL[program] } else { RUNS_RAW_SHARED[program] }
+}
+
+/// The user-data dword the word is written at, for each of [`PROGRAMS`].
+/// Their root signature has four root constants there (root parameter 2,
+/// dwords 6 to 9). The two filters, the opaque resolve and the blur read none
+/// of the four, and their rules read the first, from the register the console
+/// has it in as a program is entered (`s6`); the resolve at GI Ultra reads the
+/// first itself (`s6` at its 0x1080, the title's argument), and its rule reads
+/// the second (`s7`), which it does not. So do the six of GI Ultra's rays: the
+/// cull, the material mask and the two pre-passes read the first themselves,
+/// and the two resolves read none of the four.
+pub(crate) const DWORDS: [u32; 11] = [7, 7, 7, 7, 6, 7, 6, 6, 7, 7, 6];
+
+/// The word while Ray Reconstruction takes the frames. The rules shift by it:
+/// a sample count or a weight shifted right by 31 is 0, and by 0 is itself.
+pub(crate) const ON: u32 = 31;
+
+/// The last upscaler dispatch was Ray Reconstruction's.
+static TAKES: AtomicBool = AtomicBool::new(false);
+/// Executions of the programs given [`ON`], and given 0 while Ray
+/// Reconstruction was watched for.
+pub(crate) static RAW: AtomicU64 = AtomicU64::new(0);
+pub(crate) static FILTERED: AtomicU64 = AtomicU64::new(0);
+/// Executions, while Ray Reconstruction was watched for, of a translation of
+/// one of them that does not read the word.
+pub(crate) static UNREAD: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the last upscaler dispatch was Ray Reconstruction's.
+pub(super) fn takes() -> bool {
+    TAKES.load(Relaxed)
+}
+
+/// An upscaler dispatch was recorded: by Ray Reconstruction, or by Super
+/// Resolution in its place.
+pub(crate) fn upscaled(by_ray_reconstruction: bool) {
+    TAKES.store(by_ray_reconstruction, Relaxed);
+}
+
+/// The word: [`ON`] where Ray Reconstruction is watched for and took the
+/// last upscaler dispatch.
+fn value(watching: bool, takes: bool) -> u32 {
+    if watching && takes { ON } else { 0 }
+}
+
+/// The word program `program` of [`PROGRAMS`] is given: [`value`] where it
+/// runs raw ([`runs_raw`]), else 0, by which its rule shifts nothing.
+fn given(program: usize, watching: bool, takes: bool, per_pixel: bool) -> u32 {
+    if runs_raw(program, per_pixel) { value(watching, takes) } else { 0 }
+}
+
+/// Whether a translation reads the word at `dword`: its rules are in it.
+fn reads(user_data: &[UserData], dword: u32) -> bool {
+    user_data.iter().any(|u| u.index == dword)
+}
+
+/// What [`word`] gives program `program` of [`PROGRAMS`], whose translation
+/// reads the word or not (`reads`): nothing where it does not, else
+/// [`given`].
+fn word_at(program: usize, reads: bool, watching: bool, takes: bool, per_pixel: bool) -> Option<u32> {
+    reads.then(|| given(program, watching, takes, per_pixel))
+}
+
+/// For an execution of the compute program `hash`, whose translation reads
+/// the user data `user_data`: the dword to write the word at ([`DWORDS`])
+/// and the word, if it is one of them and reads it. Always one for them,
+/// 0 too: their rules read the dword, and what the title's root argument
+/// holds there is not theirs to shift by.
+pub(crate) fn word(hash: &str, user_data: &[UserData]) -> Option<(u32, u32)> {
+    let program = PROGRAMS.binary_search(&hash).ok()?;
+    let dword = DWORDS[program];
+    let watching = super::watching();
+    let takes = TAKES.load(Relaxed);
+    // Read only while it can matter: it reads the title's tables.
+    let per_pixel = watching && takes && super::reflections_per_pixel();
+    let Some(word) = word_at(program, reads(user_data, dword), watching, takes, per_pixel) else {
+        // A translation made without the rules: another build's code (the rules go by the
+        // code's length and FNV), or a translation cache that was not made again. The resolve
+        // then keeps the title's blend, as it does where a texel stands for a block of pixels.
+        if watching && runs_raw(program, per_pixel) {
+            UNREAD.fetch_add(1, Relaxed);
+            static SAID: [AtomicBool; PROGRAMS.len()] = [const { AtomicBool::new(false) }; PROGRAMS.len()];
+            if !SAID[program].swap(true, Relaxed) {
+                tracing::warn!(
+                    "Ray Reconstruction: raw reflections: {} ({hash}) is translated without its rule, so its \
+                     part of the title's denoising stays",
+                    NAMES[program]
+                );
+            }
+        }
+        return None;
+    };
+    if word == ON {
+        RAW.fetch_add(1, Relaxed);
+        static SAID: [AtomicBool; PROGRAMS.len()] = [const { AtomicBool::new(false) }; PROGRAMS.len()];
+        if !SAID[program].swap(true, Relaxed) {
+            tracing::info!(
+                "Ray Reconstruction: raw reflections: {} ({hash}) runs raw while Ray Reconstruction takes the frames",
+                NAMES[program]
+            );
+        }
+    } else if watching {
+        FILTERED.fetch_add(1, Relaxed);
+        if takes && !runs_raw(program, per_pixel) {
+            static SAID: [AtomicBool; PROGRAMS.len()] = [const { AtomicBool::new(false) }; PROGRAMS.len()];
+            if !SAID[program].swap(true, Relaxed) {
+                tracing::info!(
+                    "Ray Reconstruction: raw reflections: {} ({hash}) runs as the title has it while Ray \
+                     Reconstruction takes the frames: a reflection texel stands for a block of pixels (half \
+                     resolution, or the title's 2x upscaler)",
+                    NAMES[program]
+                );
+            }
+        }
+    }
+    Some((dword, word))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use larp_shader::RootType;
+
+    /// The user data a translation of program `program` reads, as the translator lists it with its rules:
+    /// two tables, the word, the dword the title's argument is in where it reads one (the resolve at GI Ultra
+    /// reads dword 6), and the first group's number.
+    fn with_the_rules(program: usize) -> Vec<UserData> {
+        let mut read = vec![
+            UserData { index: 4, slot: 0, root: RootType::Table, dword: 0 },
+            UserData { index: 5, slot: 1, root: RootType::Table, dword: 0 },
+            UserData { index: 6, slot: 2, root: RootType::Constants, dword: 0 },
+            UserData { index: 10, slot: 0, root: RootType::Other(larp_shader::emit::USER_GROUP_BASE), dword: 0 },
+        ];
+        if DWORDS[program] != 6 {
+            read.insert(3, UserData { index: DWORDS[program], slot: 2, root: RootType::Constants, dword: 1 });
+        }
+        read
+    }
+
+    fn at(hash: &str) -> usize {
+        PROGRAMS.binary_search(&hash).unwrap()
+    }
+
+    #[test]
+    fn the_programs_are_sorted_and_each_is_there_once() {
+        // `word` finds a program by binary search.
+        assert!(PROGRAMS.windows(2).all(|w| w[0] < w[1]));
+        assert!(
+            PROGRAMS
+                .iter()
+                .all(|p| p.len() == 16 && p.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        );
+        // The two resolves are the ones the hit distance is taken at.
+        for resolve in [crate::rr::hit::RESOLVE, crate::rr::hit::ULTRA_RESOLVE] {
+            assert!(PROGRAMS.contains(&resolve), "{resolve}");
+        }
+        assert_eq!(NAMES.len(), PROGRAMS.len());
+    }
+
+    #[test]
+    fn only_the_programs_are_given_a_word_at_their_dword() {
+        for (program, p) in PROGRAMS.iter().enumerate() {
+            assert_eq!(word(p, &with_the_rules(program)).map(|(dword, _)| dword), Some(DWORDS[program]), "{p}");
+        }
+        // The glass and water reflections' resolve, a hash between two of the list's, one before and one after
+        // them all.
+        let user_data = with_the_rules(1);
+        for other in ["34992f2b65a789a5", "63381c3250b287fb", "0000000000000000", "ffffffffffffffff", ""] {
+            assert_eq!(word(other, &user_data), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn the_word_is_always_given_and_is_0_while_ray_reconstruction_is_not_watched_for() {
+        // No test asks for Ray Reconstruction (`super::super::prepared` is not called): the programs find 0 and
+        // compute what they did before, whatever the last dispatch was.
+        assert!(!crate::rr::watching());
+        for takes in [false, true] {
+            upscaled(takes);
+            for (program, p) in PROGRAMS.iter().enumerate() {
+                assert_eq!(word(p, &with_the_rules(program)), Some((DWORDS[program], 0)), "{p}");
+            }
+        }
+        upscaled(false);
+        // Nothing was counted: the counts are of the frames Ray Reconstruction was watched for.
+        assert_eq!(RAW.load(Relaxed), 0);
+        assert_eq!(FILTERED.load(Relaxed), 0);
+        assert_eq!(UNREAD.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn a_translation_without_the_rules_is_given_none() {
+        // It reads no word's dword, so nothing is written there for it (the title's root constants are as they
+        // were), and with Ray Reconstruction watched for the log says so.
+        for (program, p) in PROGRAMS.iter().enumerate() {
+            let mut user_data = with_the_rules(program);
+            assert!(reads(&user_data, DWORDS[program]));
+            user_data.retain(|u| u.index != DWORDS[program]);
+            assert!(!reads(&user_data, DWORDS[program]));
+            assert_eq!(word(p, &user_data), None, "{p}");
+            assert_eq!(word(p, &[]), None, "{p}");
+        }
+        // The resolve at GI Ultra reads dword 6 itself, the title's argument, which is not the word's.
+        let ultra = at(crate::rr::hit::ULTRA_RESOLVE);
+        let titles = with_the_rules(at(crate::rr::hit::RESOLVE));
+        assert!(reads(&titles, 6));
+        assert_eq!(word(PROGRAMS[ultra], &titles), None);
+    }
+
+    #[test]
+    fn the_word_is_on_only_where_ray_reconstruction_is_watched_for_and_took_the_last_frame() {
+        assert_eq!(value(true, true), ON);
+        assert_eq!(value(true, false), 0);
+        assert_eq!(value(false, true), 0);
+        assert_eq!(value(false, false), 0);
+    }
+
+    /// The programs that run raw where a texel stands for a block of pixels too: the two filters and the blur.
+    const SHARED: [&str; 3] = ["63381c3250b287fa", "dce085c07b9414b6", "ff6fdf23ce0b9048"];
+
+    /// [`given`] for each of [`PROGRAMS`] while Ray Reconstruction takes the frames.
+    fn given_while_it_takes(per_pixel: bool) -> [u32; PROGRAMS.len()] {
+        PROGRAMS.map(|p| given(at(p), true, true, per_pixel))
+    }
+
+    #[test]
+    fn the_filters_run_raw_and_the_rest_only_where_each_pixel_has_a_reflection_of_its_own() {
+        // Where a texel stands for a block of pixels (half resolution, or the title's 2x upscaler), a resolve
+        // keeps the title's blend: given ON there, puddles shimmered in 2x2-pixel blocks as the view moved (a run
+        // of December 15). The six of GI Ultra's rays are for a pixel's own ray too. Where each pixel's
+        // reflection is its own, every program runs raw.
+        for (program, hash) in PROGRAMS.iter().enumerate() {
+            let shared = SHARED.contains(hash);
+            assert!(runs_raw(program, true), "{hash}");
+            assert_eq!(runs_raw(program, false), shared, "{hash}");
+            for per_pixel in [false, true] {
+                for (watching, takes) in [(false, false), (false, true), (true, false), (true, true)] {
+                    let want = if !shared && !per_pixel { 0 } else { value(watching, takes) };
+                    assert_eq!(given(program, watching, takes, per_pixel), want, "{hash} {watching} {takes} {per_pixel}");
+                }
+            }
+        }
+        // While Ray Reconstruction takes the frames: the filters and the blur ON, the rest ON only per pixel.
+        let shared = PROGRAMS.map(|p| if SHARED.contains(&p) { ON } else { 0 });
+        assert_eq!(given_while_it_takes(false), shared);
+        assert_eq!(given_while_it_takes(true), [ON; PROGRAMS.len()]);
+        // The resolves are among the rest.
+        for resolve in [crate::rr::hit::RESOLVE, crate::rr::hit::ULTRA_RESOLVE] {
+            assert!(!SHARED.contains(&resolve), "{resolve}");
+        }
+        // Without Ray Reconstruction taking the frames nothing changes, per pixel or not.
+        for per_pixel in [false, true] {
+            for (watching, takes) in [(false, false), (false, true), (true, false)] {
+                assert_eq!(PROGRAMS.map(|p| given(at(p), watching, takes, per_pixel)), [0; PROGRAMS.len()]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_translation_that_reads_the_word_is_given_what_its_program_is_given() {
+        for program in 0..PROGRAMS.len() {
+            for per_pixel in [false, true] {
+                for (watching, takes) in [(false, false), (false, true), (true, false), (true, true)] {
+                    assert_eq!(
+                        word_at(program, true, watching, takes, per_pixel),
+                        Some(given(program, watching, takes, per_pixel))
+                    );
+                    assert_eq!(word_at(program, false, watching, takes, per_pixel), None);
+                }
+            }
+        }
+        let each: [usize; PROGRAMS.len()] = std::array::from_fn(|program| program);
+        assert_eq!(each.map(|program| word_at(program, true, true, true, false)), given_while_it_takes(false).map(Some));
+        assert_eq!(each.map(|program| word_at(program, true, true, true, true)), [Some(ON); PROGRAMS.len()]);
+    }
+
+    #[test]
+    fn the_resolves_weight_is_the_titles_unless_each_pixel_has_a_reflection_of_its_own() {
+        // Each rule shifts its weight `w` (0.25 to 0.98, or `1 - 1 / n` at GI Ultra: a float) right by the
+        // word, and it stores `current + (history - current) * w`. Where a texel stands for a block of pixels
+        // `w` is unchanged whoever takes the frames; per pixel it is 0.0 while Ray Reconstruction takes them
+        // (this frame's ray alone), and unchanged otherwise.
+        for resolve in [crate::rr::hit::RESOLVE, crate::rr::hit::ULTRA_RESOLVE].map(at) {
+            for per_pixel in [false, true] {
+                for (watching, takes) in [(false, false), (false, true), (true, false), (true, true)] {
+                    let word = given(resolve, watching, takes, per_pixel);
+                    let raw = per_pixel && watching && takes;
+                    for weight in [0.25f32, 0.5, 0.75, 0.9375, 0.98] {
+                        let want = if raw { 0.0 } else { weight };
+                        assert_eq!(
+                            f32::from_bits(weight.to_bits() >> (word & 31)),
+                            want,
+                            "{resolve} {watching} {takes} {per_pixel}"
+                        );
+                    }
+                }
+            }
+        }
+        // And the filters' sample count is emptied while Ray Reconstruction takes the frames, either way; the
+        // blur's bit 2 of a pixel's packed word, `or`ed with the word, is then not 0, and it takes no mean.
+        for per_pixel in [false, true] {
+            for filter in ["63381c3250b287fa", "ff6fdf23ce0b9048"].map(at) {
+                assert_eq!(16u32 >> (given(filter, true, true, per_pixel) & 31), 0);
+                assert_eq!(16u32 >> (given(filter, true, false, per_pixel) & 31), 16);
+            }
+            let blur = at("dce085c07b9414b6");
+            for packed in [0u32, 3, 4, 0x8000_0001] {
+                assert_ne!((packed & 4) | given(blur, true, true, per_pixel), 0);
+                assert_eq!((packed & 4) | given(blur, true, false, per_pixel), packed & 4);
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_source_no_reflection_is_taken_as_per_pixel() {
+        // No test sets the title's tables or the resolve's byte: the resolve keeps the title's blend.
+        assert!(!crate::rr::reflections_per_pixel());
+    }
+
+    #[test]
+    fn a_shift_by_the_word_empties_a_count_and_a_weight() {
+        // What the rules do with it (`v_lshrrev_b32 v, s, v`: `v >> (s & 31)`). A sample count is far below
+        // 2^31, and the resolve's weight is a float of 0.25 to 1, whose sign bit is clear: both become 0, and
+        // 0 as a float is 0.0.
+        let shifted = |v: u32, word: u32| v >> (word & 31);
+        for count in [0u32, 1, 2, 16, 64, 4096] {
+            assert_eq!(shifted(count, ON), 0);
+            assert_eq!(shifted(count, 0), count);
+        }
+        for weight in [0.25f32, 0.5, 0.9375, 0.98, 1.0] {
+            assert_eq!(f32::from_bits(shifted(weight.to_bits(), ON)), 0.0);
+            assert_eq!(f32::from_bits(shifted(weight.to_bits(), 0)), weight);
+        }
+    }
+}

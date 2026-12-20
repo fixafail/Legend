@@ -1221,6 +1221,129 @@ impl View {
     }
 }
 
+/// The frame's camera as DLSS Ray Reconstruction takes it (`crate::rr`):
+/// world to view and view to clip without jitter, row vectors on the left
+/// (NVIDIA's DLSS-RR guide, 3.4.9: "Row Major Order and use left
+/// multiplication"), and the camera's right, up and back axes in the world
+/// with the tangents of half its field of view across and down, for the
+/// direction from a pixel to the eye, and the near and far planes'
+/// distances (near first), for a depth's distance along the view.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RrCamera {
+    pub eye: [f64; 3],
+    pub world_to_view: [[f32; 4]; 4],
+    pub view_to_clip: [[f32; 4]; 4],
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+    pub back: [f32; 3],
+    pub tan_half: [f32; 2],
+    pub planes: [f32; 2],
+}
+
+/// The camera of the upscaler dispatch being recorded on this thread, if
+/// the camera source has one and it fits the dispatch's planes (either way
+/// round) and field of view (radians), as frame generation checks it
+/// ([`View::of_dispatch`]); `depth_inverted`: the dispatch's depth runs from
+/// 1 at the near plane to 0 at the far one.
+pub(crate) fn rr_camera(planes: [f32; 2], fov: f32, depth_inverted: bool) -> Option<RrCamera> {
+    let camera = CAMERA_SOURCE.get().and_then(|read| read())?;
+    let view = View::of_dispatch(&camera, planes, fov, depth_inverted)?;
+    Some(RrCamera::of(&view))
+}
+
+impl RrCamera {
+    fn of(view: &View) -> RrCamera {
+        let axis = |i: usize| [0, 1, 2].map(|j| view.to_world[i][j] as f32);
+        let tan_y = (f64::from(view.fov) / 2.0).tan();
+        RrCamera {
+            eye: [0, 1, 2].map(|j| f64::from(view.to_world[3][j])),
+            world_to_view: single(&view.from_world),
+            view_to_clip: single(&view.to_clip),
+            right: axis(0),
+            up: axis(1),
+            back: axis(2),
+            tan_half: [(tan_y * f64::from(view.aspect)) as f32, tan_y as f32],
+            planes: [view.near, view.far],
+        }
+    }
+}
+
+#[cfg(test)]
+mod rr_camera_tests {
+    use super::{Camera, RrCamera, View};
+
+    /// A camera at (10, 20, 30) turned 90 degrees about the world's up (z),
+    /// with planes 0.1 and 1000, 60 degrees down and 16:9.
+    fn camera() -> Camera {
+        Camera {
+            matrix: [
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [10.0, 20.0, 30.0, 1.0],
+            ],
+            near: 0.1,
+            far: 1000.0,
+            fov_degrees: 60.0,
+            aspect: 16.0 / 9.0,
+        }
+    }
+
+    fn times(p: [f32; 4], m: &[[f32; 4]; 4]) -> [f32; 4] {
+        std::array::from_fn(|j| (0..4).map(|i| p[i] * m[i][j]).sum())
+    }
+
+    #[test]
+    fn the_eye_is_the_view_origin_and_a_point_ahead_is_on_negative_z() {
+        let fov = 60f32.to_radians();
+        let view = View::of_dispatch(&camera(), [0.1, 1000.0], fov, true).expect("a camera that fits");
+        let rr = RrCamera::of(&view);
+        assert_eq!(rr.eye, [10.0, 20.0, 30.0]);
+        let eye = times([10.0, 20.0, 30.0, 1.0], &rr.world_to_view);
+        for (got, want) in eye.iter().zip([0.0, 0.0, 0.0, 1.0]) {
+            assert!((got - want).abs() < 1e-4, "{eye:?}");
+        }
+        // Five units along the camera's forward axis (minus back = -x).
+        let ahead = times([5.0, 20.0, 30.0, 1.0], &rr.world_to_view);
+        assert!((ahead[2] + 5.0).abs() < 1e-4 && ahead[0].abs() < 1e-4 && ahead[1].abs() < 1e-4, "{ahead:?}");
+        assert!((rr.tan_half[1] - (fov / 2.0).tan()).abs() < 1e-6);
+        assert!((rr.tan_half[0] - (fov / 2.0).tan() * 16.0 / 9.0).abs() < 1e-5);
+        assert_eq!(rr.planes, [0.1, 1000.0]);
+    }
+
+    #[test]
+    fn the_planes_come_near_first_whichever_way_the_dispatch_has_them() {
+        let fov = 60f32.to_radians();
+        let view = View::of_dispatch(&camera(), [1000.0, 0.1], fov, true).expect("a camera that fits");
+        assert_eq!(RrCamera::of(&view).planes, [0.1, 1000.0]);
+    }
+
+    #[test]
+    fn inverted_depth_puts_the_near_plane_at_one_and_the_far_at_zero_whichever_way_the_planes_come() {
+        let fov = 60f32.to_radians();
+        for planes in [[0.1, 1000.0], [1000.0, 0.1]] {
+            let view = View::of_dispatch(&camera(), planes, fov, true).expect("a camera that fits");
+            let clip = RrCamera::of(&view).view_to_clip;
+            let depth = |z: f32| {
+                let c = times([0.0, 0.0, -z, 1.0], &clip);
+                c[2] / c[3]
+            };
+            assert!((depth(0.1) - 1.0).abs() < 1e-4, "{planes:?}: near {}", depth(0.1));
+            assert!(depth(1000.0).abs() < 1e-4, "{planes:?}: far {}", depth(1000.0));
+        }
+        let view = View::of_dispatch(&camera(), [0.1, 1000.0], fov, false).expect("a camera that fits");
+        let clip = RrCamera::of(&view).view_to_clip;
+        let c = times([0.0, 0.0, -0.1, 1.0], &clip);
+        assert!((c[2] / c[3]).abs() < 1e-4, "near at 0 without inversion");
+    }
+
+    #[test]
+    fn a_camera_that_does_not_fit_the_dispatch_gives_none() {
+        // Another field of view than the record's.
+        assert!(View::of_dispatch(&camera(), [0.1, 1000.0], 0.5, true).is_none());
+    }
+}
+
 /// A list of ours and its allocator, our fence's value behind its last
 /// run, and that run's marks for the card's time.
 struct OwnList {

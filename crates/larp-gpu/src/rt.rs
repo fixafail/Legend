@@ -4002,6 +4002,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l4.ResourceBarrier(&post_barriers);
         }
     }
+    // (Ray Reconstruction follows the instances of the top level the reflection rays trace,
+    // `crate::rr::objects`: its pass reads the build's instance array, which the build leaves
+    // as it was.)
+    if crate::rr::watching() {
+        let top = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+        for (desc, ..) in descs.iter().filter(|d| d.0.Inputs.Type == top) {
+            // SAFETY: a top level's inputs name its instance array.
+            let instances = unsafe { desc.Inputs.Anonymous.InstanceDescs };
+            passes |= crate::rr::objects::built(l, desc.DestAccelerationStructureData, instances, desc.Inputs.NumDescs);
+        }
+    }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
     }

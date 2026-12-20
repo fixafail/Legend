@@ -2285,6 +2285,109 @@ pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
     true
 }
 
+/// The title's ray-tracing quality rows in the retail build, one of
+/// [`RT_ROW`] bytes per tier from low to ultra (larp-rt-ultra's table,
+/// sov87), with the three resolution shifts of the stochastic reflections
+/// at [`RT_ROW_SHIFTS`] (1: half the screen's resolution, 0: the screen's);
+/// and the active tier (i32), which the reflections' reset writes.
+const RT_QUALITY_ROWS: usize = 0x06B4_D760;
+const RT_ROW: usize = 0x100;
+const RT_ROW_SHIFTS: usize = 0x20;
+const RT_ACTIVE_TIER: usize = 0x06B4_DEF4;
+
+// Retail reflection constants producer at RVA 0x0358DF90. The two
+// enable bytes gate the block. At 0x0358ED29 it splits the low two
+// bits of this counter into X and Y at block offsets 0x200 and 0x204.
+const RR_TRACE_ENABLED: usize = 0x0876_E10C;
+const RR_REFLECT_ENABLED: usize = 0x0876_E1C0;
+const RR_REFLECT_SEQUENCE: usize = 0x0876_E1F0;
+
+fn rr_reflection_sequence() -> Option<u32> {
+    let base = REFLECTIONS_BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: these are aligned, fixed image data locations in the
+    // hash-checked retail build, like RT_ACTIVE_TIER below. No pointer
+    // from the title is followed. Reject an observed update mid-read.
+    unsafe {
+        let counter = (base + RR_REFLECT_SEQUENCE) as *const u32;
+        let seq = counter.read_volatile();
+        if seq <= 0xffff
+            && ((base + RR_TRACE_ENABLED) as *const u8).read_volatile() == 1
+            && ((base + RR_REFLECT_ENABLED) as *const u8).read_volatile() == 1
+            && counter.read_volatile() == seq
+        {
+            Some(seq)
+        } else {
+            None
+        }
+    }
+}
+
+/// The image's base, once [`reflection_source`] found the build known.
+static REFLECTIONS_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// The reflections as the title runs them now: the active tier and its
+/// row's shifts (a tier outside 0 to 3 is returned as read, with no row).
+fn reflections() -> Option<larp_hle::rr::Reflections> {
+    let base = REFLECTIONS_BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: the writable data of the retail build's image (its hash),
+    // mapped at `base`: words the title's own code writes, read whole; the
+    // row read only for a tier inside the table.
+    unsafe {
+        let tier = ((base + RT_ACTIVE_TIER) as *const i32).read_volatile();
+        if !(0..4).contains(&tier) {
+            return Some(larp_hle::rr::Reflections { tier, shifts: [-1; 3] });
+        }
+        let row = base + RT_QUALITY_ROWS + tier as usize * RT_ROW;
+        let shifts = ((row + RT_ROW_SHIFTS) as *const [i32; 3]).read_volatile();
+        Some(larp_hle::rr::Reflections { tier, shifts })
+    }
+}
+
+/// The reflections' resolve (u8): 0, the result reaches the lighting
+/// directly; 1, through the title's 2x upscaler of half-resolution
+/// reflections, as the title ships it at every tier
+/// (`crate::ultra_reflections` makes it 0 at Ultra).
+const RT_RESOLVE: usize = 0x06B4_DF58;
+
+/// Whether the reflections reach the lighting directly: the resolve byte
+/// is 0 (1 through the upscaler; any other value is not believed).
+fn reflections_direct() -> Option<bool> {
+    let base = REFLECTIONS_BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: as in `reflections`: a byte of the retail build's writable
+    // data that the title's own code (and `crate::ultra_reflections`)
+    // writes, read whole.
+    let resolve = unsafe { ((base + RT_RESOLVE) as *const u8).read_volatile() };
+    match resolve {
+        0 => Some(true),
+        1 => Some(false),
+        _ => None,
+    }
+}
+
+/// Gives DLSS Ray Reconstruction (`LARP_RR`) the reflections' resolution,
+/// for where its hit distance is read, and whether they reach the lighting
+/// directly, for its raw reflections, if this is the build whose tables are
+/// known; false if not. Call before the title runs.
+pub fn reflection_source(blake3_hex: &str, base: usize) -> bool {
+    if blake3_hex != RETAIL_BUILD {
+        return false;
+    }
+    REFLECTIONS_BASE.store(base, Ordering::Relaxed);
+    larp_hle::rr::set_reflection_source(reflections);
+    larp_hle::rr::set_sequence_source(rr_reflection_sequence);
+    larp_hle::rr::set_direct_source(reflections_direct);
+    true
+}
+
 /// The FidelityFX object's render size as it was.
 static FSR_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
 
