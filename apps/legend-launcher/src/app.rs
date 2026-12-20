@@ -153,10 +153,7 @@ pub struct LegendApp {
     install_progress_bytes: Arc<AtomicU64>,
 
     dlss_popup: Option<DlssPopup>,
-    dlss_step: Arc<Mutex<InstallStep>>,
-    dlss_bytes: Arc<AtomicU64>,
-    /// Set by the download when it is over, taken by the next picture.
-    dlss_over: Arc<AtomicBool>,
+    dlss_work: Arc<dlss_install::Work>,
 
     zip_logs_running: Arc<AtomicBool>,
     zip_logs_result: Arc<Mutex<Option<Result<String, String>>>>,
@@ -268,9 +265,7 @@ impl LegendApp {
             install_state: Arc::new(Mutex::new(InstallState::Idle)),
             install_progress_bytes: Arc::new(AtomicU64::new(0)),
             dlss_popup: None,
-            dlss_step: Arc::new(Mutex::new(InstallStep::Idle)),
-            dlss_bytes: Arc::new(AtomicU64::new(0)),
-            dlss_over: Arc::new(AtomicBool::new(false)),
+            dlss_work: Arc::default(),
             zip_logs_running: Arc::new(AtomicBool::new(false)),
             zip_logs_result: Arc::new(Mutex::new(None)),
             preview_intro_active: Arc::new(AtomicBool::new(false)),
@@ -557,18 +552,19 @@ impl LegendApp {
         });
     }
 
-    fn dlss_step(&self) -> InstallStep {
-        self.dlss_step.lock().map_or(InstallStep::Idle, |step| step.clone())
+    fn open_dlss_popup(&mut self) {
+        self.dlss_work.forget();
+        self.dlss_popup = Some(DlssPopup::default());
     }
 
-    fn open_dlss_popup(&mut self) {
-        // What the last download came to is old news, one still running is not.
-        if let Ok(mut step) = self.dlss_step.lock()
-            && !matches!(*step, InstallStep::Fetching { .. })
-        {
-            *step = InstallStep::Idle;
+    /// Whether NVIDIA's files are still on their way, which is said then: the game must not start
+    /// with half of them, nor an update close the launcher under them.
+    fn dlss_still_comes(&mut self) -> bool {
+        let running = self.dlss_work.running();
+        if running {
+            self.set_status(dlss_strings(self.lang).wait, true);
         }
-        self.dlss_popup = Some(DlssPopup::default());
+        running
     }
 
     /// Downloads what the card can use and does not have, on a thread of its own. Only from the
@@ -579,33 +575,52 @@ impl LegendApp {
             return;
         };
         let of = files.len();
-        if let Ok(mut step) = self.dlss_step.lock() {
-            if matches!(*step, InstallStep::Fetching { .. }) {
-                return;
-            }
-            *step = InstallStep::Fetching { nth: 1, of, library };
+        let work = self.dlss_work.clone();
+        if !work.begin(library, of) {
+            return;
         }
-        self.dlss_bytes.store(0, Ordering::Relaxed);
-        let (folder, step, bytes, over) =
-            (self.dlss_folder(), self.dlss_step.clone(), self.dlss_bytes.clone(), self.dlss_over.clone());
+        let (cfg, folder, t) = (self.cfg.clone(), self.cfg.dlss_target(), dlss_strings(self.lang));
         std::thread::spawn(move || {
-            let say = |now: InstallStep| {
-                if let Ok(mut step) = step.lock() {
-                    *step = now;
-                }
-                ctx.request_repaint();
+            let allowed = |folder: &Path| {
+                cfg.outside_title(folder, "dlss")
+                    .map_err(|_| anyhow::anyhow!("{} ({})", t.in_game_folder, folder.display()))
             };
-            let done = dlss_install::install(&files, &folder, |nth, library| {
-                bytes.store(0, Ordering::Relaxed);
-                say(InstallStep::Fetching { nth, of, library });
-                download_from_github(&library.url(), bytes.clone())
+            work.run(|| {
+                work.install(&files, &folder, allowed, |nth, library| {
+                    work.fetching(nth, of, library);
+                    ctx.request_repaint();
+                    download_from_github(&library.url(), work.bytes.clone())
+                })
             });
-            over.store(true, Ordering::Release);
-            say(match done {
-                Ok(()) => InstallStep::Done,
-                Err(e) => InstallStep::Failed(format!("{e:#}")),
-            });
+            ctx.request_repaint();
         });
+    }
+
+    /// What a download came to, in words, and whether that is an error.
+    fn dlss_outcome(&self, step: &InstallStep) -> Option<(String, bool)> {
+        let t = dlss_strings(self.lang);
+        Some(match step {
+            InstallStep::Idle | InstallStep::Fetching { .. } => return None,
+            InstallStep::Done { kept } if kept.is_empty() => (t.done.to_owned(), false),
+            InstallStep::Done { kept } => (format!("{} {}", t.done, t.kept.replace("{files}", &kept.join(", "))), false),
+            InstallStep::Failed { installed, why } if installed.is_empty() => (format!("{} ({why})", t.failed), true),
+            InstallStep::Failed { installed, why } => {
+                (format!("{} ({why})", t.partly.replace("{files}", &installed.join(", "))), true)
+            }
+        })
+    }
+
+    /// Opens a folder for the player's own files, made first if it is not there. None is made in the
+    /// title's folder.
+    fn open_own_folder(&mut self, folder: &Path) {
+        let made = folder.is_dir()
+            || self.cfg.outside_title(folder, "dlss").is_ok() && std::fs::create_dir_all(folder).is_ok();
+        if made {
+            open_with_shell(&folder.to_string_lossy());
+        } else {
+            let t = dlss_strings(self.lang);
+            self.set_status(format!("{} ({})", t.in_game_folder, folder.display()), true);
+        }
     }
 
     fn trigger_zip_logs(&mut self, ctx: egui::Context) {
@@ -638,17 +653,18 @@ impl LegendApp {
                 Err(err) => self.set_status(err, true),
             }
         }
-        if self.dlss_over.swap(false, Ordering::AcqRel) {
+        if let Some(step) = self.dlss_work.news() {
             self.refresh_probe();
-            let t = dlss_strings(self.lang);
-            match self.dlss_step() {
-                InstallStep::Failed(e) => self.set_status(format!("{} ({e})", t.failed), true),
-                _ => self.set_status(t.done, false),
+            if let Some((said, is_error)) = self.dlss_outcome(&step) {
+                self.set_status(said, is_error);
             }
         }
     }
 
     fn handle_launch_click(&mut self, ctx: &egui::Context) {
+        if self.dlss_still_comes() {
+            return;
+        }
         if !self.save_all() || self.hw.gpu_warning.is_some() {
             return;
         }
@@ -2298,28 +2314,21 @@ impl LegendApp {
                             || !self.hw.dlss_fg_present
                             || !self.hw.streamline_present)
                     {
-                        let dlss_target = self.dlss_folder();
+                        let dlss_target = self.cfg.dlss_target();
                         let sl_target = self.cfg.resolved_runtime_root().join("streamline");
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             if steel_button(ui, "dlss\\ Folder").clicked() {
-                                let _ = std::fs::create_dir_all(&dlss_target);
-                                open_with_shell(&dlss_target.to_string_lossy());
+                                self.open_own_folder(&dlss_target);
                             }
                             if !self.hw.streamline_present
                                 && steel_button(ui, "streamline\\ Folder").clicked()
                             {
-                                let _ = std::fs::create_dir_all(&sl_target);
-                                open_with_shell(&sl_target.to_string_lossy());
+                                self.open_own_folder(&sl_target);
                             }
                         });
                     }
                 });
-    }
-
-    /// Where the game looks for NVIDIA's DLSS libraries.
-    fn dlss_folder(&self) -> PathBuf {
-        self.cfg.resolved_dlss_dir().unwrap_or_else(|| self.cfg.resolved_runtime_root().join("dlss"))
     }
 
     /// The experimental Ray Reconstruction switch, what it needs and what is missing. It is taken
@@ -3218,6 +3227,7 @@ impl LegendApp {
                                     release.zip_asset.is_some() && release.checksum_asset.is_some();
                                 if amber_cta_button(ui, s.logs_download_install, can_install).clicked()
                                     && can_install
+                                    && !self.dlss_still_comes()
                                 {
                                     self.trigger_verified_install(release.clone(), ctx.clone());
                                 }
@@ -3429,13 +3439,13 @@ impl LegendApp {
             return;
         };
         let t = dlss_strings(self.lang);
-        let step = self.dlss_step();
+        let step = self.dlss_work.step();
         let working = matches!(step, InstallStep::Fetching { .. });
         let missing = dlss_install::missing(&self.hw);
         let mib = |bytes: u64| format!("{:.0} MB", bytes as f64 / f64::from(1 << 20));
         let text = |text: &str| egui::RichText::new(text).size(12.0).color(TEXT_SECONDARY);
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        let (mut install, mut recheck, mut use_dlss) = (false, false, false);
+        let (mut install, mut recheck, mut use_dlss, mut open) = (false, false, false, None);
 
         egui::Window::new(t.title)
             .collapsible(false)
@@ -3463,8 +3473,8 @@ impl LegendApp {
                 ui.add_space(4.0);
 
                 if missing.is_empty() {
-                    let said = if step == InstallStep::Done { t.done } else { t.all_there };
-                    callout_banner(ui, LedStatus::Ok, said);
+                    let said = self.dlss_outcome(&step).filter(|(_, is_error)| !is_error);
+                    callout_banner(ui, LedStatus::Ok, said.as_ref().map_or(t.all_there, |(said, _)| said));
                     if !ray_reconstruction::dlss_chosen(&self.gfx) && self.hw.dlss_present {
                         ui.horizontal(|ui| {
                             let name = self.gfx.upscaler.to_uppercase();
@@ -3483,7 +3493,7 @@ impl LegendApp {
                         }
                     });
                     if let InstallStep::Fetching { nth, of, library } = step {
-                        let done = self.dlss_bytes.load(Ordering::Relaxed);
+                        let done = self.dlss_work.bytes.load(Ordering::Relaxed);
                         ui.label(text(&format!("{} {nth}/{of}: {}", t.downloading, library.name)));
                         ui.add(
                             egui::ProgressBar::new((done as f32 / library.size as f32).clamp(0.0, 1.0))
@@ -3491,8 +3501,8 @@ impl LegendApp {
                         );
                     } else {
                         ui.add_enabled_ui(popup.accepted, |ui| install = orange_button(ui, t.download).clicked());
-                        if let InstallStep::Failed(e) = &step {
-                            callout_banner(ui, LedStatus::Error, &format!("{} ({e})", t.failed));
+                        if let Some((said, true)) = self.dlss_outcome(&step) {
+                            callout_banner(ui, LedStatus::Error, &said);
                         }
                     }
 
@@ -3505,10 +3515,9 @@ impl LegendApp {
                         if steel_button(ui, &format!("{} ↗", t.open_repo)).on_hover_text(NVIDIA_DLSS_URL).clicked() {
                             open_with_shell(NVIDIA_DLSS_URL);
                         }
-                        let folder = self.dlss_folder();
+                        let folder = self.cfg.dlss_target();
                         if steel_button(ui, t.open_folder).on_hover_text(folder.to_string_lossy()).clicked() {
-                            let _ = std::fs::create_dir_all(&folder);
-                            open_with_shell(&folder.to_string_lossy());
+                            open = Some(folder);
                         }
                         recheck = steel_button(ui, t.check_again).clicked();
                     });
@@ -3523,10 +3532,9 @@ impl LegendApp {
                             open_with_shell(NVIDIA_STREAMLINE_URL);
                         }
                         let folder = self.cfg.resolved_runtime_root().join("streamline");
-                        let open = t.open_folder.replace("dlss", "streamline");
-                        if steel_button(ui, &open).on_hover_text(folder.to_string_lossy()).clicked() {
-                            let _ = std::fs::create_dir_all(&folder);
-                            open_with_shell(&folder.to_string_lossy());
+                        let label = t.open_folder.replace("dlss", "streamline");
+                        if steel_button(ui, &label).on_hover_text(folder.to_string_lossy()).clicked() {
+                            open = Some(folder);
                         }
                     });
                 }
@@ -3536,6 +3544,9 @@ impl LegendApp {
 
         if install && popup.accepted {
             self.trigger_dlss_install(ctx.clone());
+        }
+        if let Some(folder) = open {
+            self.open_own_folder(&folder);
         }
         if recheck {
             self.refresh_probe();
@@ -4024,12 +4035,13 @@ impl eframe::App for LegendApp {
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
-        if matches!(self.dlss_step(), InstallStep::Fetching { .. }) {
+        if self.dlss_work.running() {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.dlss_work.close();
         if self.dirty_settings {
             if self.unread_ini_there() {
                 let _ = self.cfg.save(&self.cfg_path);
@@ -4152,9 +4164,7 @@ mod layout_tests {
                 install_state: Arc::new(Mutex::new(InstallState::Idle)),
                 install_progress_bytes: Arc::new(AtomicU64::new(0)),
                 dlss_popup: None,
-                dlss_step: Arc::new(Mutex::new(InstallStep::Idle)),
-                dlss_bytes: Arc::new(AtomicU64::new(0)),
-                dlss_over: Arc::new(AtomicBool::new(false)),
+                dlss_work: Arc::default(),
                 zip_logs_running: Arc::new(AtomicBool::new(false)),
                 zip_logs_result: Arc::new(Mutex::new(None)),
                 preview_intro_active: Arc::new(AtomicBool::new(false)),
@@ -4670,6 +4680,45 @@ mod layout_tests {
         }
     }
 
+    fn set_dlss_step(app: &LegendApp, step: &InstallStep) {
+        if let InstallStep::Fetching { nth, of, library } = *step {
+            assert!(app.dlss_work.begin(library, of));
+            app.dlss_work.fetching(nth, of, library);
+        } else {
+            app.dlss_work.run(|| step.clone());
+        }
+    }
+
+    /// While NVIDIA's files are on their way the game is not started, and that is said. What came of
+    /// the download is said in full: what is there, and what was left alone.
+    #[test]
+    fn the_game_waits_for_the_download_and_its_end_is_told_truly() {
+        let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let cfg = LauncherConfig { game_exe: exe, ..LauncherConfig::default() };
+        for lang in UiLang::ALL {
+            let t = dlss_strings(lang);
+            let mut app = LegendApp::for_layout_test(cfg.clone(), GraphicsSettings::default(), nvidia_missing_dlls(16), lang);
+            set_dlss_step(&app, &InstallStep::Fetching { nth: 1, of: 3, library: &dlss_install::SUPER_RESOLUTION });
+            app.handle_launch_click(&egui::Context::default());
+            assert!(app.pending_launch.lock().unwrap().is_none(), "{lang:?}");
+            assert_eq!((app.status_line.as_str(), app.status_is_error), (t.wait, true));
+
+            let (sr, rr) = (dlss_install::SUPER_RESOLUTION.name, dlss_install::RAY_RECONSTRUCTION.name);
+            for (step, names, is_error) in [
+                (InstallStep::Done { kept: vec![] }, vec![], false),
+                (InstallStep::Done { kept: vec![sr] }, vec![sr], false),
+                (InstallStep::Failed { installed: vec![], why: "offline".into() }, vec!["offline"], true),
+                (InstallStep::Failed { installed: vec![sr, rr], why: "offline".into() }, vec![sr, rr, "offline"], true),
+            ] {
+                let (said, error) = app.dlss_outcome(&step).unwrap();
+                assert!(names.iter().all(|name| said.contains(name)) && !said.contains('{'), "{lang:?} {said}");
+                assert_eq!(error, is_error);
+                // "Not installed" only where nothing was.
+                assert_eq!(said.contains(t.failed), matches!(&step, InstallStep::Failed { installed, .. } if installed.is_empty()));
+            }
+        }
+    }
+
     /// The install popup lies whole on the page in every language, font and state, the download waits
     /// for the licence, and what comes after it is said.
     #[test]
@@ -4682,7 +4731,11 @@ mod layout_tests {
             ..nvidia_missing_dlls(16)
         });
         let fetching = InstallStep::Fetching { nth: 2, of: 3, library: &dlss_install::RAY_RECONSTRUCTION };
-        let failed = InstallStep::Failed("nvngx_dlss.dll: SHA-256 mismatch: expected ".to_owned() + &"0".repeat(64) + ", got " + &"f".repeat(64));
+        let why = "nvngx_dlss.dll: SHA-256 mismatch: expected ".to_owned() + &"0".repeat(64) + ", got " + &"f".repeat(64);
+        let failed = InstallStep::Failed { installed: Vec::new(), why: why.clone() };
+        let partly = InstallStep::Failed { installed: vec!["nvngx_dlss.dll", "nvngx_dlssd.dll"], why };
+        let done = InstallStep::Done { kept: Vec::new() };
+        let kept = InstallStep::Done { kept: dlss_install::ALL.map(|library| library.name).into() };
         for system_fonts in [false, true] {
             for lang in UiLang::ALL {
                 let t = dlss_strings(lang);
@@ -4690,15 +4743,17 @@ mod layout_tests {
                     (&none, InstallStep::Idle, vec![t.accept, t.download, t.open_folder, t.check_again, t.missing]),
                     (&none, fetching.clone(), vec![t.accept, t.check_again, t.missing]),
                     (&none, failed.clone(), vec![t.accept, t.download, t.check_again]),
-                    (&all, InstallStep::Done, vec![t.done, t.use_dlss, t.found, t.streamline]),
+                    (&none, partly.clone(), vec![t.accept, t.download, t.check_again]),
+                    (&all, done.clone(), vec![t.done, t.use_dlss, t.found, t.streamline]),
+                    (&all, kept.clone(), vec![t.use_dlss, t.found, t.streamline]),
                     (&all, InstallStep::Idle, vec![t.all_there, t.use_dlss]),
                 ] {
                     let cfg = LauncherConfig { game_exe: exe.clone(), ..LauncherConfig::default() };
                     let gfx = GraphicsSettings { upscaler: "fsr".to_owned(), ..GraphicsSettings::default() };
                     let mut app = LegendApp::for_layout_test(cfg, gfx, hw.clone(), lang);
                     app.dlss_popup = Some(DlssPopup { accepted: true });
-                    *app.dlss_step.lock().unwrap() = step.clone();
-                    app.dlss_bytes.store(20 << 20, Ordering::Relaxed);
+                    set_dlss_step(&app, &step);
+                    app.dlss_work.bytes.store(20 << 20, Ordering::Relaxed);
                     let size = Vec2::new(DESIGN_WIDTH, DESIGN_HEIGHT);
                     let (_, out) = render_for_test(&mut app, Tab::Play, system_fonts, size, 1.0);
                     let texts = collect_text_rects(&out.shapes);
@@ -4706,6 +4761,11 @@ mod layout_tests {
                     for needle in needles.into_iter().chain([strings(lang).btn_close, t.title]) {
                         let (rect, clip) = texts.iter().rev().find(|(text, _, _)| text == needle).copied_or_clone(needle, lang);
                         assert!(clip.expand(0.5).contains_rect(rect) && canvas.contains_rect(rect), "{lang:?} {step:?} {needle:?}: {rect:?} in {clip:?}");
+                    }
+                    // What came of it is said, with the names where only some were installed or kept.
+                    if let Some((said, _)) = app.dlss_outcome(&step) {
+                        let (_, rect, clip) = texts.iter().rev().find(|(text, _, _)| *text == said).expect("what came of it");
+                        assert!(clip.expand(0.5).contains_rect(*rect) && canvas.contains_rect(*rect), "{lang:?} {step:?}");
                     }
                     let download = texts.iter().any(|(text, _, _)| text == t.download);
                     assert_eq!(download, !dlss_install::missing(hw).is_empty() && step != fetching, "{lang:?} {step:?}");
@@ -4747,7 +4807,7 @@ mod layout_tests {
             picture(app, vec![button(false)]);
         };
         click(&mut app, t.download);
-        assert_eq!(app.dlss_step(), InstallStep::Idle);
+        assert_eq!(app.dlss_work.step(), InstallStep::Idle);
         assert!(!app.dlss_popup.unwrap().accepted);
         click(&mut app, t.accept);
         assert!(app.dlss_popup.unwrap().accepted);

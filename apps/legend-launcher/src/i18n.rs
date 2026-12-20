@@ -1545,7 +1545,13 @@ pub struct DlssStrings {
     pub download: &'static str,
     pub downloading: &'static str,
     pub done: &'static str,
+    /// `{files}` stands for the names.
+    pub kept: &'static str,
     pub failed: &'static str,
+    /// `{files}` stands for the names.
+    pub partly: &'static str,
+    pub wait: &'static str,
+    pub in_game_folder: &'static str,
     pub all_there: &'static str,
     /// The chosen upscaler's name follows.
     pub upscaler_is: &'static str,
@@ -1574,7 +1580,11 @@ pub const fn dlss_strings(lang: UiLang) -> &'static DlssStrings {
             download: "Download & Install from NVIDIA",
             downloading: "Downloading",
             done: "Installed and checked. Takes effect from the next game start.",
+            kept: "Already there and left unchanged: {files}.",
             failed: "Not installed. Try again, or add the files by hand.",
+            partly: "Installed so far: {files}. Try again, or add the rest by hand.",
+            wait: "NVIDIA's files are still being downloaded. Please wait until that is done.",
+            in_game_folder: "This folder lies in the game's folder, or that cannot be ruled out. Legend never writes there. Add the files by hand.",
             all_there: "Every file your card can use is here.",
             upscaler_is: "The upscaler is still set to",
             use_dlss: "Use DLSS",
@@ -1603,7 +1613,11 @@ pub const fn dlss_strings(lang: UiLang) -> &'static DlssStrings {
             download: "Von NVIDIA laden & installieren",
             downloading: "Lade",
             done: "Installiert und geprüft. Wirkt ab dem nächsten Spielstart.",
+            kept: "Schon vorhanden und unverändert gelassen: {files}.",
             failed: "Nicht installiert. Versuch es noch einmal oder füge die Dateien von Hand ein.",
+            partly: "Bisher installiert: {files}. Versuch es noch einmal oder füge den Rest von Hand ein.",
+            wait: "NVIDIAs Dateien werden noch geladen. Bitte warte, bis das fertig ist.",
+            in_game_folder: "Dieser Ordner liegt im Spielordner, oder das lässt sich nicht ausschließen. Dort schreibt Legend nie. Füge die Dateien von Hand ein.",
             all_there: "Alle Dateien, die deine Karte nutzen kann, sind da.",
             upscaler_is: "Als Upscaler ist noch eingestellt:",
             use_dlss: "DLSS nutzen",
@@ -1632,7 +1646,11 @@ pub const fn dlss_strings(lang: UiLang) -> &'static DlssStrings {
             download: "Descargar e instalar desde NVIDIA",
             downloading: "Descargando",
             done: "Instalado y comprobado. Se aplica a partir del próximo inicio del juego.",
+            kept: "Ya estaba y no se ha cambiado: {files}.",
             failed: "No instalado. Inténtalo de nuevo o añade los archivos a mano.",
+            partly: "Instalado hasta ahora: {files}. Inténtalo de nuevo o añade el resto a mano.",
+            wait: "Los archivos de NVIDIA aún se están descargando. Espera a que termine.",
+            in_game_folder: "Esta carpeta está en la carpeta del juego, o no se puede descartar. Legend nunca escribe allí. Añade los archivos a mano.",
             all_there: "Están todos los archivos que tu tarjeta puede usar.",
             upscaler_is: "El escalador elegido sigue siendo",
             use_dlss: "Usar DLSS",
@@ -1661,7 +1679,11 @@ pub const fn dlss_strings(lang: UiLang) -> &'static DlssStrings {
             download: "Télécharger et installer depuis NVIDIA",
             downloading: "Téléchargement",
             done: "Installé et vérifié. Actif au prochain démarrage du jeu.",
+            kept: "Déjà présent et laissé tel quel : {files}.",
             failed: "Non installé. Réessayez ou ajoutez les fichiers à la main.",
+            partly: "Installé jusqu'ici : {files}. Réessayez ou ajoutez le reste à la main.",
+            wait: "Les fichiers de NVIDIA sont encore en cours de téléchargement. Attendez la fin.",
+            in_game_folder: "Ce dossier se trouve dans le dossier du jeu, ou cela ne peut être exclu. Legend n'y écrit jamais. Ajoutez les fichiers à la main.",
             all_there: "Tous les fichiers utilisables par votre carte sont là.",
             upscaler_is: "L'upscaler choisi est toujours",
             use_dlss: "Utiliser DLSS",
@@ -1690,7 +1712,11 @@ pub const fn dlss_strings(lang: UiLang) -> &'static DlssStrings {
             download: "Baixar e instalar da NVIDIA",
             downloading: "Baixando",
             done: "Instalado e verificado. Vale a partir do próximo início do jogo.",
+            kept: "Já existia e não foi alterado: {files}.",
             failed: "Não instalado. Tente de novo ou adicione os arquivos à mão.",
+            partly: "Instalado até agora: {files}. Tente de novo ou adicione o resto à mão.",
+            wait: "Os arquivos da NVIDIA ainda estão sendo baixados. Aguarde o fim.",
+            in_game_folder: "Esta pasta fica na pasta do jogo, ou isso não pode ser descartado. O Legend nunca grava lá. Adicione os arquivos à mão.",
             all_there: "Todos os arquivos que sua placa pode usar estão aqui.",
             upscaler_is: "O upscaler escolhido ainda é",
             use_dlss: "Usar DLSS",
@@ -1719,7 +1745,11 @@ pub const fn dlss_strings(lang: UiLang) -> &'static DlssStrings {
             download: "Pobierz i zainstaluj od NVIDIA",
             downloading: "Pobieranie",
             done: "Zainstalowano i sprawdzono. Działa od następnego uruchomienia gry.",
+            kept: "Już istnieje i pozostaje bez zmian: {files}.",
             failed: "Nie zainstalowano. Spróbuj ponownie albo dodaj pliki ręcznie.",
+            partly: "Dotąd zainstalowano: {files}. Spróbuj ponownie albo dodaj resztę ręcznie.",
+            wait: "Pliki NVIDIA są jeszcze pobierane. Poczekaj na koniec.",
+            in_game_folder: "Ten folder leży w folderze gry albo nie można tego wykluczyć. Legend nigdy tam nie zapisuje. Dodaj pliki ręcznie.",
             all_there: "Są wszystkie pliki, których może użyć Twoja karta.",
             upscaler_is: "Nadal wybrany upscaler:",
             use_dlss: "Użyj DLSS",
@@ -1791,7 +1821,8 @@ mod tests {
         let all = |t: &DlssStrings| {
             let mut all = vec![
                 t.missing_for_card, t.not_included, t.install_now, t.title, t.found, t.missing, t.not_needed, t.source,
-                t.read_licence, t.accept, t.download, t.downloading, t.done, t.failed, t.all_there, t.upscaler_is,
+                t.read_licence, t.accept, t.download, t.downloading, t.done, t.kept, t.failed, t.partly,
+                t.wait, t.in_game_folder, t.all_there, t.upscaler_is,
                 t.use_dlss, t.by_hand, t.open_repo, t.open_folder, t.check_again, t.streamline,
             ];
             all.extend(t.steps);
@@ -1805,6 +1836,7 @@ mod tests {
             }
             // The licence by its own name, the source, the folder and the buttons the steps speak of.
             assert!(t.accept.contains("NVIDIA RTX SDKs License"), "{lang:?}");
+            assert!(t.kept.contains("{files}") && t.partly.contains("{files}"), "{lang:?}");
             assert!(t.source.contains("github.com/NVIDIA/DLSS, {tag}") && t.source.contains("dlss"), "{lang:?}");
             assert!(t.steps[1].contains(" dlss") && t.steps[2].contains(t.check_again), "{lang:?}");
             assert!(t.open_folder.contains("dlss\\") && t.streamline.contains("RTX 40/50"), "{lang:?}");

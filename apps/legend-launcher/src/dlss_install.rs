@@ -14,6 +14,8 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result, ensure};
 
@@ -97,42 +99,220 @@ pub enum InstallStep {
     Idle,
     /// The `nth` of `of` files is on its way.
     Fetching { nth: usize, of: usize, library: &'static Library },
-    Done,
-    Failed(String),
+    /// Every file asked for is there. Those in `kept` are not the ones of [`TAG`]: somebody else put
+    /// them there in the meantime, and they were left as they are.
+    Done { kept: Vec<&'static str> },
+    /// It stopped at a file; the ones in `installed` are there, whole.
+    Failed { installed: Vec<&'static str>, why: String },
 }
 
-/// Gets `files` one after the other with `fetch(nth, file)` and puts each into `folder` once it is
-/// proven. Stops at the first that fails; the ones before it stay, they are whole.
-pub fn install(
-    files: &[&'static Library],
-    folder: &Path,
-    mut fetch: impl FnMut(usize, &'static Library) -> Result<Vec<u8>>,
-) -> Result<()> {
-    // Before the first of a hundred megabytes, not after it.
-    probe_dir_writable(folder)?;
-    for (i, library) in files.iter().enumerate() {
-        let bytes = fetch(i + 1, library).with_context(|| library.name)?;
-        store(library, &bytes, folder)?;
+/// The download as the window and the thread that does it share it.
+pub struct Work {
+    state: Mutex<State>,
+    /// Bytes of the file that is on its way.
+    pub bytes: Arc<AtomicU64>,
+    /// Whether files may still be put into the folder. Held while one is.
+    open: Mutex<bool>,
+}
+
+struct State {
+    step: InstallStep,
+    /// The end of it has not been said yet ([`Work::news`]).
+    news: bool,
+}
+
+impl Default for Work {
+    fn default() -> Self {
+        let state = Mutex::new(State { step: InstallStep::Idle, news: false });
+        Self { state, bytes: Arc::default(), open: Mutex::new(true) }
     }
-    Ok(())
 }
 
-/// Puts `bytes` into `folder` as `library`, if they are exactly that.
-fn store(library: &Library, bytes: &[u8], folder: &Path) -> Result<()> {
-    let name = library.name;
-    ensure!(bytes.len() as u64 == library.size, "{name}: {} bytes instead of {}", bytes.len(), library.size);
-    verify_sha256(bytes, library.sha256).context(name)?;
+impl Work {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
-    let (target, partial) = (folder.join(name), folder.join(format!("{name}.tmp")));
-    let put = || -> std::io::Result<()> {
+    pub fn step(&self) -> InstallStep {
+        self.state().step.clone()
+    }
+
+    pub fn running(&self) -> bool {
+        matches!(self.state().step, InstallStep::Fetching { .. })
+    }
+
+    /// Takes the work, unless somebody has it: the caller is the one to [`Self::run`] it.
+    pub fn begin(&self, library: &'static Library, of: usize) -> bool {
+        let mut state = self.state();
+        if matches!(state.step, InstallStep::Fetching { .. }) {
+            return false;
+        }
+        *state = State { step: InstallStep::Fetching { nth: 1, of, library }, news: false };
+        self.bytes.store(0, Ordering::Relaxed);
+        true
+    }
+
+    pub fn fetching(&self, nth: usize, of: usize, library: &'static Library) {
+        self.bytes.store(0, Ordering::Relaxed);
+        self.state().step = InstallStep::Fetching { nth, of, library };
+    }
+
+    /// What `work` came to, for [`Self::news`]: also if it panics, or the game could not be started
+    /// any more for a download that is none.
+    pub fn run(&self, work: impl FnOnce() -> InstallStep) {
+        let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+            .unwrap_or_else(|_| InstallStep::Failed { installed: Vec::new(), why: "internal error".to_owned() });
+        *self.state() = State { step: end, news: true };
+    }
+
+    /// What it came to, once.
+    pub fn news(&self) -> Option<InstallStep> {
+        let mut state = self.state();
+        std::mem::take(&mut state.news).then(|| state.step.clone())
+    }
+
+    /// What the last one came to is old news, if it was said. One still running is not.
+    pub fn forget(&self) {
+        let mut state = self.state();
+        if !state.news && !matches!(state.step, InstallStep::Fetching { .. }) {
+            state.step = InstallStep::Idle;
+        }
+    }
+
+    /// The launcher closes: no file is put into the folder after this, and none is half there. Waits
+    /// for the one that is being written, not for a download.
+    pub fn close(&self) {
+        *self.open.lock().unwrap_or_else(PoisonError::into_inner) = false;
+    }
+
+    /// Gets `files` one after the other with `fetch(nth, file)` and puts each into `folder` once it
+    /// is proven. Stops at the first that fails; the ones before it stay, they are whole. `allowed`
+    /// says whether the folder may be written to at all; nothing is created where it does not.
+    pub fn install(
+        &self,
+        files: &[&'static Library],
+        folder: &Path,
+        allowed: impl Fn(&Path) -> Result<()>,
+        mut fetch: impl FnMut(usize, &'static Library) -> Result<Vec<u8>>,
+    ) -> InstallStep {
+        let (mut installed, mut kept) = (Vec::new(), Vec::new());
+        let mut all = || -> Result<()> {
+            allowed(folder)?;
+            // Before the first of a hundred megabytes, not after it.
+            probe_dir_writable(folder)?;
+            let _alone = alone_in(folder)?;
+            for (i, &library) in files.iter().enumerate() {
+                // Another launcher may have been faster.
+                let there = match judge(library, folder)? {
+                    Some(there) => there,
+                    None => {
+                        let bytes = fetch(i + 1, library).with_context(|| library.name)?;
+                        let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+                        ensure!(*open, "the launcher was closed");
+                        // A minute later the folder may be another one.
+                        allowed(folder)?;
+                        store(library, &bytes, folder)?
+                    }
+                };
+                match there {
+                    There::Ours => installed.push(library.name),
+                    There::Other => kept.push(library.name),
+                }
+            }
+            Ok(())
+        };
+        match all() {
+            Ok(()) => InstallStep::Done { kept },
+            Err(e) => InstallStep::Failed { installed, why: format!("{e:#}") },
+        }
+    }
+}
+
+/// A file that is in the folder.
+#[derive(Debug, PartialEq, Eq)]
+enum There {
+    /// The one of [`TAG`], byte for byte.
+    Ours,
+    /// Another: the player's, and left as it is.
+    Other,
+}
+
+fn judge(library: &Library, folder: &Path) -> Result<Option<There>> {
+    let target = folder.join(library.name);
+    if !target.try_exists().with_context(|| format!("reading {}", target.display()))? {
+        return Ok(None);
+    }
+    let same = fs::metadata(&target).is_ok_and(|m| m.len() == library.size)
+        && fs::read(&target).is_ok_and(|bytes| verify_sha256(&bytes, library.sha256).is_ok());
+    Ok(Some(if same { There::Ours } else { There::Other }))
+}
+
+/// One install at a time in a folder, whichever launcher does it: a file nobody else can open, gone
+/// with the process.
+fn alone_in(folder: &Path) -> Result<File> {
+    let mut options = File::options();
+    options.write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        options.share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+    }
+    options
+        .open(folder.join(".legend-dlss-install.lock"))
+        .with_context(|| format!("another Legend is installing into {}", folder.display()))
+}
+
+/// Puts `bytes` into `folder` as `library`, if they are exactly that. What stands there is never
+/// replaced. Only with [`alone_in`] held: the file it is written to first has one name.
+fn store(library: &Library, bytes: &[u8], folder: &Path) -> Result<There> {
+    let name = library.name;
+    let prove = |bytes: &[u8]| -> Result<()> {
+        ensure!(bytes.len() as u64 == library.size, "{name}: {} bytes instead of {}", bytes.len(), library.size);
+        verify_sha256(bytes, library.sha256).context(name)
+    };
+    prove(bytes)?;
+    let (target, partial) = (folder.join(name), folder.join(format!("{name}.legend-tmp")));
+    let put = || -> Result<There> {
         let mut file = File::create(&partial)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        // One the player put there in the meantime is theirs.
-        if target.exists() { fs::remove_file(&partial) } else { fs::rename(&partial, &target) }
+        // What is on the disk, not what was meant to be.
+        prove(&fs::read(&partial)?)?;
+        match rename_new(&partial, &target) {
+            Ok(()) => Ok(There::Ours),
+            Err(e) => match judge(library, folder)? {
+                // One the player put there in the meantime is theirs.
+                Some(there) => {
+                    fs::remove_file(&partial)?;
+                    Ok(there)
+                }
+                None => Err(e.into()),
+            },
+        }
     };
     put().inspect_err(|_| _ = fs::remove_file(&partial)).with_context(|| format!("writing {}", target.display()))
+}
+
+/// Renames `from` to `to`, unless there is a `to` ([`fs::rename`] would replace it).
+#[cfg(windows)]
+fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    let wide = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+    let (from, to) = (wide(from), wide(to));
+    // SAFETY: two paths that end in a zero, alive through the call.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::hard_link(from, to)?;
+    fs::remove_file(from)
 }
 
 #[cfg(test)]
@@ -216,18 +396,32 @@ mod tests {
         names
     }
 
+    fn anywhere(_: &Path) -> Result<()> {
+        Ok(())
+    }
+
+    fn done() -> InstallStep {
+        InstallStep::Done { kept: Vec::new() }
+    }
+
+    /// Why it failed, with nothing installed before that.
+    fn why(step: InstallStep) -> String {
+        match step {
+            InstallStep::Failed { installed, why } if installed.is_empty() => why,
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn a_file_that_is_not_the_pinned_one_never_gets_into_the_folder() {
-        let dir = folder("refused");
-        for (bytes, why) in [(&b"hell"[..], "4 bytes instead of 5"), (b"hello!", "6 bytes"), (b"hellO", "SHA-256 mismatch"), (b"", "0 bytes")] {
-            let e = install(&[&GOOD], &dir, |_, _| Ok(bytes.to_vec())).unwrap_err();
-            let said = format!("{e:#}");
-            assert!(said.contains(why) && said.contains("good.dll"), "{said}");
+        let (dir, work) = (folder("refused"), Work::default());
+        for (bytes, reason) in [(&b"hell"[..], "4 bytes instead of 5"), (b"hello!", "6 bytes"), (b"hellO", "SHA-256 mismatch"), (b"", "0 bytes")] {
+            let said = why(work.install(&[&GOOD], &dir, anywhere, |_, _| Ok(bytes.to_vec())));
+            assert!(said.contains(reason) && said.contains("good.dll"), "{said}");
             assert!(files_in(&dir).is_empty(), "{:?}", files_in(&dir));
         }
         // Offline: the file is named, and nothing is left behind.
-        let e = install(&[&GOOD], &dir, |_, _| anyhow::bail!("err 12007")).unwrap_err();
-        assert_eq!(format!("{e:#}"), "good.dll: err 12007");
+        assert_eq!(why(work.install(&[&GOOD], &dir, anywhere, |_, _| anyhow::bail!("err 12007"))), "good.dll: err 12007");
         assert!(files_in(&dir).is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -236,31 +430,128 @@ mod tests {
     fn proven_files_are_installed_and_the_players_own_is_kept() {
         assert_eq!(sha256_hex(b"hello"), GOOD.sha256);
         // The folder is made, and the files come one after the other.
-        let dir = folder("installed");
+        let (dir, work) = (folder("installed"), Work::default());
         let mut asked = Vec::new();
-        install(&[&GOOD, &OTHER], &dir, |nth, library| {
+        let both = work.install(&[&GOOD, &OTHER], &dir, anywhere, |nth, library| {
             asked.push((nth, library.name));
             Ok(b"hello".to_vec())
-        })
-        .unwrap();
+        });
+        assert_eq!(both, done());
         assert_eq!(asked, [(1, "good.dll"), (2, "other.dll")]);
         assert_eq!(files_in(&dir), ["good.dll", "other.dll"]);
         assert_eq!(fs::read(dir.join("good.dll")).unwrap(), b"hello");
+        // Both there and whole: nothing is fetched.
+        assert_eq!(work.install(&[&GOOD, &OTHER], &dir, anywhere, |_, _| panic!("a needless download")), done());
 
-        // The second fails: the first stays, whole, and nothing half is there.
+        // The second fails: the first stays, whole, and is named; nothing half is there.
         fs::remove_dir_all(&dir).unwrap();
         let second = |nth: usize, _| Ok(if nth == 1 { b"hello".to_vec() } else { b"nope!".to_vec() });
-        assert!(install(&[&GOOD, &OTHER], &dir, second).is_err());
+        let InstallStep::Failed { installed, why } = work.install(&[&GOOD, &OTHER], &dir, anywhere, second) else { panic!() };
+        assert_eq!(installed, ["good.dll"]);
+        assert!(why.contains("other.dll: SHA-256 mismatch"), "{why}");
         assert_eq!(files_in(&dir), ["good.dll"]);
 
-        // What was there before, and what comes there during the download, is not replaced. A rest
-        // of a run that was cut off is no hindrance.
+        // What was there before is not replaced and not fetched, and what comes there during the
+        // download is not replaced either. Both are named, unless they are the same files. A rest of
+        // a run that was cut off is no hindrance.
         fs::write(dir.join("good.dll"), b"mine").unwrap();
-        fs::write(dir.join("good.dll.tmp"), b"cut off").unwrap();
-        install(&[&GOOD], &dir, |_, _| Ok(b"hello".to_vec())).unwrap();
+        fs::write(dir.join("other.dll.legend-tmp"), b"cut off").unwrap();
+        let step = work.install(&[&GOOD, &OTHER], &dir, anywhere, |_, library| {
+            assert_eq!(library.name, "other.dll");
+            fs::write(dir.join("other.dll"), b"also mine").unwrap();
+            Ok(b"hello".to_vec())
+        });
+        assert_eq!(step, InstallStep::Done { kept: vec!["good.dll", "other.dll"] });
         assert_eq!(fs::read(dir.join("good.dll")).unwrap(), b"mine");
+        assert_eq!(fs::read(dir.join("other.dll")).unwrap(), b"also mine");
+        assert_eq!(files_in(&dir), ["good.dll", "other.dll"]);
+        fs::remove_file(dir.join("other.dll")).unwrap();
+        let step = work.install(&[&OTHER], &dir, anywhere, |_, _| {
+            fs::write(dir.join("other.dll"), b"hello").unwrap();
+            Ok(b"hello".to_vec())
+        });
+        assert_eq!(step, done());
+        assert_eq!(files_in(&dir), ["good.dll", "other.dll"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_created_where_legend_may_not_write() {
+        let (dir, work) = (folder("forbidden"), Work::default());
+        let no = |_: &Path| anyhow::bail!("the game's folder");
+        assert_eq!(why(work.install(&[&GOOD], &dir, no, |_, _| panic!("a download for nothing"))), "the game's folder");
+        assert!(!dir.exists(), "not even the folder");
+
+        // Allowed at first and not after the download, as if it had been swapped for a link.
+        let asked = std::cell::Cell::new(0);
+        let swapped = |_: &Path| {
+            asked.set(asked.get() + 1);
+            ensure!(asked.get() == 1, "the game's folder");
+            Ok(())
+        };
+        assert_eq!(why(work.install(&[&GOOD], &dir, swapped, |_, _| Ok(b"hello".to_vec()))), "the game's folder");
+        assert!(files_in(&dir).is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_launchers_do_not_install_into_one_folder_at_once() {
+        let dir = folder("two");
+        let (first, second) = (Work::default(), Work::default());
+        let step = first.install(&[&GOOD], &dir, anywhere, |_, _| {
+            let other = why(second.install(&[&GOOD], &dir, anywhere, |_, _| panic!("a second download")));
+            assert!(other.contains("another Legend is installing"), "{other}");
+            Ok(b"hello".to_vec())
+        });
+        assert_eq!(step, done());
+        // The lock goes with the first, and the second finds the file whole.
+        assert_eq!(files_in(&dir), ["good.dll"]);
+        assert_eq!(second.install(&[&GOOD], &dir, anywhere, |_, _| panic!("a needless download")), done());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_put_into_the_folder_after_the_launcher_was_closed() {
+        let (dir, work) = (folder("closed"), Work::default());
+        let step = work.install(&[&GOOD, &OTHER], &dir, anywhere, |nth, _| {
+            if nth == 2 {
+                work.close();
+            }
+            Ok(b"hello".to_vec())
+        });
+        assert_eq!(step, InstallStep::Failed { installed: vec!["good.dll"], why: "the launcher was closed".to_owned() });
         assert_eq!(files_in(&dir), ["good.dll"]);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_end_of_a_download_is_said_once_and_not_forgotten_before() {
+        let work = Work::default();
+        assert!(!work.running() && work.news().is_none());
+        assert!(work.begin(&GOOD, 2) && work.running());
+        assert!(!work.begin(&GOOD, 2), "one at a time");
+        work.bytes.store(5, Ordering::Relaxed);
+        work.fetching(2, 2, &OTHER);
+        assert_eq!(work.bytes.load(Ordering::Relaxed), 0);
+        // Opening the popup in the middle of it changes nothing.
+        work.forget();
+        assert_eq!(work.step(), InstallStep::Fetching { nth: 2, of: 2, library: &OTHER });
+        assert!(work.news().is_none());
+
+        let failed = InstallStep::Failed { installed: vec!["good.dll"], why: "offline".to_owned() };
+        work.run(|| failed.clone());
+        // Nor between its end and the picture that says it.
+        work.forget();
+        assert_eq!(work.news(), Some(failed.clone()));
+        assert_eq!((work.news(), work.step()), (None, failed));
+        work.forget();
+        assert_eq!(work.step(), InstallStep::Idle);
+
+        // A thread that dies does not leave a download behind that never ends.
+        assert!(work.begin(&GOOD, 1));
+        work.run(|| panic!("a bug"));
+        assert!(!work.running() && matches!(work.news(), Some(InstallStep::Failed { .. })));
+        assert!(work.begin(&GOOD, 1), "and it can be tried again");
     }
 
     /// The real files over the real way, into a folder of its own (about 115 MB): by hand.
@@ -268,7 +559,8 @@ mod tests {
     #[ignore = "downloads from NVIDIA's GitHub repository"]
     fn nvidias_files_come_as_pinned() {
         let dir = folder("real");
-        install(&ALL, &dir, |_, library| crate::updater::download_from_github(&library.url(), Default::default())).unwrap();
+        let get = |_, library: &'static Library| crate::updater::download_from_github(&library.url(), Default::default());
+        assert_eq!(Work::default().install(&ALL, &dir, anywhere, get), done());
         assert_eq!(files_in(&dir), ["nvngx_dlss.dll", "nvngx_dlssd.dll", "nvngx_dlssg.dll"]);
         fs::remove_dir_all(&dir).unwrap();
     }
