@@ -432,7 +432,7 @@
     "setting.rt_lod_light_shadows.label": "RT-тени дальние",
     "setting.scaling_mode.about": "Внутренний масштаб рендера игры от выходного разрешения. Ниже - быстрее и мягче. При включённом DLSS или FSR вместо него работает режим апскейлера.",
     "setting.scaling_mode.label": "Масштаб рендера (игра)",
-    "setting.shadow_alpha_shadow_quality.about": "Качество теней от полупрозрачных поверхностей.",
+    "setting.shadow_alpha_shadow_quality.about": "Качество теней от полупрозрачных поверхностей. Наибольшее разрешение у «высокое»; на «ультра» игра берёт меньшее, как на «среднее».",
     "setting.shadow_alpha_shadow_quality.label": "Тени полупрозрачных",
     "setting.shadow_alpha_tinted_shadows.about": "Цветные тени от полупрозрачных поверхностей.",
     "setting.shadow_alpha_tinted_shadows.label": "Цветные тени стекол",

@@ -435,7 +435,7 @@
         "setting.rt_lod_light_shadows.label": "RT uzak ışıklar",
         "setting.scaling_mode.about": "Oyunun kendi iç işleme ölçeği; DLSS veya FSR açıkken onların boyutu kullanılır.",
         "setting.scaling_mode.label": "İşleme ölçeği (oyun)",
-        "setting.shadow_alpha_shadow_quality.about": "Yarı saydam yüzeylerin gölge kalitesi.",
+        "setting.shadow_alpha_shadow_quality.about": "Yarı saydam yüzeylerin gölge kalitesi. En yüksek çözünürlük \"yüksek\" seçeneğindedir; oyun \"ultra\"da \"orta\" gibi daha düşüğünü kullanır.",
         "setting.shadow_alpha_shadow_quality.label": "Saydam gölge kalitesi",
         "setting.shadow_alpha_tinted_shadows.about": "Yarı saydam yüzeylerin renkli gölgeleri.",
         "setting.shadow_alpha_tinted_shadows.label": "Renkli alfa gölgeler",

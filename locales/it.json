@@ -439,7 +439,7 @@
         "setting.rt_lod_light_shadows.label": "Luci lontane con ray tracing",
         "setting.scaling_mode.about": "La dimensione di rendering del gioco come frazione della dimensione di uscita; l'immagine viene poi upscalata all'uscita. Più basso è più veloce e più morbido. Mentre DLSS o FSR fanno l'upscaling, è la modalità dell'upscaler a impostare la dimensione.",
         "setting.scaling_mode.label": "Scala di rendering (del gioco)",
-        "setting.shadow_alpha_shadow_quality.about": "Qualità delle ombre delle superfici trasparenti.",
+        "setting.shadow_alpha_shadow_quality.about": "Qualità delle ombre delle superfici trasparenti. Alto ha la risoluzione massima; con ultra il gioco ne usa una più bassa, come con medio.",
         "setting.shadow_alpha_shadow_quality.label": "Qualità ombre trasparenti",
         "setting.shadow_alpha_tinted_shadows.about": "Ombre colorate delle superfici trasparenti.",
         "setting.shadow_alpha_tinted_shadows.label": "Ombre trasparenti colorate",

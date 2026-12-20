@@ -438,7 +438,7 @@
         "setting.rt_lod_light_shadows.label": "光追远景灯光",
         "setting.scaling_mode.about": "游戏自身渲染尺寸相对输出尺寸的比例；开启 DLSS 或 FSR 时由超分接管。",
         "setting.scaling_mode.label": "渲染比例 (游戏)",
-        "setting.shadow_alpha_shadow_quality.about": "半透明表面的阴影品质。",
+        "setting.shadow_alpha_shadow_quality.about": "半透明表面的阴影品质。“高”的分辨率最高；游戏在“超高”下使用较低的分辨率，与“中”相同。",
         "setting.shadow_alpha_shadow_quality.label": "半透明阴影品质",
         "setting.shadow_alpha_tinted_shadows.about": "半透明表面的染色阴影。",
         "setting.shadow_alpha_tinted_shadows.label": "半透明染色阴影",

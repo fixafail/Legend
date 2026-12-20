@@ -438,7 +438,7 @@
         "setting.rt_lod_light_shadows.label": "RT-Fernlichter",
         "setting.scaling_mode.about": "Eigene Rendergröße des Titels relativ zur Ausgabe; bei aktivem DLSS oder FSR wird deren Größe genutzt.",
         "setting.scaling_mode.label": "Renderskala (Titel)",
-        "setting.shadow_alpha_shadow_quality.about": "Schattenqualität durchsichtiger Oberflächen.",
+        "setting.shadow_alpha_shadow_quality.about": "Schattenqualität durchsichtiger Oberflächen. Hoch hat die höchste Auflösung; Ultra zeichnet das Spiel mit einer geringeren, wie mittel.",
         "setting.shadow_alpha_shadow_quality.label": "Alpha-Schattenqualität",
         "setting.shadow_alpha_tinted_shadows.about": "Gefärbte Schatten durchsichtiger Oberflächen.",
         "setting.shadow_alpha_tinted_shadows.label": "Gefärbte Alpha-Schatten",

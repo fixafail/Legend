@@ -438,7 +438,7 @@
         "setting.rt_lod_light_shadows.label": "Lumières lointaines RT",
         "setting.scaling_mode.about": "Échelle de rendu interne du titre ; remplacée par DLSS ou FSR lorsqu'ils sont actifs.",
         "setting.scaling_mode.label": "Échelle de rendu (jeu)",
-        "setting.shadow_alpha_shadow_quality.about": "Qualité des ombres des surfaces translucides.",
+        "setting.shadow_alpha_shadow_quality.about": "Qualité des ombres des surfaces translucides. Élevé a la plus haute résolution ; en ultra, le jeu en utilise une plus basse, comme en moyen.",
         "setting.shadow_alpha_shadow_quality.label": "Ombres translucides",
         "setting.shadow_alpha_tinted_shadows.about": "Ombres teintées des surfaces translucides.",
         "setting.shadow_alpha_tinted_shadows.label": "Ombres teintées alpha",

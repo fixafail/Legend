@@ -434,7 +434,7 @@
         "setting.rt_lod_light_shadows.label": "Dalekie światła RT",
         "setting.scaling_mode.about": "Własny rozmiar renderowania gry jako część rozmiaru wyjściowego; obraz jest potem skalowany do wyjścia. Niższa wartość jest szybsza, ale daje bardziej miękki obraz. Gdy skaluje DLSS lub FSR, rozmiar ustala zamiast tego tryb skalera.",
         "setting.scaling_mode.label": "Skala renderowania (gry)",
-        "setting.shadow_alpha_shadow_quality.about": "Jakość cieni powierzchni półprzezroczystych.",
+        "setting.shadow_alpha_shadow_quality.about": "Jakość cieni powierzchni półprzezroczystych. Najwyższą rozdzielczość daje wysoka; przy ultra gra używa niższej, jak przy średniej.",
         "setting.shadow_alpha_shadow_quality.label": "Cienie półprzezroczyste",
         "setting.shadow_alpha_tinted_shadows.about": "Barwione cienie powierzchni półprzezroczystych.",
         "setting.shadow_alpha_tinted_shadows.label": "Cienie barwne półprzezroczyste",

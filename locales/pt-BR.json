@@ -434,7 +434,7 @@
         "setting.rt_lod_light_shadows.label": "Sombras de luzes distantes RT",
         "setting.scaling_mode.about": "O tamanho de renderização próprio do jogo como parte do tamanho de saída; a imagem é depois ampliada até a saída. Menor é mais rápido e mais suave. Com DLSS ou FSR ativado, o modo do upscaler define o tamanho no lugar dela.",
         "setting.scaling_mode.label": "Escala de renderização",
-        "setting.shadow_alpha_shadow_quality.about": "Qualidade das sombras de superfícies translúcidas.",
+        "setting.shadow_alpha_shadow_quality.about": "Qualidade das sombras de superfícies translúcidas. Alto tem a maior resolução; em ultra o jogo usa uma menor, como em médio.",
         "setting.shadow_alpha_shadow_quality.label": "Qualidade sombras translúcidas",
         "setting.shadow_alpha_tinted_shadows.about": "Sombras coloridas de superfícies translúcidas.",
         "setting.shadow_alpha_tinted_shadows.label": "Sombras translúcidas coloridas",

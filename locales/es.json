@@ -436,7 +436,7 @@
         "setting.rt_lod_light_shadows.label": "Luces lejanas con trazado",
         "setting.scaling_mode.about": "Resolución interna del juego como parte de la de salida; la imagen se reescala luego a la salida. Menos es más rápido y más borroso. Con DLSS o FSR activo se usa el modo del escalador en su lugar.",
         "setting.scaling_mode.label": "Escala de render (del juego)",
-        "setting.shadow_alpha_shadow_quality.about": "Calidad de las sombras de superficies transparentes.",
+        "setting.shadow_alpha_shadow_quality.about": "Calidad de las sombras de superficies transparentes. Alto tiene la mayor resolución; en ultra el juego usa una menor, como en medio.",
         "setting.shadow_alpha_shadow_quality.label": "Sombras de transparencias",
         "setting.shadow_alpha_tinted_shadows.about": "Sombras teñidas de superficies transparentes.",
         "setting.shadow_alpha_tinted_shadows.label": "Sombras teñidas de transparencias",
