@@ -133,6 +133,14 @@ To keep upstream fixes from `larpcity/larp` cleanly cherry-pickable with minimal
 | **Upscaling & Display** | DLSS, FSR, DittoSR, Frame Generation (Streamline / MVFG / FSR), Reflex, HDR10, Ultrawide |
 | **Input & Audio** | Raw Input Mouse & Keyboard, native DualSense / DualShock 4 HID (USB & BT) + haptics, XMA2 & Opus audio |
 
+### `v0.4.1` — Ray Reconstruction (Experimental) & Safer Endings
+`Cache: PARTIAL` — 15 of 25,765 shaders are new, the rest of the cache stays. Figures: RTX 4080, 2560x1440, GI High, DLSS Quality, unless another card is named.
+- **DLSS Ray Reconstruction (`crates/larp-gpu`, experimental, off by default):** a switch in the launcher under Graphics, for NVIDIA RTX cards. Mirrors, metal, wet pavement and water reflect more sharply, with the brightness the game gives its reflections. It cost 10 % FPS over a 32-minute flight (58.0 → 52.4) and up to 500 MB of video memory. On an RTX 3060 Ti with 8 GB and 16 GB of RAM it ran without a crash, but left as little as 568 MB of RAM free. In shallow water reflections can show hard outlines.
+- **NVIDIA's DLSS files from the launcher (`apps/legend-launcher`):** Legend ships none. The launcher says which files your card needs, shows NVIDIA's licence, downloads them from NVIDIA's GitHub once you accept it, and checks their size and SHA-256.
+- **Ending and restarting from `F10` (`crates/larp-hle`):** both give the game its time to save before it ends. A restart starts exactly one new game, and only after the old one is gone.
+- **Picture (`crates/larp-shader`, `apps/larp`):** motion vectors follow the camera through fast turns, and water reflections traced at full resolution (GI Ultra) are resolved at full resolution too.
+- **Stability (`crates/larp-gpu`, `apps/larp`):** Reflex no longer holds up the game where its sleep hangs again and again, a fatal GPU error says how the memory stood, and the log of the run before is kept as `.prev.log`.
+
 ### `v0.4.0` — A New HUD, Your Own Colors & a Faster, Truer Picture
 `Cache: FULL` — shaders and pipelines are rebuilt once on the first start after the update. All figures: RTX 4080, i9-12900K, unless another card is named.
 - **New look for `F9` and `F10` (`crates/larp-gpu`, `crates/larp-hle`):** the performance panel comes as one line, a compact column or a full dashboard. The menu has tabs, preview texts and a pill that says when a change acts; `M` switches back to the classic text panel. **Exit game** is the last row of the first page.
