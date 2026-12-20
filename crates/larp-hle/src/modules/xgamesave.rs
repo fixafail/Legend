@@ -1294,10 +1294,10 @@ mod crash_tests {
         Some((display, blobs.into_iter().map(text).collect()))
     }
 
-    /// The end of the process waits for a save that is on its way, also one that waits behind
+    /// What the end of the process waits for: a save that is on its way, also one that waits behind
     /// another operation, but not for ever.
     #[test]
-    fn the_end_waits_for_a_save_the_title_has_handed_over() {
+    fn a_save_handed_over_counts_as_open_until_it_is_on_the_disk() {
         let writing = Writing { open: Mutex::new(0), done: Condvar::new() };
         let (soon, never) = (Duration::from_millis(30), Duration::from_secs(60));
         assert!(writing.all_done(Duration::ZERO), "nothing to wait for");

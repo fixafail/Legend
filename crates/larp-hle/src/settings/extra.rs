@@ -781,9 +781,9 @@ mod tests {
         }
     }
 
-    /// The menu goes on only where the new run could not be started.
+    /// The menu takes the game as ending only where the new run was started.
     #[test]
-    fn a_restart_that_fails_is_said_and_the_game_goes_on() {
+    fn the_menu_goes_on_only_after_a_restart_that_failed() {
         assert!(!restart_with(|| Err(std::io::Error::other("no such file"))));
         assert!(restart_with(|| Ok(())));
     }

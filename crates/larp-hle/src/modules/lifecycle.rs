@@ -520,7 +520,6 @@ pub(crate) fn restart_title(why: &'static str, start: impl FnOnce() -> std::io::
 
 /// For the one who has the [`GATE`].
 fn suspend_and_end(why: &'static str, then: Then) {
-    tracing::info!("title: constraining then suspending ({why})");
     Ending::run(
         then,
         || {
@@ -529,8 +528,8 @@ fn suspend_and_end(why: &'static str, then: Then) {
         },
         std::sync::Arc::new(end),
         || {
-            // On a thread of its own: the log itself may be what hangs.
-            std::thread::spawn(|| {
+            // On a thread of its own, if there can be one: the log itself may be what hangs.
+            let _ = std::thread::Builder::new().spawn(|| {
                 tracing::error!(
                     "title: the clean-up did not end in {} s; the process is cut off (exit code {EXIT_CUT_OFF})",
                     FINISH_DEADLINE.as_secs()
@@ -542,11 +541,13 @@ fn suspend_and_end(why: &'static str, then: Then) {
         SUSPEND_DEADLINE,
         FINISH_DEADLINE,
     );
+    // Only now that the time is looked at: a log that hangs must not keep the process.
+    tracing::info!("title: constraining then suspending ({why})");
 }
 
 /// Set in the environment of a relaunched `larp`: an inherited handle
 /// of the process it replaces.
-const RELAUNCHED_FROM: &str = "LARP_RELAUNCHED_FROM";
+pub const RELAUNCHED_FROM: &str = "LARP_RELAUNCHED_FROM";
 
 /// `exe` with `args`, without the environment variables `without`, told to
 /// wait for the process `from` (an inherited handle).
@@ -652,31 +653,48 @@ static EXIT_CODE: AtomicU32 = AtomicU32::new(0);
 pub(crate) const EXIT_NO_RELAUNCH: u32 = 79;
 /// The exit code of a process that was cut off in its clean-up.
 const EXIT_CUT_OFF: u32 = 80;
+/// The exit code of a process that ended with a save that was not on the disk yet.
+const EXIT_SAVE_LOST: u32 = 81;
 
 /// Has the process end with `code`.
 pub(crate) fn end_with(code: u32) {
     EXIT_CODE.store(code, Ordering::Relaxed);
 }
 
-/// How long the end waits for a save the title has handed over. With the rest of [`end`] inside
-/// [`FINISH_DEADLINE`].
+/// How long the end waits for saves the title has handed over, all in all. With the rest of [`end`]
+/// inside [`FINISH_DEADLINE`].
 const SAVE_DEADLINE: Duration = Duration::from_secs(5);
 
 fn end() {
-    // The routines may have been left behind at their deadline, with a save on its way to the disk.
-    if !super::xgamesave::all_written(SAVE_DEADLINE) {
+    let saved = saved_after(super::xgamesave::all_written, SAVE_DEADLINE, || {
+        // Release any stiff DualSense triggers and stop pad rumble before terminating.
+        super::gameinput::shutdown();
+        // Compiled host pipelines kept for the next run.
+        larp_gpu::pipeline::save_pipeline_cache();
+        // Cleanly shut down NVIDIA NGX and Streamline before terminating the process.
+        larp_gpu::shutdown_nvidia();
+    });
+    if !saved {
+        // The code first: the log may hang.
+        end_with(EXIT_SAVE_LOST);
         tracing::error!(
-            "title: a save was still being written after {} s and is lost; the one before it is whole",
+            "title: a save was still being written after {} s and is lost; the one before it is whole (exit code \
+             {EXIT_SAVE_LOST})",
             SAVE_DEADLINE.as_secs()
         );
     }
-    // Release any stiff DualSense triggers and stop pad rumble before terminating.
-    super::gameinput::shutdown();
-    // Compiled host pipelines kept for the next run.
-    larp_gpu::pipeline::save_pipeline_cache();
-    // Cleanly shut down NVIDIA NGX and Streamline before terminating the process.
-    larp_gpu::shutdown_nvidia();
     terminate(EXIT_CODE.load(Ordering::Relaxed));
+}
+
+/// Runs `clean_up`; whether every save was on the disk after it. The routines may have been left
+/// behind at their deadline, with a save on its way or still to come: `written` waits for those there
+/// are before `clean_up` and for those that came during it, `limit` all in all.
+fn saved_after(written: impl Fn(Duration) -> bool, limit: Duration, clean_up: impl FnOnce()) -> bool {
+    let began = std::time::Instant::now();
+    written(limit);
+    let left = limit.saturating_sub(began.elapsed());
+    clean_up();
+    written(left)
 }
 
 fn terminate(code: u32) {
@@ -737,6 +755,36 @@ mod ending_tests {
             finish_for,
         );
         (says, suspended, done)
+    }
+
+    /// The end waits for a save before it cleans up and for one that came while it did, not longer
+    /// than its limit together, and only what is not on the disk at the very end is lost.
+    #[test]
+    fn the_end_waits_for_saves_before_and_after_the_clean_up() {
+        use std::cell::{Cell, RefCell};
+        let limit = Duration::from_secs(5);
+        let run = |answers: [bool; 2], first_takes: Duration| {
+            let (asked, cleaned) = (RefCell::new(Vec::new()), Cell::new(0));
+            let written = |limit| {
+                let nth = asked.borrow().len();
+                asked.borrow_mut().push((limit, cleaned.get()));
+                if nth == 0 {
+                    std::thread::sleep(first_takes);
+                }
+                answers[nth]
+            };
+            let saved = saved_after(written, limit, || cleaned.set(cleaned.get() + 1));
+            assert_eq!(cleaned.get(), 1, "cleaned up whatever came of the saves");
+            (saved, asked.into_inner())
+        };
+        let (saved, asked) = run([true, true], Duration::ZERO);
+        assert!(saved && asked.len() == 2 && asked[0] == (limit, 0) && asked[1].1 == 1);
+        assert!(asked[1].0 <= limit && asked[1].0 > limit / 2);
+        // The first wait uses up the second one's time.
+        let (_, asked) = run([true, true], SOON);
+        assert!(asked[1].0 <= limit - SOON);
+        assert!(!run([true, false], Duration::ZERO).0, "one that came late and is not done");
+        assert!(run([false, true], Duration::ZERO).0, "one that got done during the clean-up");
     }
 
     #[test]

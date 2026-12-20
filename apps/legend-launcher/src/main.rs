@@ -89,8 +89,13 @@ fn main() {
     // runs the compatibility layer engine directly — zero egui / zero opengl32.dll loaded!
     if args.len() > 1 && !is_cleanup_only {
         attach_parent_console_if_present();
+        // Started by the game before it (F10's restart): no launcher is there to say what went wrong.
+        let restarted = std::env::var_os(larp_hle::modules::lifecycle::RELAUNCHED_FROM).is_some();
         if let Err(err) = larp::run_cli() {
             eprintln!("Error: {err:#}");
+            if restarted {
+                launcher::show_error_dialog("Legend — Launch Failed", &format!("{err:#}"));
+            }
             std::process::exit(1);
         }
         return;
