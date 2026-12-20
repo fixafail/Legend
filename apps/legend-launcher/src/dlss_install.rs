@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use anyhow::{Context, Result, ensure};
 
 use crate::system_probe::{HardwareProbe, NvidiaArch};
-use crate::updater::{probe_dir_writable, verify_sha256};
+use crate::updater::{new_file, probe_dir_writable, verify_sha256};
 
 /// The release of NVIDIA's DLSS SDK the sizes and digests below are from (commit 9981c635).
 pub const TAG: &str = "v310.9.16";
@@ -247,24 +247,29 @@ fn judge(library: &Library, folder: &Path) -> Result<Option<There>> {
     Ok(Some(if same { There::Ours } else { There::Other }))
 }
 
-/// One install at a time in a folder, whichever launcher does it: a file nobody else can open, gone
-/// with the process.
+/// One install at a time in a folder, whichever launcher does it: a file that was not there before
+/// and is gone with the process. One that is there is not ours to open or delete.
 fn alone_in(folder: &Path) -> Result<File> {
+    let lock = folder.join(".legend-dlss-install.lock");
     let mut options = File::options();
-    options.write(true).create(true).truncate(false);
+    options.write(true).create_new(true);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt as _;
         const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
         options.share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
     }
-    options
-        .open(folder.join(".legend-dlss-install.lock"))
-        .with_context(|| format!("another Legend is installing into {}", folder.display()))
+    options.open(&lock).map_err(|e| match e.kind() {
+        // It stays behind only where the PC itself went off.
+        std::io::ErrorKind::AlreadyExists => {
+            anyhow::anyhow!("another Legend is installing there; if none is, delete {}", lock.display())
+        }
+        _ => anyhow::Error::new(e).context(format!("creating {}", lock.display())),
+    })
 }
 
 /// Puts `bytes` into `folder` as `library`, if they are exactly that. What stands there is never
-/// replaced. Only with [`alone_in`] held: the file it is written to first has one name.
+/// replaced, nor is any file of the folder but our own written to or removed.
 fn store(library: &Library, bytes: &[u8], folder: &Path) -> Result<There> {
     let name = library.name;
     let prove = |bytes: &[u8]| -> Result<()> {
@@ -272,9 +277,10 @@ fn store(library: &Library, bytes: &[u8], folder: &Path) -> Result<There> {
         verify_sha256(bytes, library.sha256).context(name)
     };
     prove(bytes)?;
-    let (target, partial) = (folder.join(name), folder.join(format!("{name}.legend-tmp")));
+    let target = folder.join(name);
+    let writing = || format!("writing {}", target.display());
+    let (mut file, partial) = new_file(folder, &format!("{name}.legend")).with_context(writing)?;
     let put = || -> Result<There> {
-        let mut file = File::create(&partial)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -292,7 +298,7 @@ fn store(library: &Library, bytes: &[u8], folder: &Path) -> Result<There> {
             },
         }
     };
-    put().inspect_err(|_| _ = fs::remove_file(&partial)).with_context(|| format!("writing {}", target.display()))
+    put().inspect_err(|_| _ = fs::remove_file(&partial)).with_context(writing)
 }
 
 /// Renames `from` to `to`, unless there is a `to` ([`fs::rename`] would replace it).
@@ -452,10 +458,8 @@ mod tests {
         assert_eq!(files_in(&dir), ["good.dll"]);
 
         // What was there before is not replaced and not fetched, and what comes there during the
-        // download is not replaced either. Both are named, unless they are the same files. A rest of
-        // a run that was cut off is no hindrance.
+        // download is not replaced either. Both are named, unless they are the same files.
         fs::write(dir.join("good.dll"), b"mine").unwrap();
-        fs::write(dir.join("other.dll.legend-tmp"), b"cut off").unwrap();
         let step = work.install(&[&GOOD, &OTHER], &dir, anywhere, |_, library| {
             assert_eq!(library.name, "other.dll");
             fs::write(dir.join("other.dll"), b"also mine").unwrap();
@@ -508,6 +512,135 @@ mod tests {
         assert_eq!(files_in(&dir), ["good.dll"]);
         assert_eq!(second.install(&[&GOOD], &dir, anywhere, |_, _| panic!("a needless download")), done(&["good.dll"]));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every name of the folder's files and what is in them.
+    fn contents(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        files_in(dir).into_iter().map(|name| (name.clone(), fs::read(dir.join(&name)).unwrap())).collect()
+    }
+
+    /// The names Legend would use for its own files are taken: it takes others, and what is there
+    /// stays as it is, also where the install fails. Only a lock that is there stops it.
+    #[test]
+    fn files_that_are_not_ours_are_never_written_to_or_removed() {
+        let (dir, work, id) = (folder("foreign"), Work::default(), std::process::id());
+        fs::create_dir_all(&dir).unwrap();
+        for nth in 0..2 {
+            for stem in [".legend-write-probe", "good.dll.legend"] {
+                fs::write(dir.join(format!("{stem}-{id}-{nth}.tmp")), format!("theirs {nth}")).unwrap();
+            }
+        }
+        fs::write(dir.join("good.dll.legend-tmp"), b"cut off").unwrap();
+        let before = contents(&dir);
+        let refused = why(work.install(&[&GOOD], &dir, anywhere, |_, _| Ok(b"hellO".to_vec())));
+        assert!(refused.contains("SHA-256 mismatch"), "{refused}");
+        assert_eq!(contents(&dir), before);
+
+        let lock = dir.join(".legend-dlss-install.lock");
+        fs::write(&lock, b"theirs").unwrap();
+        let locked = why(work.install(&[&GOOD], &dir, anywhere, |_, _| panic!("a download for nothing")));
+        assert!(locked.contains("another Legend is installing") && locked.contains(&lock.display().to_string()), "{locked}");
+        assert_eq!(fs::read(&lock).unwrap(), b"theirs");
+        fs::remove_file(&lock).unwrap();
+        assert_eq!(contents(&dir), before);
+
+        assert_eq!(work.install(&[&GOOD], &dir, anywhere, |_, _| Ok(b"hello".to_vec())), done(&["good.dll"]));
+        let mut after = contents(&dir);
+        after.retain(|(name, _)| name != "good.dll");
+        assert_eq!(after, before);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A folder that takes no new files, from the start or only after the download.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_that_takes_no_files_is_left_as_it_is() {
+        let (dir, work) = (folder("denied"), Work::default());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("good.dll.legend-tmp"), b"theirs").unwrap();
+        let before = contents(&dir);
+        let may = |yes: bool| {
+            // Everyone: no new files and folders. The owner can take that back.
+            let rule: &[&str] = if yes { &["/remove:d", "*S-1-1-0"] } else { &["/deny", "*S-1-1-0:(WD,AD)"] };
+            let done = std::process::Command::new("icacls.exe").arg(&dir).args(rule).output().unwrap();
+            assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+        };
+        may(false);
+        let said = why(work.install(&[&GOOD], &dir, anywhere, |_, _| panic!("a download for nothing")));
+        may(true);
+        assert!(said.contains("not writable"), "{said}");
+        assert_eq!(contents(&dir), before);
+        let said = why(work.install(&[&GOOD], &dir, anywhere, |_, _| {
+            may(false);
+            Ok(b"hello".to_vec())
+        }));
+        may(true);
+        assert!(said.contains("writing ") && said.contains("good.dll"), "{said}");
+        assert_eq!(contents(&dir), before);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    const CHILD: &str = "LEGEND_TEST_INSTALL";
+
+    /// Run by the test below in a process of its own: an install whose download lasts until it is
+    /// told to go on. Does nothing otherwise.
+    #[test]
+    fn install_child() {
+        let Some(dir) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else { return };
+        let step = Work::default().install(&[&GOOD], &dir, anywhere, |_, _| {
+            fs::write(dir.with_extension("began"), b"").unwrap();
+            wait_for(&dir.with_extension("go"));
+            Ok(b"hello".to_vec())
+        });
+        assert_eq!(step, done(&["good.dll"]));
+    }
+
+    fn wait_for(path: &Path) {
+        let began = std::time::Instant::now();
+        while !path.exists() {
+            assert!(began.elapsed().as_secs() < 60, "{}", path.display());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Two real processes: the second is refused while the first is at it and touches nothing. The
+    /// first one's end frees the folder, also where it was killed.
+    #[test]
+    fn a_second_process_waits_its_turn_and_a_killed_one_leaves_no_lock() {
+        let dir = folder("processes");
+        let (began, go) = (dir.with_extension("began"), dir.with_extension("go"));
+        for killed in [false, true] {
+            for old in [&began, &go] {
+                let _ = fs::remove_file(old);
+            }
+            let mut first = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "dlss_install::tests::install_child"])
+                .env(CHILD, &dir)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            wait_for(&began);
+            let during = files_in(&dir);
+            assert_eq!(during, [".legend-dlss-install.lock"]);
+            let second = why(Work::default().install(&[&GOOD], &dir, anywhere, |_, _| panic!("a second download")));
+            assert!(second.contains("another Legend is installing"), "{second}");
+            assert_eq!(files_in(&dir), during);
+            if killed {
+                first.kill().unwrap();
+                first.wait().unwrap();
+                assert!(files_in(&dir).is_empty());
+                let next = Work::default().install(&[&GOOD], &dir, anywhere, |_, _| Ok(b"hello".to_vec()));
+                assert_eq!(next, done(&["good.dll"]));
+            } else {
+                fs::write(&go, b"").unwrap();
+                assert!(first.wait().unwrap().success());
+            }
+            assert_eq!(contents(&dir), [("good.dll".to_owned(), b"hello".to_vec())]);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+        for old in [&began, &go] {
+            let _ = fs::remove_file(old);
+        }
     }
 
     #[test]

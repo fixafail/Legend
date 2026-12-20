@@ -504,15 +504,28 @@ pub fn extract_verified_zip(archive_bytes: &[u8], staging_dir: &Path) -> Result<
 pub(crate) fn probe_dir_writable(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir)
         .with_context(|| format!("install directory is not accessible: {}", dir.display()))?;
-    let probe = dir.join(format!(".legend-write-probe-{}.tmp", std::process::id()));
-    File::create(&probe).with_context(|| {
+    let (file, probe) = new_file(dir, ".legend-write-probe").with_context(|| {
         format!(
             "install directory {} is not writable (move Legend out of Program Files or run as Administrator)",
             dir.display()
         )
     })?;
+    drop(file);
     let _ = fs::remove_file(&probe);
     Ok(())
+}
+
+/// A file of our own in `dir`, its name beginning with `stem`. It was not there before: one that is,
+/// whosever it may be, is neither opened nor emptied, another name is taken.
+pub(crate) fn new_file(dir: &Path, stem: &str) -> std::io::Result<(File, PathBuf)> {
+    for nth in 0..100 {
+        let path = dir.join(format!("{stem}-{}-{nth}.tmp", std::process::id()));
+        match File::create_new(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            made => return made.map(|file| (file, path)),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
 /// Validates that an asset URL uses HTTPS on an official GitHub / GitHub CDN host.
