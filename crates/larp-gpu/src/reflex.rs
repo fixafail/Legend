@@ -434,7 +434,7 @@ const LONG_SLEEPS: u32 = 5;
 struct SleepGuard {
     /// Long sleeps since the last that was not.
     long: u32,
-    /// No sleeps any more, until the mode changes.
+    /// No sleeps any more, until the mode changes or they are asked for anew.
     given_up: bool,
 }
 
@@ -445,6 +445,15 @@ impl SleepGuard {
         let give_up = !self.given_up && self.long >= LONG_SLEEPS;
         self.given_up |= give_up;
         give_up
+    }
+
+    /// Whether the driver may sleep now. Sleeps nobody asks for are over: the next ones (frame
+    /// generation off and on again in [`Mode::On`], where the mode stays) are a new chance.
+    fn may_sleep(&mut self, asked: bool) -> bool {
+        if !asked {
+            *self = Self::default();
+        }
+        asked && !self.given_up
     }
 }
 
@@ -468,7 +477,8 @@ fn sleep_enabled() -> bool {
 pub fn tick_begin() {
     let Some(api) = api() else { return };
     let frame = number();
-    if sleep_enabled() && !sleep_guard().given_up {
+    let asked = sleep_enabled();
+    if sleep_guard().may_sleep(asked) {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let refused = if api.streamline {
@@ -685,6 +695,20 @@ mod tests {
         assert!(!guard.slept(Duration::ZERO) && guard.given_up);
         guard = SleepGuard::default();
         assert!(!guard.slept(Duration::from_secs(1)) && !guard.given_up);
+    }
+
+    #[test]
+    fn sleeps_asked_for_anew_are_a_new_chance() {
+        let mut guard = SleepGuard::default();
+        assert!(guard.may_sleep(true) && !guard.may_sleep(false));
+        for _ in 0..LONG_SLEEPS {
+            assert!(guard.may_sleep(true));
+            guard.slept(Duration::from_secs(1));
+        }
+        assert!(!guard.may_sleep(true) && !guard.may_sleep(true), "given up for as long as they are asked for");
+        assert!(!guard.may_sleep(false));
+        assert!(guard.may_sleep(true));
+        assert_eq!(guard, SleepGuard::default());
     }
 
     #[test]
