@@ -2199,7 +2199,7 @@ impl LegendApp {
             if state == RrState::FileMissing {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    if steel_button(ui, "dlss\\ Folder").clicked() {
+                    if steel_button(ui, o.folder).clicked() {
                         let folder = self.dlss_folder();
                         let _ = std::fs::create_dir_all(&folder);
                         open_with_shell(&folder.to_string_lossy());
