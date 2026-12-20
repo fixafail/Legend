@@ -22,16 +22,42 @@ use std::sync::OnceLock;
 /// Non-system `winmm.dll` proxy loaded beside `larp.exe` by [`load_winmm`].
 static WINMM_PROXY: OnceLock<PathBuf> = OnceLock::new();
 
+/// Windows found no file for the DLL or for one it needs.
+#[cfg(windows)]
+const ERROR_MOD_NOT_FOUND: u32 = 126;
+
+/// Loads a mod's DLL. What it needs is looked for in its own folder first: a mod brings its
+/// libraries along, and the plain search never looks there. A DLL that does not load so for want
+/// of a file gets the plain search, which looks in the current folder and on `PATH` too.
 #[cfg(windows)]
 fn load_library(path: &Path) -> Result<(), u32> {
+    load_with(path, load_flagged)
+}
+
+#[cfg(windows)]
+fn load_with(path: &Path, mut load: impl FnMut(&Path, u32) -> Result<(), u32>) -> Result<(), u32> {
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR};
+
+    // Windows takes the DLL's own folder only from a full path.
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    match load(&path, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) {
+        Err(ERROR_MOD_NOT_FOUND) => load(&path, 0),
+        done => done,
+    }
+}
+
+/// `LoadLibraryExW`; with no `flags` it is `LoadLibraryW`.
+#[cfg(windows)]
+fn load_flagged(path: &Path, flags: u32) -> Result<(), u32> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::GetLastError;
-    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+    use windows_sys::Win32::System::LibraryLoader::LoadLibraryExW;
 
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     // SAFETY: NUL-terminated UTF-16 path.
-    let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
+    let handle = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), flags) };
     if handle.is_null() {
+        // SAFETY: the calling thread's own error.
         Err(unsafe { GetLastError() })
     } else {
         Ok(())
@@ -284,7 +310,7 @@ const ASI_HOSTS: &[&str] = &["vicehook.dll"];
 enum ModEvent {
     /// larp loaded it.
     Loaded(PathBuf),
-    /// larp's `LoadLibraryW` failed with this Windows error.
+    /// larp's [`load_library`] failed with this Windows error.
     Failed(PathBuf, u32),
     /// An `.asi` beside a plugin host ([`ASI_HOSTS`]) that larp loaded: the
     /// host loads it. Loaded by larp as well, it would run twice (once from the
@@ -504,6 +530,129 @@ fn load_winmm(host_name: Option<&str>) {
 
 #[cfg(not(windows))]
 fn load_winmm(_host_name: Option<&str>) {}
+
+#[cfg(all(test, windows))]
+mod load_library_tests {
+    use super::{ERROR_MOD_NOT_FOUND, load_flagged, load_library, load_with};
+    use std::path::{Path, PathBuf};
+
+    /// A DLL of one section and no code that exports `it` and, if `needs` is given, imports `it`
+    /// from that DLL.
+    fn dll(needs: Option<&str>) -> Vec<u8> {
+        const SECTION: usize = 0x200;
+        let mut b = vec![0u8; SECTION + 0x200];
+        let mut put = |at: usize, bytes: &[u8]| b[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0, b"MZ");
+        put(0x3C, &0x40u32.to_le_bytes());
+        put(0x40, b"PE\0\0");
+        put(0x44, &0x8664u16.to_le_bytes()); // x64
+        put(0x46, &1u16.to_le_bytes()); // sections
+        put(0x54, &240u16.to_le_bytes()); // the optional header's size
+        put(0x56, &0x2022u16.to_le_bytes()); // executable, large addresses, a DLL
+        const OPTIONAL: usize = 0x58;
+        put(OPTIONAL, &0x20Bu16.to_le_bytes());
+        put(OPTIONAL + 24, &0x1_8000_0000u64.to_le_bytes()); // image base
+        put(OPTIONAL + 32, &0x1000u32.to_le_bytes()); // alignment in memory
+        put(OPTIONAL + 36, &0x200u32.to_le_bytes()); // and in the file
+        put(OPTIONAL + 40, &6u16.to_le_bytes()); // the system's version
+        put(OPTIONAL + 48, &6u16.to_le_bytes()); // the subsystem's
+        put(OPTIONAL + 56, &0x2000u32.to_le_bytes()); // the image's size
+        put(OPTIONAL + 60, &(SECTION as u32).to_le_bytes()); // the headers'
+        put(OPTIONAL + 68, &2u16.to_le_bytes()); // windows
+        put(OPTIONAL + 70, &0x160u16.to_le_bytes()); // any address, no execution of data
+        put(OPTIONAL + 108, &16u32.to_le_bytes()); // directories
+        const HEADER: usize = OPTIONAL + 240;
+        put(HEADER, b".rdata");
+        put(HEADER + 8, &0x200u32.to_le_bytes());
+        put(HEADER + 12, &0x1000u32.to_le_bytes());
+        put(HEADER + 16, &0x200u32.to_le_bytes());
+        put(HEADER + 20, &(SECTION as u32).to_le_bytes());
+        put(HEADER + 36, &0xC000_0040u32.to_le_bytes()); // data, read and written
+        // The section's parts: at 0 the exports, at 0x80 the imports, at 0x100 the names.
+        let mut words = |at: usize, words: &[u32]| {
+            for (i, w) in words.iter().enumerate() {
+                put(SECTION + at + i * 4, &w.to_le_bytes());
+            }
+        };
+        words(0, &[0, 0, 0, 0x1102, 1, 1, 1, 0x1028, 0x102C, 0x1030, 0x1102, 0x1102, 0]);
+        if needs.is_some() {
+            words(0x80, &[0x10C0, 0, 0, 0x1140, 0x10D0]);
+            words(0xC0, &[0x1100, 0, 0, 0, 0x1100]);
+        }
+        put(SECTION + 0x102, b"it\0"); // (after the hint of an import, two zeros)
+        put(OPTIONAL + 112, &0x1000u32.to_le_bytes()); // exports
+        put(OPTIONAL + 116, &0x80u32.to_le_bytes());
+        if let Some(name) = needs {
+            assert!(name.len() < 0x80);
+            put(SECTION + 0x140, name.as_bytes());
+            put(OPTIONAL + 120, &0x1080u32.to_le_bytes()); // imports
+            put(OPTIONAL + 124, &40u32.to_le_bytes());
+        }
+        b
+    }
+
+    /// A folder with a mod DLL that needs a DLL of its own; `with` whether that is beside it.
+    fn mod_folder(tag: &str, with: bool) -> (PathBuf, PathBuf) {
+        let id = format!("{tag}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(format!("larp-mod-{id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let library = format!("larp-library-{id}.dll");
+        let path = dir.join(format!("larp-mod-{id}.dll"));
+        std::fs::write(&path, dll(Some(&library))).unwrap();
+        if with {
+            std::fs::write(dir.join(library), dll(None)).unwrap();
+        }
+        (dir, path)
+    }
+
+    fn unload(path: &Path) {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: a terminated path; the module this test loaded, which has no code.
+        unsafe {
+            let module = GetModuleHandleW(wide.as_ptr());
+            assert!(!module.is_null(), "not loaded: {}", path.display());
+            FreeLibrary(module);
+        }
+    }
+
+    #[test]
+    fn a_mod_finds_the_library_beside_it() {
+        let (dir, path) = mod_folder("beside", true);
+        // What went wrong: the plain search does not look in the mod's folder.
+        assert_eq!(load_flagged(&path, 0), Err(ERROR_MOD_NOT_FOUND));
+        assert_eq!(load_library(&path), Ok(()));
+        unload(&path);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_library_that_is_nowhere_is_still_said() {
+        let (dir, path) = mod_folder("missing", false);
+        assert_eq!(load_library(&path), Err(ERROR_MOD_NOT_FOUND));
+        std::fs::remove_dir_all(&dir).unwrap();
+        // A path that is not a full one is made one: Windows refuses it with these flags (87).
+        assert_eq!(load_library(Path::new("larp-no-such-mod.dll")), Err(ERROR_MOD_NOT_FOUND));
+    }
+
+    #[test]
+    fn the_plain_search_comes_second_and_only_for_a_missing_file() {
+        for (first, searches) in [(Ok(()), 1), (Err(ERROR_MOD_NOT_FOUND), 2), (Err(193), 1), (Err(1114), 1)] {
+            let mut flags = Vec::new();
+            let done = load_with(Path::new("a.dll"), |path, f| {
+                assert!(path.is_absolute());
+                flags.push(f);
+                if flags.len() == 1 { first } else { Ok(()) }
+            });
+            assert_eq!(flags.len(), searches, "{first:?}");
+            assert_ne!(flags[0], 0);
+            assert!(flags[1..].iter().all(|&f| f == 0));
+            assert_eq!(done, if searches == 2 { Ok(()) } else { first });
+        }
+    }
+}
 
 #[cfg(test)]
 mod load_folders_tests {
