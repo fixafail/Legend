@@ -436,7 +436,7 @@ struct SleepGuard {
     long: u32,
     /// No sleeps any more, until the mode changes or they are asked for anew.
     given_up: bool,
-    /// Whether frames were generated when the sleeps were last asked for.
+    /// Whether frame generation was on when the sleeps were last asked for.
     generating: bool,
 }
 
@@ -472,8 +472,8 @@ fn sleep_guard() -> std::sync::MutexGuard<'static, SleepGuard> {
 /// pacer relies on `slReflexSleep`), and disabled in [`Mode::On`] otherwise,
 /// so the multi-stage console pipeline (Update -> Render/Subrender -> Submit/Copy)
 /// keeps the GPU fed while all PCL/Reflex markers stay active.
-fn sleep_enabled(generating: bool) -> bool {
-    sleep_enabled_for(wanted_now(), sleep_override(), generating)
+fn sleep_enabled() -> bool {
+    sleep_enabled_for(wanted_now(), sleep_override(), streamline_generates())
 }
 
 /// The title's update thread is about to run a game tick: the driver's
@@ -481,9 +481,9 @@ fn sleep_enabled(generating: bool) -> bool {
 pub fn tick_begin() {
     let Some(api) = api() else { return };
     let frame = number();
-    let generating = streamline_generates();
-    let asked = sleep_enabled(generating);
-    if sleep_guard().may_sleep(asked, generating) {
+    let asked = sleep_enabled();
+    // Whichever generator it is: the player turned it on or off.
+    if sleep_guard().may_sleep(asked, crate::dlssfg::is_asked()) {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let refused = if api.streamline {
