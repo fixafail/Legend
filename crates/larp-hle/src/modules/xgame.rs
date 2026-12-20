@@ -83,7 +83,10 @@ extern "system" fn launch_new_game(
     let command = relaunch_args(ours, current.as_os_str(), &exe, &args);
     super::lifecycle::end_title(
         "XLaunchNewGame",
-        Box::new(move || super::lifecycle::relaunch(command)),
+        // A relaunch that fails is said in the log, and the title just ends.
+        Box::new(move || {
+            let _ = super::lifecycle::relaunch(&command, &crate::settings::menu_variables());
+        }),
     );
     loop {
         std::thread::park();

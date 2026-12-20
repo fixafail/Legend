@@ -9,6 +9,8 @@
 use std::sync::Mutex;
 
 use crate::modules::gameinput::mouse;
+#[cfg(not(test))]
+use crate::modules::lifecycle;
 
 use super::State;
 use super::menu;
@@ -426,6 +428,12 @@ pub fn set_by_menu(var: &'static str) {
     SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).push(var);
 }
 
+/// The variables a new run must not inherit, so that it reads the menu's
+/// file again.
+pub(crate) fn menu_variables() -> Vec<&'static str> {
+    SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// A start option set to its value `to` and kept.
 pub(super) fn set(s: &mut State, i: usize, to: usize) {
     let o = &STARTS[i];
@@ -616,50 +624,54 @@ pub(super) fn toggle_performance_preset(s: &mut State) {
 
 // ---------------------------------------------------------------- restart
 
-/// Starts larp again with the same command line and ends this run. The
+/// Starts larp again with the same command line and ends this run as a
+/// closed window does: the title is suspended first, so it saves. The
 /// variables `larp run` set from the menu's file are left out, so the new
-/// run reads that file again. False if the new run could not be started.
+/// run reads that file again. False if the new run could not be started;
+/// this one then goes on.
+#[cfg(not(test))]
 pub(super) fn restart() -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(std::env::args_os().skip(1));
-    for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-        cmd.env_remove(var);
-    }
-    match cmd.spawn() {
-        Ok(_) => {
-            println!("settings       menu: restarting");
-            leave()
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    restart_with(
+        || lifecycle::relaunch(&args, &menu_variables()),
+        || lifecycle::end_title("menu: restarting", Box::new(|| {})),
+    )
+}
+
+#[cfg(test)]
+pub(super) fn restart() -> bool {
+    panic!("a test asked to end the process")
+}
+
+/// The new run is started first: it waits for this one to be gone, and a
+/// start that fails must not cost the player the game.
+fn restart_with(start: impl FnOnce() -> std::io::Result<()>, end: impl FnOnce()) -> bool {
+    match start() {
+        Ok(()) => {
+            say("menu: restarting");
+            end();
+            true
         }
         Err(e) => {
-            println!("settings       menu: restart not started ({e})");
+            say(&format!("menu: restart not started ({e})"));
             false
         }
     }
 }
 
-/// Ends this run from the menu: the pads are released, the pipeline records
-/// written and NVIDIA's parts shut down before the process goes.
-#[cfg(not(test))]
-fn leave() -> ! {
+/// A line in the log, written out now: ending the process does not flush it.
+fn say(line: &str) {
     use std::io::Write as _;
-    crate::modules::gameinput::shutdown();
-    larp_gpu::pipeline::save_pipeline_cache();
-    larp_gpu::shutdown_nvidia();
+    println!("settings       {line}");
     let _ = std::io::stdout().flush();
-    std::process::exit(0)
 }
 
-/// Ends the game at the player's word.
+/// Ends the game at the player's word, as a closed window does: suspended
+/// first, so it saves.
 #[cfg(not(test))]
 fn quit() {
-    println!("settings       menu: exit game");
-    leave()
-}
-
-#[cfg(test)]
-fn leave() -> ! {
-    panic!("a test asked to end the process")
+    say("menu: exit game");
+    lifecycle::end_title("menu: exit game", Box::new(|| {}));
 }
 
 #[cfg(test)]
@@ -775,6 +787,32 @@ mod tests {
         for value in ["pad", " mnk ", "0"] {
             assert!(env_chooses(Some(OsStr::new(value))), "{value:?}");
         }
+    }
+
+    /// A restart that cannot start the new run leaves this one alone; one
+    /// that can ends this one after it, once.
+    #[test]
+    fn a_restart_ends_this_run_only_after_the_new_one_was_started() {
+        let steps = std::cell::RefCell::new(Vec::new());
+        let failed = restart_with(
+            || {
+                steps.borrow_mut().push("start");
+                Err(std::io::Error::other("no such file"))
+            },
+            || steps.borrow_mut().push("end"),
+        );
+        assert!(!failed);
+        assert_eq!(*steps.borrow(), ["start"]);
+        steps.borrow_mut().clear();
+        let started = restart_with(
+            || {
+                steps.borrow_mut().push("start");
+                Ok(())
+            },
+            || steps.borrow_mut().push("end"),
+        );
+        assert!(started);
+        assert_eq!(*steps.borrow(), ["start", "end"]);
     }
 
     /// The heap's size reaches the log at the start (#2925), and nothing is

@@ -374,47 +374,155 @@ pub fn title_ending() -> bool {
     ENDING.load(Ordering::Acquire)
 }
 
+/// What is left to do once the title is suspended.
+type Then = Box<dyn FnOnce() + Send>;
+
+/// How long `then` and our own clean-up may take before the process is cut
+/// off. Longer than their own limits together (2 s for the pipeline records,
+/// about 2 s for the GPU to go idle), shorter than the 30 s a relaunched
+/// `larp` waits for this process ([`wait_for_previous`]).
+const FINISH_DEADLINE: Duration = Duration::from_secs(10);
+
+enum Stage {
+    /// The title's suspend routines run.
+    Suspending(Then),
+    /// Somebody took `then` and ends the process.
+    Finishing,
+    /// The process should be gone; only a test gets this far.
+    Over,
+}
+
+/// The end of the title. The suspend routines and the deadline may both get
+/// to the last part; the stage says who does it. Nothing runs while the
+/// stage is locked, so a `then` that hangs holds nobody up.
+struct Ending {
+    stage: Mutex<Stage>,
+    moved: Condvar,
+}
+
+impl Ending {
+    /// What is left to do, for the first who asks.
+    fn take(&self) -> Option<Then> {
+        let mut stage = self.stage.lock().unwrap_or_else(|e| e.into_inner());
+        match std::mem::replace(&mut *stage, Stage::Finishing) {
+            Stage::Suspending(then) => Some(then),
+            other => {
+                *stage = other;
+                None
+            }
+        }
+    }
+
+    /// Runs `then` and `end` if nobody else does; `end` does not return, but
+    /// in a test.
+    fn finish(&self, how: &str, end: &(dyn Fn() + Send + Sync)) {
+        let Some(then) = self.take() else { return };
+        tracing::info!("title: ending ({how})");
+        then();
+        end();
+        *self.stage.lock().unwrap_or_else(|e| e.into_inner()) = Stage::Over;
+        self.moved.notify_all();
+    }
+
+    /// Whether the process was ended within `limit`.
+    fn over_within(&self, limit: Duration) -> bool {
+        let stage = self.stage.lock().unwrap_or_else(|e| e.into_inner());
+        let (stage, _) = self
+            .moved
+            .wait_timeout_while(stage, limit, |s| !matches!(s, Stage::Over))
+            .unwrap_or_else(|e| e.into_inner());
+        matches!(*stage, Stage::Over)
+    }
+
+    /// Runs `suspend`, then `then` and `end`, each on a thread that nobody
+    /// waits for without a limit: after `suspend_for` the rest goes ahead
+    /// without the routines, and `finish_for` later `cut` is called if the
+    /// process is still there.
+    fn run(
+        then: Then,
+        suspend: impl FnOnce() + Send + 'static,
+        end: std::sync::Arc<dyn Fn() + Send + Sync>,
+        cut: impl FnOnce() + Send + 'static,
+        suspend_for: Duration,
+        finish_for: Duration,
+    ) {
+        let ending = std::sync::Arc::new(Self { stage: Mutex::new(Stage::Suspending(then)), moved: Condvar::new() });
+        {
+            let (ending, end) = (ending.clone(), end.clone());
+            // Not on the calling thread: titles hand the suspend to their window
+            // thread and wait for it inside the routine.
+            std::thread::spawn(move || {
+                larp_tracy::thread_name("larp: title suspend routines");
+                suspend();
+                ending.finish("suspended", &*end);
+            });
+        }
+        std::thread::spawn(move || {
+            if ending.over_within(suspend_for) {
+                return;
+            }
+            // On a thread of its own, so that this one is left to look at the time.
+            let late = ending.clone();
+            std::thread::spawn(move || late.finish("did not finish suspending in time", &*end));
+            if !ending.over_within(finish_for) {
+                cut();
+            }
+        });
+    }
+}
+
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
-pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
+pub(crate) fn end_title(why: &'static str, then: Then) {
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
     tracing::info!("title: constraining then suspending ({why})");
-    // Whoever comes first (the routines or the deadline) runs `then`; the
-    // other waits for it, so the process never ends halfway through.
-    let then = std::sync::Arc::new(Mutex::new(Some(then)));
-    let finish = move |how: &str| {
-        let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
-        tracing::info!("title: ending ({how})");
-        if let Some(then) = then.take() {
-            then();
-        }
-        end();
-    };
-    let late = finish.clone();
-    // Not on the calling thread: titles hand the suspend to their window
-    // thread and wait for it inside the routine.
-    std::thread::spawn(move || {
-        larp_tracy::thread_name("larp: title suspend routines");
-        super::placement::title_thread();
-        constrain_then_suspend(&CONSTRAINED, &ROUTINES);
-        finish("suspended");
-    });
-    std::thread::spawn(move || {
-        std::thread::sleep(SUSPEND_DEADLINE);
-        late("did not finish suspending in time");
-    });
+    Ending::run(
+        then,
+        || {
+            super::placement::title_thread();
+            constrain_then_suspend(&CONSTRAINED, &ROUTINES);
+        },
+        std::sync::Arc::new(end),
+        || {
+            tracing::warn!("title: the clean-up did not end in {} s; the process is cut off", FINISH_DEADLINE.as_secs());
+            terminate();
+        },
+        SUSPEND_DEADLINE,
+        FINISH_DEADLINE,
+    );
 }
 
 /// Set in the environment of a relaunched `larp`: an inherited handle
 /// of the process it replaces.
 const RELAUNCHED_FROM: &str = "LARP_RELAUNCHED_FROM";
 
-/// Starts `larp` again with `args` (after the title has suspended); the
-/// new process waits until this one has ended.
-pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
-    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+/// `exe` with `args`, without the environment variables `without`, told to
+/// wait for the process `from` (an inherited handle).
+fn relaunch_command(
+    exe: std::path::PathBuf,
+    args: &[std::ffi::OsString],
+    without: &[&str],
+    from: Option<usize>,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(exe);
+    command.args(args);
+    for name in without {
+        command.env_remove(name);
+    }
+    if let Some(handle) = from {
+        command.env(RELAUNCHED_FROM, handle.to_string());
+    }
+    command
+}
+
+/// Starts `larp` again with `args` and without the environment variables
+/// `without`; the new process waits until this one has ended
+/// ([`wait_for_previous`]), so it may be started before the title is
+/// suspended.
+pub(crate) fn relaunch(args: &[std::ffi::OsString], without: &[&str]) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
     let mut me: HANDLE = std::ptr::null_mut();
     // SAFETY: an inheritable duplicate of our own process handle.
     let duplicated = unsafe {
@@ -428,17 +536,21 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
             DUPLICATE_SAME_ACCESS,
         )
     } != 0;
-    let spawned = std::env::current_exe().and_then(|exe| {
-        let mut command = std::process::Command::new(exe);
-        command.args(&args);
-        if duplicated {
-            command.env(RELAUNCHED_FROM, (me as usize).to_string());
-        }
-        command.spawn()
-    });
+    let spawned = std::env::current_exe()
+        .and_then(|exe| relaunch_command(exe, args, without, duplicated.then_some(me as usize)).spawn());
+    if duplicated {
+        // SAFETY: our own duplicate; a child that started has its own by now.
+        unsafe { CloseHandle(me) };
+    }
     match spawned {
-        Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunch: started"),
-        Err(e) => tracing::warn!(%e, "relaunch: failed, the title just ends"),
+        Ok(child) => {
+            tracing::info!(pid = child.id(), ?args, "relaunch: started");
+            Ok(())
+        }
+        Err(e) => {
+            tracing::warn!(%e, "relaunch: failed");
+            Err(e)
+        }
     }
 }
 
@@ -470,6 +582,10 @@ fn end() {
     larp_gpu::pipeline::save_pipeline_cache();
     // Cleanly shut down NVIDIA NGX and Streamline before terminating the process.
     larp_gpu::shutdown_nvidia();
+    terminate();
+}
+
+fn terminate() {
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
@@ -489,6 +605,97 @@ pub(crate) fn module() -> HleModule {
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
         ],
+    }
+}
+
+#[cfg(test)]
+mod ending_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+
+    /// Long enough to never pass in a test that works.
+    const NEVER: Duration = Duration::from_secs(60);
+    const SOON: Duration = Duration::from_millis(30);
+
+    /// Runs an ending whose suspend routines and `then` last until told to go
+    /// on; what happens is sent to the receiver.
+    fn ending(suspend_for: Duration, finish_for: Duration) -> (Receiver<&'static str>, Sender<()>, Sender<()>) {
+        let (said, says) = channel();
+        let (suspended, suspend_waits) = channel::<()>();
+        let (done, then_waits) = channel::<()>();
+        let (then, end, cut) = (said.clone(), said.clone(), said);
+        Ending::run(
+            Box::new(move || {
+                let _ = then.send("then");
+                let _ = then_waits.recv();
+            }),
+            move || {
+                let _ = suspend_waits.recv();
+            },
+            Arc::new(move || {
+                let _ = end.send("end");
+            }),
+            move || {
+                let _ = cut.send("cut");
+            },
+            suspend_for,
+            finish_for,
+        );
+        (says, suspended, done)
+    }
+
+    #[test]
+    fn a_suspended_title_is_finished_once_and_not_cut_off() {
+        let (says, suspended, done) = ending(NEVER, NEVER);
+        assert!(says.recv_timeout(SOON).is_err(), "nothing before the routines are through");
+        suspended.send(()).unwrap();
+        assert_eq!(says.recv_timeout(NEVER), Ok("then"));
+        done.send(()).unwrap();
+        assert_eq!(says.recv_timeout(NEVER), Ok("end"));
+        // Every sender is gone: the deadline's thread left without a word.
+        assert_eq!(says.recv(), Err(std::sync::mpsc::RecvError));
+    }
+
+    #[test]
+    fn routines_that_hang_do_not_hold_up_the_end() {
+        let (says, suspended, done) = ending(SOON, NEVER);
+        assert_eq!(says.recv_timeout(NEVER), Ok("then"));
+        // The routines come back while `then` runs: it is not run again and the process does not
+        // end halfway through it.
+        suspended.send(()).unwrap();
+        assert!(says.recv_timeout(SOON).is_err());
+        done.send(()).unwrap();
+        assert_eq!(says.recv_timeout(NEVER), Ok("end"));
+        assert_eq!(says.recv(), Err(std::sync::mpsc::RecvError));
+    }
+
+    #[test]
+    fn a_then_that_hangs_is_cut_off() {
+        // Taken by the routines' thread, then by the deadline's.
+        for suspend_for in [Duration::from_millis(300), SOON] {
+            let (says, suspended, done) = ending(suspend_for, SOON);
+            if suspend_for != SOON {
+                suspended.send(()).unwrap();
+            }
+            assert_eq!(says.recv_timeout(NEVER), Ok("then"));
+            assert_eq!(says.recv_timeout(NEVER), Ok("cut"), "the limit holds while `then` hangs");
+            drop((suspended, done));
+        }
+    }
+
+    #[test]
+    fn a_relaunch_leaves_out_the_menus_variables_and_names_the_old_process() {
+        use std::ffi::{OsStr, OsString};
+        let args: Vec<OsString> = vec!["run".into(), "a b.exe".into()];
+        let command = relaunch_command("larp.exe".into(), &args, &["LARP_A", "LARP_B"], Some(77));
+        assert_eq!(command.get_args().collect::<Vec<_>>(), args);
+        let envs: HashMap<_, _> = command.get_envs().collect();
+        assert_eq!(envs.len(), 3);
+        assert_eq!(envs[OsStr::new("LARP_A")], None);
+        assert_eq!(envs[OsStr::new("LARP_B")], None);
+        assert_eq!(envs[OsStr::new(RELAUNCHED_FROM)], Some(OsStr::new("77")));
+        assert_eq!(relaunch_command("larp.exe".into(), &[], &[], None).get_envs().count(), 0);
     }
 }
 
