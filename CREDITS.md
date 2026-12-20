@@ -374,7 +374,8 @@ The five rules for `CS_TemporalResolve2_Water` (`9a33a94e28209a2f`) and the disp
 as whole console waves follows larpcity/larp #4059 (issue #2935). Taking away the title's limit on the camera's turn between
 two frames follows larp-more-better and VODKA (larpcity/larp PR #3362). All were taken in the form 808squigg/Fidelity 1.4.2
 (4d6b8d4) has them; all are GPL-3.0-or-later. Legend read the jump and the title's limit in Ghidra from the 1.0.2.1 image, and
-leaves `CS_RayPrePass_Opaque` (`fd8393c7f4e0e3da`) as it is: its translation keeps every branch the other two leave out.
+does not run `CS_RayPrePass_Opaque` (`fd8393c7f4e0e3da`) as whole console waves: its translation keeps every branch the other two
+leave out. (Its sample cycle does change, with that of `7168dd781ca7efb9`: see the raw reflections below.)
 
 ## DLSS Ray Reconstruction (`LARP_RR`)
 
