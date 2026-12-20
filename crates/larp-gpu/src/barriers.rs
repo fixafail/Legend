@@ -249,11 +249,23 @@ pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 
 /// The title layouts in which the title writes a texture (target,
 /// unordered access, depth write, copy and resolve destination, the direct
-/// queue's of these): a list whose entry takes a texture to one names it
-/// as written for the order between the host queues
-/// (`crate::host::HostList::stated`).
+/// and the compute queue's of these): a list whose entry takes a texture to
+/// one names it as written for the order between the host queues
+/// (`crate::host::HostList::stated`). The common layouts allow writes too,
+/// but do not say that one follows.
 fn written_layout(layout: u32) -> bool {
-    matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
+    matches!(
+        layout,
+        LAYOUT_RENDER_TARGET
+            | LAYOUT_UNORDERED_ACCESS
+            | LAYOUT_DEPTH_STENCIL_WRITE
+            | LAYOUT_COPY_DEST
+            | LAYOUT_RESOLVE_DEST
+            | LAYOUT_DIRECT_UNORDERED_ACCESS
+            | LAYOUT_DIRECT_COPY_DEST
+            | LAYOUT_COMPUTE_UNORDERED_ACCESS
+            | LAYOUT_COMPUTE_COPY_DEST
+    )
 }
 
 /// Exact narrow `(access, sync)` compatible with a concrete non-`UNDEFINED`
@@ -2565,6 +2577,25 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every layout whose own access is a write counts as written, and no other: the two tables
+    /// must not drift apart (the compute queue's two were missing).
+    #[test]
+    fn a_layout_is_written_exactly_if_its_access_writes() {
+        const WRITES: u32 = ACCESS_RENDER_TARGET
+            | ACCESS_UNORDERED_ACCESS
+            | ACCESS_DEPTH_STENCIL_WRITE
+            | ACCESS_COPY_DEST
+            | ACCESS_RESOLVE_DEST;
+        let written: Vec<u32> = (0..=LAYOUT_DISPLAYED).chain([LAYOUT_UNDEFINED]).filter(|&l| written_layout(l)).collect();
+        let writes: Vec<u32> = (0..=LAYOUT_DISPLAYED)
+            .chain([LAYOUT_UNDEFINED])
+            .filter(|&l| layout_default_access_sync(l).0 & WRITES != 0)
+            .collect();
+        assert_eq!(written, writes);
+        // (`D3D12_BARRIER_LAYOUT`'s numbers)
+        assert_eq!(written, [2, 3, 4, 8, 10, 20, 23, 26, 29]);
+    }
 
     #[test]
     fn sync_none_is_kept_only_for_undefined_layout() {
