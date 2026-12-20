@@ -323,7 +323,7 @@ fn record(list: &HostList, run: &Run, after: bool) -> Result<(), String> {
     // in (the caller's word), taken to a read layout and back; the guide
     // rests in REST in every list.
     unsafe {
-        crate::barriers::record_textures(&list.cmd(), &[read]);
+        crate::barriers::record_textures(list.cmd(), &[read]);
         list.cmd().ResourceBarrier(&[transition(&run.guide, REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
         list.cmd().SetDescriptorHeaps(&[Some(run.heap.heap.clone())]);
         list.cmd().SetComputeRootSignature(&pass.root);
@@ -332,7 +332,7 @@ fn record(list: &HostList, run: &Run, after: bool) -> Result<(), String> {
         list.cmd().SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: run.heap.gpu });
         list.cmd().Dispatch(run.size[0].div_ceil(GROUP), run.size[1].div_ceil(GROUP), 1);
         list.cmd().ResourceBarrier(&[transition(&run.guide, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST)]);
-        crate::barriers::record_textures(&list.cmd(), &[back]);
+        crate::barriers::record_textures(list.cmd(), &[back]);
     }
     Ok(())
 }

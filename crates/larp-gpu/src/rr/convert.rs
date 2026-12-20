@@ -833,7 +833,7 @@ pub(crate) fn record(
     let sample_now = opts.audit && {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = N.fetch_add(1, Relaxed);
-        n < 8 || n % 61 == 0
+        n < 8 || n.is_multiple_of(61)
     };
     let probe = probe::bind(device, views, settings.frame, sample_now);
     let specular_mv = specular_motion(
@@ -1720,7 +1720,7 @@ mod tests {
         // nothing moved along the view. (Against the texel it falls on, each
         // pixel's mirror moved 10 cm.)
         let history: Vec<[f32; 4]> =
-            (0..SIDE * SIDE).map(|i| texel(4.0, if (i % SIDE + i / SIDE) % 2 == 0 { 4.9 } else { 5.1 })).collect();
+            (0..SIDE * SIDE).map(|i| texel(4.0, if (i % SIDE + i / SIDE).is_multiple_of(2) { 4.9 } else { 5.1 })).collect();
         let aligned = Alignment {
             projection: Some([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]),
             tan_half: [1.0, 1.0],

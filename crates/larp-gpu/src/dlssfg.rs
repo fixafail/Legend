@@ -1256,7 +1256,7 @@ impl RrCamera {
         let axis = |i: usize| [0, 1, 2].map(|j| view.to_world[i][j] as f32);
         let tan_y = (f64::from(view.fov) / 2.0).tan();
         RrCamera {
-            eye: [0, 1, 2].map(|j| f64::from(view.to_world[3][j])),
+            eye: [0, 1, 2].map(|j| view.to_world[3][j]),
             world_to_view: single(&view.from_world),
             view_to_clip: single(&view.to_clip),
             right: axis(0),
