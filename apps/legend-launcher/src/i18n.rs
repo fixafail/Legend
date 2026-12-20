@@ -1187,6 +1187,8 @@ pub struct OptiStrings {
     /// Followed by `: ` and the names of the DLLs.
     pub conf_several: &'static str,
     pub conf_several_tip: &'static str,
+    /// OptiScaler is active as `version.dll`.
+    pub warn_version_dll: &'static str,
     pub conf_nr_runtime: &'static str,
     pub fix: &'static str,
     pub links_heading: &'static str,
@@ -1229,6 +1231,7 @@ const OPTI_EN: OptiStrings = OptiStrings {
     conf_misplaced: "OptiScaler files in a folder where they do not load",
     conf_several: "Several OptiScaler DLLs are active, only one may be",
     conf_several_tip: "Turn off parks them all, turn on brings one back.",
+    warn_version_dll: "OptiScaler as version.dll can crash the game at start (stack overflow). Turn it off, or use another of its file names. No name is guaranteed to work on every PC.",
     conf_nr_runtime: "Neural Rendering file has the wrong name or folder (must be nvngx_dlssnr.dll next to Legend-FAC.exe)",
     fix: "Fix",
     links_heading: "Recommended for your GPU",
@@ -1260,6 +1263,7 @@ const OPTI_DE: OptiStrings = OptiStrings {
     conf_misplaced: "OptiScaler-Dateien in einem Ordner, in dem sie nicht greifen",
     conf_several: "Mehrere OptiScaler-DLLs sind aktiv, erlaubt ist nur eine",
     conf_several_tip: "Ausschalten legt alle still, Einschalten holt eine zurück.",
+    warn_version_dll: "OptiScaler als version.dll kann das Spiel beim Start abstürzen lassen (Stack-Überlauf). Schalte es aus oder nutze einen anderen seiner Dateinamen. Kein Name läuft garantiert auf jedem PC.",
     conf_nr_runtime: "Neural-Rendering-Datei falsch benannt oder im falschen Ordner (muss nvngx_dlssnr.dll neben Legend-FAC.exe sein)",
     fix: "Beheben",
     links_heading: "Empfohlen für deine Grafikkarte",
@@ -1291,6 +1295,7 @@ const OPTI_ES: OptiStrings = OptiStrings {
     conf_misplaced: "Archivos de OptiScaler en una carpeta donde no se cargan",
     conf_several: "Hay varias DLL de OptiScaler activas y solo puede haber una",
     conf_several_tip: "Apagar las desactiva todas; encender recupera una.",
+    warn_version_dll: "OptiScaler como version.dll puede cerrar el juego al iniciar (desbordamiento de pila). Apágalo o usa otro de sus nombres de archivo. Ningún nombre garantiza que funcione en todos los PC.",
     conf_nr_runtime: "El archivo de Neural Rendering tiene nombre o carpeta incorrectos (debe ser nvngx_dlssnr.dll junto a Legend-FAC.exe)",
     fix: "Arreglar",
     links_heading: "Recomendado para tu GPU",
@@ -1322,6 +1327,7 @@ const OPTI_FR: OptiStrings = OptiStrings {
     conf_misplaced: "Fichiers OptiScaler dans un dossier où ils ne se chargent pas",
     conf_several: "Plusieurs DLL OptiScaler sont actives, une seule est permise",
     conf_several_tip: "Désactiver les met toutes de côté, activer en remet une.",
+    warn_version_dll: "OptiScaler sous le nom version.dll peut faire planter le jeu au démarrage (dépassement de pile). Désactivez-le ou utilisez un autre de ses noms de fichier. Aucun nom n'est garanti sur tous les PC.",
     conf_nr_runtime: "Le fichier Neural Rendering a un mauvais nom ou dossier (doit être nvngx_dlssnr.dll à côté de Legend-FAC.exe)",
     fix: "Corriger",
     links_heading: "Recommandé pour votre GPU",
@@ -1353,6 +1359,7 @@ const OPTI_PT: OptiStrings = OptiStrings {
     conf_misplaced: "Arquivos do OptiScaler numa pasta onde não carregam",
     conf_several: "Há várias DLLs do OptiScaler ativas e só pode haver uma",
     conf_several_tip: "Desligar desativa todas; ligar traz uma de volta.",
+    warn_version_dll: "O OptiScaler como version.dll pode fazer o jogo fechar ao iniciar (estouro de pilha). Desligue-o ou use outro dos nomes de arquivo dele. Nenhum nome funciona garantidamente em todos os PCs.",
     conf_nr_runtime: "Arquivo de Neural Rendering com nome ou pasta errados (deve ser nvngx_dlssnr.dll ao lado do Legend-FAC.exe)",
     fix: "Corrigir",
     links_heading: "Recomendado para sua GPU",
@@ -1384,6 +1391,7 @@ const OPTI_PL: OptiStrings = OptiStrings {
     conf_misplaced: "Pliki OptiScaler w folderze, w którym się nie ładują",
     conf_several: "Aktywnych jest kilka bibliotek OptiScaler, a może być tylko jedna",
     conf_several_tip: "Wyłączenie odkłada wszystkie, włączenie przywraca jedną.",
+    warn_version_dll: "OptiScaler jako version.dll może spowodować awarię gry przy starcie (przepełnienie stosu). Wyłącz go albo użyj innej z jego nazw pliku. Żadna nazwa nie gwarantuje działania na każdym komputerze.",
     conf_nr_runtime: "Plik Neural Rendering ma złą nazwę lub folder (musi być nvngx_dlssnr.dll obok Legend-FAC.exe)",
     fix: "Napraw",
     links_heading: "Polecane dla Twojej karty",
@@ -1541,11 +1549,12 @@ mod tests {
                 o.state_active, o.state_parked, o.state_absent, o.variant_nr, o.turn_off, o.turn_on,
                 o.folder, o.rescan, o.optifg_on, o.optifg_off, o.nr_label, o.nr_needs_fork,
                 o.nr_not_nvidia, o.nr_driver_old, o.nr_no_runtime, o.nr_next_start, o.conf_d3d12,
-                o.conf_misplaced, o.conf_several, o.conf_several_tip, o.conf_nr_runtime, o.fix, o.links_heading, o.third_party,
+                o.conf_misplaced, o.conf_several, o.conf_several_tip, o.warn_version_dll, o.conf_nr_runtime, o.fix, o.links_heading, o.third_party,
                 o.third_party_tip, o.install_hint,
             ] {
                 assert!(!s.is_empty(), "{lang:?}");
             }
+            assert!(o.warn_version_dll.contains("version.dll"), "{lang:?}");
         }
     }
 

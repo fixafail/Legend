@@ -2322,6 +2322,12 @@ impl LegendApp {
                 });
             }
 
+            if self.opti.risky_proxy_active() {
+                ui.add_space(2.0);
+                callout_banner(ui, LedStatus::Warn, o.warn_version_dll);
+                ui.add_space(2.0);
+            }
+
             // Conflicts with one-click fixes where a safe fix exists.
             if self.opti.foreign_d3d12core.is_some() {
                 ui.horizontal(|ui| {

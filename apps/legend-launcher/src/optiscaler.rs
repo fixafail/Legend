@@ -33,6 +33,10 @@ pub const PROXY_NAMES: &[&str] = &[
     "wininet.dll",
     "winhttp.dll",
 ];
+/// The name under which an active OptiScaler was seen to end Legend at its start with a stack
+/// overflow (20.12.2026; what calls what there is not known). That does not make the others safe
+/// on every PC.
+const RISKY_PROXY: &str = "version.dll";
 /// Suffix of a proxy DLL the launcher parked ("OptiScaler off").
 pub const PARKED_SUFFIX: &str = ".legend-off";
 pub const INI_NAME: &str = "OptiScaler.ini";
@@ -107,6 +111,12 @@ impl OptiScan {
             + usize::from(!self.misplaced.is_empty())
             + usize::from(self.nr_runtime_misplaced.is_some())
             + usize::from(self.several_active())
+            + usize::from(self.risky_proxy_active())
+    }
+
+    /// Whether OptiScaler is active as `version.dll` ([`RISKY_PROXY`]).
+    pub fn risky_proxy_active(&self) -> bool {
+        self.active_proxies.iter().any(|p| p == RISKY_PROXY)
     }
 
     pub fn several_active(&self) -> bool {
@@ -691,13 +701,13 @@ mod tests {
         assert_eq!(found(&scan(&root, None, None)), (OptiState::Absent, None, 0, 0));
 
         fake_proxy(&root.join("version.dll"));
-        assert_eq!(found(&scan(&root, None, None)), (OptiState::Active, name("version.dll"), 1, 0));
+        assert_eq!(found(&scan(&root, None, None)), (OptiState::Active, name("version.dll"), 1, 1));
 
         fake_proxy(&root.join("dxgi.dll"));
         fs::write(root.join("winmm.dll"), b"another mod").unwrap();
         let both = scan(&root, None, None);
         assert_eq!(both.active_proxies, ["dxgi.dll", "version.dll"]);
-        assert_eq!(found(&both), (OptiState::Active, name("dxgi.dll"), 2, 1));
+        assert_eq!(found(&both), (OptiState::Active, name("dxgi.dll"), 2, 2));
         assert!(both.several_active());
 
         turn_off(&root, &both, None).unwrap();
@@ -707,6 +717,24 @@ mod tests {
 
         set_enabled(&root, off.proxy.as_deref().unwrap(), true, None).unwrap();
         assert_eq!(found(&scan(&root, None, None)), (OptiState::Active, name("dxgi.dll"), 1, 0));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The warning about `version.dll` is for an OptiScaler that is active under that name: not for
+    /// a parked one, another name, or another mod's `version.dll`.
+    #[test]
+    fn only_an_active_optiscaler_named_version_dll_is_warned_of() {
+        let root = temp_root("version");
+        let risky = || scan(&root, None, None).risky_proxy_active();
+        fs::write(root.join("version.dll"), b"another mod").unwrap();
+        fake_proxy(&root.join("dxgi.dll"));
+        assert!(!risky());
+        fake_proxy(&root.join("version.dll"));
+        assert!(risky(), "also beside another active one");
+        turn_off(&root, &scan(&root, None, None), None).unwrap();
+        assert!(!risky() && root.join("version.dll.legend-off").is_file());
+        set_enabled(&root, "version.dll", true, None).unwrap();
+        assert!(risky());
         let _ = fs::remove_dir_all(&root);
     }
 
