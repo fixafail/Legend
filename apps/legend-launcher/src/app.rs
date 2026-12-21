@@ -217,7 +217,8 @@ pub struct LegendApp {
     probe_number: u64,
     probe_slot: ProbeSlot,
     /// The settings the newest check read the files with. Where they changed while it ran, the
-    /// files are read again when it is back.
+    /// files are read again when it is back; so too where they were read again meanwhile
+    /// ([`Self::refresh_probe`] takes this away), since what it read of them is older then.
     probe_made_for: Option<(LauncherConfig, String)>,
     /// What the last check found of the cards; none before the first is back, nor after one that
     /// ended without a result.
@@ -367,7 +368,8 @@ impl LegendApp {
         let (adapter, hw, opti) = match done {
             Ok(found) if made_for.as_ref() == Some(&current) => (Some(found.adapter), found.hw, found.opti),
             Ok(found) => {
-                // Read for other folders than there are now: the files are read again.
+                // Read for other folders than there are now, or before a newer look at them: the
+                // files are read again.
                 let hw = inspect_system(&found.adapter, &self.cfg, &self.gfx.pipeline_cache_dir);
                 let root = self.cfg.resolved_runtime_root();
                 let opti = scan_optiscaler(&root, self.game_dir().as_deref(), found.opti.nvidia_driver);
@@ -510,6 +512,8 @@ impl LegendApp {
         };
         self.nv_heap_pending |= self.hw.needs_nvidia_shader_heap_fix();
         self.hw = inspect_system(adapter, &self.cfg, &self.gfx.pipeline_cache_dir);
+        // A check on its way read the files before this: of what it finds only the cards count.
+        self.probe_made_for = None;
         self.settle_preset();
         self.nv_heap_pending = self.hw.heap_action(self.nv_heap_pending) != HeapAction::Ready;
         self.settings_audit = audit_settings_ini(&self.ini, &self.hw);
@@ -5396,7 +5400,9 @@ mod layout_tests {
             let _ = wait.recv();
             check()
         });
+        // As `new` leaves it until the first check is back: no card to read the files for.
         app.hw = HardwareProbe::default();
+        app.adapter = None;
         assert!(app.probe_pending() && !app.can_launch());
         app.handle_launch_click(&ctx);
         assert!(app.pending_launch.lock().unwrap().is_none());
@@ -5494,6 +5500,33 @@ mod layout_tests {
         deliver_probe(&slot, 2, Err("newer".to_owned()));
         deliver_probe(&slot, 1, Err("older".to_owned()));
         assert!(matches!(slot.lock().unwrap().as_ref(), Some((2, Err(why))) if why == "newer"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A rescan that read the files before a newer look at them leaves only what it found of the
+    /// cards: DLSS that a download brought while it ran stays found.
+    #[test]
+    fn an_older_rescan_does_not_undo_a_newer_look_at_the_files() {
+        let hw = nvidia_missing_dlls(16);
+        let (mut app, root) = app_in("stale_rescan", hw.clone());
+        let dlss = root.join("dlss");
+        std::fs::create_dir_all(&dlss).unwrap();
+        app.cfg.dlss_path = dlss.to_string_lossy().into_owned();
+        let ctx = egui::Context::default();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let check = finds(&hw);
+        app.start_probe_with(&ctx, move || {
+            let _ = wait.recv();
+            check()
+        });
+        std::fs::write(dlss.join("nvngx_dlss.dll"), b"MZ").unwrap();
+        // As the download's end does.
+        app.refresh_probe();
+        assert!(app.hw.dlss_present);
+        go.send(()).unwrap();
+        wait_for_probe(&mut app);
+        assert_eq!(app.probe, ProbeState::Ready);
+        assert!(app.hw.dlss_present, "the rescan's older look at the files counted");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
