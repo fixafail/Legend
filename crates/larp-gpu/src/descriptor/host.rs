@@ -957,7 +957,9 @@ impl HostHeap {
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(0);
-        stripes::set_mode(mode);
+        if crate::host::texture_timing() {
+            stripes::set_mode(mode);
+        }
         let stripes = Stripes::new(count as usize, mode);
         let h = HostHeap {
             heap,
@@ -1708,7 +1710,7 @@ impl HostHeap {
     /// then: the decision and the null are one step to every making.
     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
         use windows::core::Interface;
-        let _stripe = stripes::lock_counted(&self.made_locks[self.stripes.at(index)].0);
+        let _stripe = stripes::lock_made(&self.made_locks[self.stripes.at(index)].0, || ());
         let shows = self.kept.get(index as usize).is_some_and(|k| {
             k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| kept.as_raw() == texture.as_raw())
         });
@@ -1739,18 +1741,10 @@ impl HostHeap {
     /// (`super::event_record`).
     pub(crate) fn apart<R>(&self, index: u32, f: impl FnOnce() -> R) -> R {
         let lock = &self.made_locks[self.stripes.at(index)].0;
-        let _made = match lock.try_lock() {
-            Ok(made) => made,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                #[cfg(feature = "diagnostics")]
-                super::RECORDS[super::EVENT_WRITES_WAITED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let began = std::time::Instant::now();
-                let made = lock.lock().unwrap_or_else(|e| e.into_inner());
-                stripes::waited(began.elapsed().as_micros() as u64);
-                made
-            }
-        };
+        let _made = stripes::lock_made(lock, || {
+            #[cfg(feature = "diagnostics")]
+            super::RECORDS[super::EVENT_WRITES_WAITED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
         f()
     }
 
@@ -2250,23 +2244,14 @@ impl HostHeap {
             }
         }
         let stripe = &self.made_locks[self.stripes.at(index)].0;
-        #[cfg(not(feature = "diagnostics"))]
-        let _made_guard = stripes::lock_counted(stripe);
-        // For a draw, the wait is timed only when another thread holds
-        // the lock.
         #[cfg(feature = "diagnostics")]
-        let _made_guard = {
-            let free = if for_draw {
-                drawstat::add(drawstat::LOOKED, 1);
-                stripe.try_lock().ok()
-            } else {
-                None
-            };
-            free.unwrap_or_else(|| {
-                let _blocked = for_draw.then(|| drawstat::span(drawstat::LOCK_WAITS, drawstat::LOCK_T));
-                stripe.lock().unwrap_or_else(|e| e.into_inner())
-            })
-        };
+        if for_draw {
+            drawstat::add(drawstat::LOOKED, 1);
+        }
+        let _made_guard = stripes::lock_made(stripe, || {
+            #[cfg(feature = "diagnostics")]
+            return for_draw.then(|| drawstat::span(drawstat::LOCK_WAITS, drawstat::LOCK_T));
+        });
         let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
         let [tag, i, generation] = super::read_record::<3>(handle);
         // Generations start at 1, so a made slot's key is never 0.

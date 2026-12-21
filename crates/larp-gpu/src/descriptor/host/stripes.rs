@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
 /// Waits for a made lock another thread held, since the last window line,
-/// in every build: how many, their microseconds, the longest. Whether the
+/// when timing: how many, their microseconds, the longest. Whether the
 /// stripes contend at all decides whether more of them can help.
 static WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// The mapping mode the heaps were made with (`LARP_DESCRIPTOR_STRIPES`).
@@ -27,11 +27,21 @@ pub(super) fn waited(us: u64) {
 }
 
 /// Locks `lock`; when another thread holds it, the wait is timed and counted.
-pub(super) fn lock_counted(lock: &Mutex<()>) -> MutexGuard<'_, ()> {
+#[inline]
+pub(super) fn lock_made<T>(lock: &Mutex<()>, on_wait: impl FnOnce() -> T) -> MutexGuard<'_, ()> {
+    lock_with_timing(lock, crate::host::texture_timing(), on_wait)
+}
+
+#[inline]
+fn lock_with_timing<T>(lock: &Mutex<()>, timed: bool, on_wait: impl FnOnce() -> T) -> MutexGuard<'_, ()> {
+    if !timed {
+        return lock.lock().unwrap_or_else(|e| e.into_inner());
+    }
     match lock.try_lock() {
         Ok(guard) => guard,
         Err(TryLockError::Poisoned(e)) => e.into_inner(),
         Err(TryLockError::WouldBlock) => {
+            let _span = on_wait();
             let began = std::time::Instant::now();
             let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             waited(began.elapsed().as_micros() as u64);
@@ -113,19 +123,31 @@ mod tests {
         let other = std::sync::Arc::clone(&lock);
         let (tx, rx) = std::sync::mpsc::channel();
         let t = std::thread::spawn(move || {
-            tx.send(()).unwrap();
-            drop(lock_counted(&other));
+            drop(lock_with_timing(&other, true, || tx.send(()).unwrap()));
         });
         rx.recv().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(30));
         drop(held);
         t.join().unwrap();
-        let free = lock_counted(&lock);
+        let free = lock_with_timing(&lock, true, || panic!("already free"));
         drop(free);
         let (_, [n, us, longest]) = take_waits();
         assert!(n >= 1, "the blocked lock is counted");
         assert!(us >= 20_000 && longest >= 20_000, "{us} {longest}");
         assert_eq!(take_waits().1, [0, 0, 0], "taken and reset");
+    }
+
+    #[test]
+    fn untimed_made_lock_still_holds_the_slot_and_recovers_poison() {
+        let lock = Mutex::new(());
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = lock.lock().unwrap();
+            panic!("poison");
+        });
+        let guard = lock_with_timing(&lock, false, || panic!("unexpected timing"));
+        assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
+        drop(guard);
+        assert!(matches!(lock.try_lock(), Err(TryLockError::Poisoned(_))));
     }
 
     #[test]

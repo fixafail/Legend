@@ -528,16 +528,17 @@ fn let_go(ready: Vec<Ended>) {
     if ready.is_empty() {
         return;
     }
-    let views: u64 = ready.iter().map(Ended::weight).sum();
+    let views = crate::host::texture_timing().then(|| ready.iter().map(Ended::weight).sum::<u64>());
     if ready.len() >= REAPED_FROM {
-        LET_GO[4].fetch_add(1, Relaxed);
-        LET_GO[5].fetch_add(views, Relaxed);
+        if let Some(views) = views {
+            LET_GO[4].fetch_add(1, Relaxed);
+            LET_GO[5].fetch_add(views, Relaxed);
+        }
         crate::host::reap_now(0, ready);
-    } else {
+    } else if let Some(views) = views {
         let began = std::time::Instant::now();
         drop(ready);
-        let us = began.elapsed().as_micros() as u64;
-        note_let_go_here(views, us);
+        note_let_go_here(views, began.elapsed().as_micros() as u64);
     }
 }
 

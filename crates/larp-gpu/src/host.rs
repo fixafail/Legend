@@ -9638,19 +9638,19 @@ impl Host {
         mut defer_to: Option<&mut Vec<ID3D12CommandList>>,
     ) -> (bool, bool, Vec<crate::mips::LoadedHandle>) {
         let _zone = larp_tracy::zone!("texture_send");
-        let t_mips = std::time::Instant::now();
-        let cycles_begin = thread_cycles();
+        let timed = texture_timing();
+        let start = timed.then(|| (std::time::Instant::now(), thread_cycles()));
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         let (mut needs_sends_at, private_upload, deferred_loaded) =
             self.mips_send(number, flush_all_mips, defer_to.as_deref_mut());
-        let t_take = std::time::Instant::now();
+        let t_take = timed.then(std::time::Instant::now);
         let drained = crate::texevents::take();
-        let t_copies = std::time::Instant::now();
+        let t_copies = timed.then(std::time::Instant::now);
         if let Some(drained) = drained {
             needs_sends_at |= self.texture_drain(number, drained, defer_to);
         }
-        let t_flips = std::time::Instant::now();
+        let t_flips = timed.then(std::time::Instant::now);
         let due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();
@@ -9660,7 +9660,7 @@ impl Host {
             }
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
         }
-        let t_lingers = std::time::Instant::now();
+        let t_lingers = timed.then(std::time::Instant::now);
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
         for (handle, hosted) in crate::texevents::lingered(finished()) {
@@ -9677,20 +9677,24 @@ impl Host {
                 crate::texevents::nulled();
             }
         }
-        let t_end = std::time::Instant::now();
-        let cycles = thread_cycles().saturating_sub(cycles_begin);
-        let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_micros() as u64;
-        note_tex_split(
-            [
-                us(t_mips, t_end),
-                us(t_mips, t_take),
-                us(t_take, t_copies),
-                us(t_copies, t_flips),
-                us(t_flips, t_lingers),
-                us(t_lingers, t_end),
-            ],
-            cycles,
-        );
+        if let (Some((t_mips, cycles_begin)), Some(t_take), Some(t_copies), Some(t_flips), Some(t_lingers)) =
+            (start, t_take, t_copies, t_flips, t_lingers)
+        {
+            let t_end = std::time::Instant::now();
+            let cycles = thread_cycles().saturating_sub(cycles_begin);
+            let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_micros() as u64;
+            note_tex_split(
+                [
+                    us(t_mips, t_end),
+                    us(t_mips, t_take),
+                    us(t_take, t_copies),
+                    us(t_copies, t_flips),
+                    us(t_flips, t_lingers),
+                    us(t_lingers, t_end),
+                ],
+                cycles,
+            );
+        }
         (needs_sends_at, private_upload, deferred_loaded)
     }
 
@@ -17111,6 +17115,13 @@ const PREP_SUB_PEAKS: usize = 5;
 static PREP_SUB_PEAK_US: [std::sync::atomic::AtomicU64; PREP_SUB_PEAKS] =
     [const { std::sync::atomic::AtomicU64::new(0) }; PREP_SUB_PEAKS];
 
+/// Keep the extra send, descriptor and release measurements together.
+/// Ordinary builds still report the existing window peaks.
+#[inline]
+pub(crate) fn texture_timing() -> bool {
+    cfg!(feature = "diagnostics") || crate::cardzones::times()
+}
+
 /// [`Host::texture_send`] of the window's slowest one, by phase, in
 /// microseconds: all of it, the mip sends, the take of the events' textures
 /// (with its wait for the drain and the reads it did itself), the copies
@@ -17727,8 +17738,10 @@ impl Meter {
             crate::reflex::line();
             crate::cardzones::report();
             window_peaks_line(peaks_us, prep_sub_peaks_us, extra_peaks_us, catchup_pairs);
-            tracing::info!("{}", tex_split_text(take_tex_split(), crate::descriptor::host::stripe_waits()));
-            tracing::info!("{}", crate::descriptor::stage::let_go_text(crate::descriptor::stage::take_let_go()));
+            if texture_timing() {
+                tracing::info!("{}", tex_split_text(take_tex_split(), crate::descriptor::host::stripe_waits()));
+                tracing::info!("{}", crate::descriptor::stage::let_go_text(crate::descriptor::stage::take_let_go()));
+            }
             crate::direct::report();
             let (oversize, private, refits) = crate::rt::placement_totals();
             tracing::info!(
