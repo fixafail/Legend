@@ -569,6 +569,8 @@ fn summary() {
                 reflections_raw = raw::RAW.load(Relaxed),
                 reflections_filtered = raw::FILTERED.load(Relaxed),
                 reflections_without_rule = raw::UNREAD.load(Relaxed),
+                skin_guides_refused_all_held = skin::REFUSED.load(Relaxed),
+                skin_guides_grown = skin::GROWN.load(Relaxed),
                 "Ray Reconstruction: since the start"
             );
         }

@@ -53,6 +53,9 @@ const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16_FLOAT;
 /// The guides a run takes in turn: one is written while the upscalings of
 /// the frames before may still read others.
 const RING: usize = 4;
+/// The guides of the ring at most: it grows past [`RING`] only while every
+/// guide is still written or read.
+const MOST_GUIDES: usize = 2 * RING;
 /// A change of brightness no larger than this is none.
 const LEAST: f32 = 1e-6;
 /// A guide noted this many render frames before the upscaling's, or more,
@@ -221,14 +224,31 @@ fn heap(device: &ID3D12Device) -> Result<Arc<Heap>, String> {
     Ok(made)
 }
 
-/// The guides at one size, taken in turn.
+/// The guides at one size, taken in turn. Each has a token, held by the run
+/// that writes it and by every list that writes or reads it (as a [`Heap`]
+/// is): a guide whose token only the ring holds is idle. `next` is the guide
+/// taken last.
 struct Ring {
     size: [u32; 2],
-    guides: Vec<ID3D12Resource>,
+    guides: Vec<(ID3D12Resource, Arc<()>)>,
     next: usize,
 }
 
 static RING_GUIDES: Mutex<Option<Ring>> = Mutex::new(None);
+
+/// Runs that found every guide still written or read, the ring at its most:
+/// they make no guide rather than write one a list may still read. And the
+/// guides the ring grew by past [`RING`] for want of an idle one. Since the
+/// start (`super::summary`).
+pub(crate) static REFUSED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static GROWN: AtomicU64 = AtomicU64::new(0);
+
+/// The guide a run takes, of the ring's (`busy`: written or read by a run or
+/// a list): the first idle one after `last` (the one taken last), in turn,
+/// `last` itself the last tried; `None` if every one is busy.
+fn free_slot(busy: &[bool], last: usize) -> Option<usize> {
+    (1..=busy.len()).map(|i| (last + i) % busy.len()).find(|&i| !busy[i])
+}
 
 /// The render size the last upscaling asked a guide of ([`packed`]), 0 until
 /// there was one.
@@ -247,40 +267,70 @@ fn useful(asked: u64, size: [u32; 2]) -> bool {
     asked == 0 || asked == packed(size)
 }
 
-/// The next guide of the ring at `size` (made anew at another size; the old
-/// ones go once the lists that named them have run). Its note goes: it is
-/// a new run's now.
-fn next_guide(device: &ID3D12Device, size: [u32; 2]) -> Result<ID3D12Resource, String> {
-    let guide = {
-        let mut ring = lock(&RING_GUIDES);
-        if ring.as_ref().is_none_or(|r| r.size != size) {
-            *ring = None;
-            let desc = D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                Width: u64::from(size[0]),
-                Height: size[1],
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                Format: FORMAT,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                ..Default::default()
-            };
-            let guides = (0..RING)
-                .map(|_| super::convert::texture(device, &desc, REST, "the skin guide"))
-                .collect::<Result<Vec<_>, _>>()?;
-            tracing::info!(
-                size = format_args!("{}x{}", size[0], size[1]),
-                "Ray Reconstruction: skin guides made ({RING} R16F)"
-            );
-            *ring = Some(Ring { size, guides, next: 0 });
-        }
-        let ring = ring.as_mut().ok_or("no skin guides")?;
-        ring.next = (ring.next + 1) % RING;
-        ring.guides[ring.next].clone()
+/// The next idle guide of the ring at `size` ([`free_slot`]; made anew at
+/// another size, the old ones go once the lists that named them have run),
+/// with its token for the run to hold. Its note goes: it is a new run's now.
+/// `None` (counted, said once) where every guide is still written or read
+/// and the ring is at its most: a guide is never written while a list may
+/// still read it.
+fn next_guide(device: &ID3D12Device, size: [u32; 2]) -> Result<Option<(ID3D12Resource, Arc<()>)>, String> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(size[0]),
+        Height: size[1],
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: FORMAT,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
     };
-    lock(&FINISHED).retain(|f| f.guide != guide);
-    Ok(guide)
+    let made = || super::convert::texture(device, &desc, REST, "the skin guide").map(|g| (g, Arc::new(())));
+    let mut ring = lock(&RING_GUIDES);
+    if ring.as_ref().is_none_or(|r| r.size != size) {
+        *ring = None;
+        let guides = (0..RING).map(|_| made()).collect::<Result<Vec<_>, _>>()?;
+        tracing::info!(
+            size = format_args!("{}x{}", size[0], size[1]),
+            "Ray Reconstruction: skin guides made ({RING} R16F)"
+        );
+        *ring = Some(Ring { size, guides, next: 0 });
+    }
+    let ring = ring.as_mut().ok_or("no skin guides")?;
+    // The notes are locked over the choice: an upscaling cannot take a guide
+    // ([`take`]) between the look at its token and its note's going.
+    let mut finished = lock(&FINISHED);
+    let busy: Vec<bool> = ring.guides.iter().map(|(_, token)| Arc::strong_count(token) > 1).collect();
+    let slot = match free_slot(&busy, ring.next) {
+        Some(slot) => slot,
+        None if ring.guides.len() < MOST_GUIDES => {
+            ring.guides.push(made()?);
+            GROWN.fetch_add(1, Relaxed);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if first(&SAID) {
+                tracing::info!(
+                    "Ray Reconstruction: every skin guide was still written or read; the ring grows, to \
+                     {MOST_GUIDES} at most (said once)"
+                );
+            }
+            ring.guides.len() - 1
+        }
+        None => {
+            REFUSED.fetch_add(1, Relaxed);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if first(&SAID) {
+                tracing::info!(
+                    "Ray Reconstruction: all {MOST_GUIDES} skin guides were still written or read; a run made \
+                     none rather than write one a list may read (said once, counted)"
+                );
+            }
+            return Ok(None);
+        }
+    };
+    ring.next = slot;
+    let (guide, token) = ring.guides[slot].clone();
+    finished.retain(|f| f.guide != guide);
+    Ok(Some((guide, token)))
 }
 
 /// The format a shader reads the title's colour in, by its host texture's.
@@ -309,6 +359,9 @@ pub(crate) struct Run {
     pub(crate) target: usize,
     colour: Arc<HostTexture>,
     guide: ID3D12Resource,
+    /// The guide's token in the ring ([`Ring`]): held by the run and by the
+    /// lists its passes are in.
+    token: Arc<()>,
     heap: Arc<Heap>,
     size: [u32; 2],
     frame: u64,
@@ -332,7 +385,7 @@ fn record(list: &HostList, run: &Run, after: bool) -> Result<(), String> {
     list.keep(&run.guide);
     list.keep(&pass.root);
     list.keep(&pass.pipeline);
-    list.hold(Box::new((run.heap.clone(), run.colour.clone())));
+    list.hold(Box::new((run.heap.clone(), run.colour.clone(), run.token.clone())));
     crate::cardzones::own(list, CARD_SKIN);
     // SAFETY: an open list; our heap, root signature, pipeline and guide,
     // and the title's colour, alive through the list's run (held and kept
@@ -376,7 +429,9 @@ pub(crate) fn before(list: &HostList, target: usize) -> Option<Run> {
         if !useful(ASKED.load(Relaxed), size) {
             return Ok(None);
         }
-        let guide = next_guide(device, size)?;
+        let Some((guide, token)) = next_guide(device, size)? else {
+            return Ok(None);
+        };
         let heap = heap(device)?;
         // SAFETY: views of live textures into a heap no list holds.
         unsafe {
@@ -403,7 +458,7 @@ pub(crate) fn before(list: &HostList, target: usize) -> Option<Run> {
             );
         }
         RUNS.fetch_add(1, Relaxed);
-        let run = Run { target, colour, guide, heap, size, frame: super::frame(), generation: super::generation() };
+        let run = Run { target, colour, guide, token, heap, size, frame: super::frame(), generation: super::generation() };
         record(list, &run, false)?;
         Ok::<_, String>(Some(run))
     })();
@@ -442,7 +497,7 @@ pub(crate) fn after(list: &HostList, run: Run) -> bool {
         if finished.len() >= RING {
             finished.remove(0);
         }
-        finished.push(Finished { at, guide: run.guide.clone() });
+        finished.push(Finished { at, guide: run.guide.clone(), token: Arc::downgrade(&run.token) });
     }
     static SAID: AtomicBool = AtomicBool::new(false);
     if first(&SAID) {
@@ -467,6 +522,9 @@ struct Note {
 struct Finished {
     at: Note,
     guide: ID3D12Resource,
+    /// Its token in the ring, not held: a finished guide no list reads is
+    /// idle. The upscaling that takes it holds it ([`take`]).
+    token: std::sync::Weak<()>,
 }
 
 /// The finished guides, the newest last; one a guide, [`RING`] at most.
@@ -491,12 +549,18 @@ fn pick(notes: &[Note], render: [u32; 2], frame: u64, generation: u64) -> Option
 /// reads it in.
 pub(crate) fn take(list: &HostList, render: [u32; 2], frame: u64, generation: u64) -> Option<ID3D12Resource> {
     ASKED.store(packed(render), Relaxed);
-    let guide = {
+    let (guide, token) = {
         let finished = lock(&FINISHED);
         let notes: Vec<Note> = finished.iter().map(|f| f.at).collect();
-        finished[pick(&notes, render, frame, generation)?].guide.clone()
+        let taken = &finished[pick(&notes, render, frame, generation)?];
+        (taken.guide.clone(), taken.token.upgrade())
     };
     list.keep(&guide);
+    // (the ring gives the guide to no run before this list has run, [`next_guide`];
+    // none where its ring was made anew since, and no run takes it then)
+    if let Some(token) = token {
+        list.hold(Box::new(token));
+    }
     static SAID: AtomicBool = AtomicBool::new(false);
     if first(&SAID) {
         tracing::info!("Ray Reconstruction: the skin guide is given (said once)");
@@ -551,6 +615,41 @@ mod tests {
         assert_eq!(pick(&notes, render, 3 + FRESH, 1), None);
         assert_eq!(pick(&notes, render, 2, 1), None);
         assert_eq!(pick(&notes, render, 3, 2), None);
+    }
+
+    #[test]
+    fn a_run_takes_the_next_idle_guide_and_never_a_busy_one() {
+        // All idle: the one after the one taken last, in turn.
+        assert_eq!(free_slot(&[false; 4], 0), Some(1));
+        assert_eq!(free_slot(&[false; 4], 3), Some(0));
+        // The next one still written or read is passed over.
+        assert_eq!(free_slot(&[false, true, false, false], 0), Some(2));
+        assert_eq!(free_slot(&[false, true, true, true], 1), Some(0));
+        // The one taken last is tried last, and taken if it alone is idle.
+        assert_eq!(free_slot(&[true, false, true, true], 1), Some(1));
+        // Every one busy (or none there): none, nothing overwritten.
+        assert_eq!(free_slot(&[true; 4], 2), None);
+        assert_eq!(free_slot(&[], 0), None);
+    }
+
+    #[test]
+    fn a_guide_is_busy_while_a_run_or_list_holds_its_token() {
+        let ring_token = Arc::new(());
+        let idle = |t: &Arc<()>| Arc::strong_count(t) == 1;
+        assert!(idle(&ring_token));
+        // The run, and the list its passes are in.
+        let run = ring_token.clone();
+        let list = run.clone();
+        drop(run);
+        assert!(!idle(&ring_token));
+        // A finished note does not hold it; the upscaling that takes it does.
+        let note = Arc::downgrade(&ring_token);
+        drop(list);
+        assert!(idle(&ring_token));
+        let upscaling = note.upgrade().expect("the ring holds it");
+        assert!(!idle(&ring_token));
+        drop(upscaling);
+        assert!(idle(&ring_token));
     }
 
     #[test]
