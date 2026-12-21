@@ -1205,6 +1205,21 @@ fn reuse_built_vec<T>(v: &mut Vec<T>) {
 }
 
 impl Built {
+    #[inline]
+    fn stands(&self, (part, list, live, heap): (u64, u64, u64, usize), writes: u64) -> bool {
+        self.made && self.part == part && self.list == list && self.live == live
+            && self.heap == heap && self.writes == writes
+    }
+
+    /// The no-work subset of State::stand. A changed count can invalidate
+    /// words or make work due again. Leave selected slots and any unfinished
+    /// walk to the full path, even if it ends up finding nothing to do.
+    #[inline]
+    fn ready_for(&self, now: Counts, reads: Reads<'_>) -> bool {
+        self.counts == now && self.found.is_empty() && (self.owed == 0
+            || (reads.picks.is_empty() && self.owing.iter().zip(reads.bits).all(|(a, b)| a & b == 0)))
+    }
+
     /// Empties the built list and drops oversized per-vector capacities so
     /// idle command lists do not retain megabytes of descriptor-table scratch.
     fn reuse(&mut self) {
@@ -6366,11 +6381,32 @@ impl State {
                 &selected[..]
             };
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
+            // Check the list in place before lending its slot to the walk.
+            // Sample persistent writes once, after finding the slot as before.
             let lent = self.lent.take().unwrap_or_default();
-            let mut built = std::mem::replace(self.built_mut(compute, at), lent);
-            let stood = self.stand(list, host, heap, heap_key, heap_view_range, staged_here, (table, first, described), now, reads, &mut built);
-            self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
-            stood?;
+            let identity = (self.part, list.id(), self.live.serial(), heap_key);
+            let resident = self.built_mut(compute, at);
+            let writes = match described {
+                Described::Persistent(i) => crate::tablefill::writes(i),
+                _ => 0,
+            };
+            let stands = resident.stands(identity, writes);
+            if stands && resident.ready_for(now, reads) {
+                use crate::tablefill::{self, N};
+                tablefill::add(N::Found, 1);
+                if resident.owed == 0 {
+                    tablefill::add(N::Skipped, 1);
+                }
+                self.lent = Some(lent);
+            } else {
+                let mut built = std::mem::replace(resident, lent);
+                let stood = self.stand(
+                    list, host, heap, heap_key, heap_view_range, staged_here,
+                    (table, first, described), (writes, stands), now, reads, &mut built,
+                );
+                self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
+                stood?;
+            }
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
@@ -6673,21 +6709,12 @@ impl State {
         heap_view_range: Option<(u64, u64)>,
         staged_here: bool,
         (table, first, described): (u64, u32, Described),
+        (writes, stands): (u64, bool),
         now: Counts,
         reads: Reads<'_>,
         built: &mut Built,
     ) -> Option<()> {
         use crate::tablefill::{self, N};
-        let writes = match described {
-            Described::Persistent(i) => tablefill::writes(i),
-            _ => 0,
-        };
-        let stands = built.made
-            && built.part == self.part
-            && built.list == list.id()
-            && built.live == self.live.serial()
-            && built.heap == heap_key
-            && built.writes == writes;
         // The entries with a record: those in the heap ([`entries_in`]).
         let in_heap = entries_in(heap, table);
         let title = |k: u32| (k < in_heap).then_some(first + k);
@@ -9357,6 +9384,57 @@ mod fixed_state_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standing_list_checks_every_identity_and_invalidation_counter() {
+        use super::{Built, Counts, Reads};
+        let mut b = Built {
+            made: true, part: 1, list: 2, live: 3, heap: 4, writes: 5, ..Built::default()
+        };
+        assert!(b.stands((1, 2, 3, 4), 5));
+        assert!(!b.stands((0, 2, 3, 4), 5));
+        assert!(!b.stands((1, 0, 3, 4), 5));
+        assert!(!b.stands((1, 2, 0, 4), 5));
+        assert!(!b.stands((1, 2, 3, 0), 5));
+        assert!(!b.stands((1, 2, 3, 4), 6));
+        b.made = false;
+        assert!(!b.stands((1, 2, 3, 4), 5));
+        let reads = Reads { named: &[], bits: &[], picks: &[] };
+        for changed in [
+            Counts { moved: 1, ..Counts::default() },
+            Counts { buffers: 1, ..Counts::default() },
+            Counts { textures: 1, ..Counts::default() },
+            Counts { objects: 1, ..Counts::default() },
+        ] {
+            assert!(!b.ready_for(changed, reads));
+        }
+        b.found.push(0);
+        assert!(!b.ready_for(Counts::default(), reads));
+    }
+
+    #[test]
+    fn standing_list_in_place_has_no_named_or_selected_work() {
+        use super::{Built, Counts, Reads};
+        let now = Counts::default();
+        for owed in 0u64..16 {
+            let b = Built {
+                owed: owed.count_ones(), owing: vec![(owed & 3) << 62, owed >> 2],
+                ..Built::default()
+            };
+            for mask in 0u64..16 {
+                let bits = [(mask & 3) << 62, mask >> 2];
+                for len in 0..=2 {
+                    let reads = Reads { named: &[], bits: &bits[..len], picks: &[] };
+                    let needs_walk = (62..66).any(|k| {
+                        b.owes(k) && reads.bits.get(k as usize / 64).is_some_and(|v| v & (1 << (k % 64)) != 0)
+                    });
+                    assert_eq!(b.ready_for(now, reads), !needs_walk);
+                    let selected = Reads { picks: &[62, 64], ..reads };
+                    assert_eq!(b.ready_for(now, selected), owed == 0);
+                }
+            }
+        }
+    }
 
     #[test]
     fn single_batches_16_slots_falls_back_to_1_and_recycles_capacity_across_heap_switch_and_clear() {
