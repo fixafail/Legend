@@ -196,21 +196,6 @@ impl Staging {
         Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
     }
 
-    pub(crate) fn unused_tail(&self, arena: Option<usize>, offset: u64, len: u64) {
-        use crate::r2probe::STAGING;
-        STAGING.add(0, 1);
-        let Some(i) = arena else {
-            STAGING.add(1, len);
-            return;
-        };
-        let piece = len.max(1).next_multiple_of(16);
-        STAGING.add(2, piece);
-        if self.current == Some(i) && self.arenas[i].as_ref().is_some_and(|a| a.used == offset + piece) {
-            STAGING.add(3, 1);
-            STAGING.add(4, piece);
-        }
-    }
-
     /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
     /// submission `number`: the arena is used again once that one has
     /// finished. Nothing for a buffer of its own.

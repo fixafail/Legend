@@ -1600,36 +1600,11 @@ struct TlsScratch {
     buf: Vec<u8>,
 }
 
-// Timings include scheduler time and any allocation on growth. Count
-// successful plain-file copies only, separately from scratch demand.
-static R2_IO: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
-
-fn r2_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_CARD_TIMES"))
-}
-
-pub(crate) fn inventory() {
-    if r2_on() {
-        let counts = R2_IO.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
-        tracing::info!("R2 inventory plain_scratch={counts:?}");
-    }
-}
-
 impl TlsScratch {
     fn take(cell: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>, len: usize) -> Self {
         let mut buf = cell.with(|c| std::mem::take(&mut *c.borrow_mut()));
-        let start = r2_on().then(std::time::Instant::now);
-        let reused = buf.capacity() >= len;
         buf.clear();
         buf.resize(len, 0);
-        if let Some(start) = start {
-            let ns = start.elapsed().as_nanos() as u64;
-            let i = if reused { 4 } else { 7 };
-            for (counter, value) in R2_IO[i..].iter().zip([1, len as u64, ns]) {
-                counter.fetch_add(value, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
         Self { cell, buf }
     }
 }
@@ -1730,14 +1705,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         } else { None };
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
-                if let Some(data) = &bytes {
-                    out.copy_from_slice(data);
-                    if r2_on() {
-                        let i = if matches!(into, Some(Destination::Buffer(_))) { 0 } else { 2 };
-                        R2_IO[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        R2_IO[i + 1].fetch_add(size as u64, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
+                if let Some(data) = &bytes { out.copy_from_slice(data); }
                 else { read_into(request, out)?; }
                 Ok(size)
             })

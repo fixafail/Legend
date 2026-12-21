@@ -745,7 +745,6 @@ impl CopyRef<'_> {
 
 mod cardwait;
 mod copy_stream;
-pub(crate) mod tex_sample;
 
 /// One upload's surviving destination bytes, `[from, to)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9639,30 +9638,20 @@ impl Host {
         mut defer_to: Option<&mut Vec<ID3D12CommandList>>,
     ) -> (bool, bool, Vec<crate::mips::LoadedHandle>) {
         let _zone = larp_tracy::zone!("texture_send");
-        use tex_sample::Point;
         let timed = texture_timing();
-        let mut work = timed.then(tex_sample::Work::default);
-        let start = timed.then(|| (Point::now(), thread_cycles()));
+        let start = timed.then(|| (std::time::Instant::now(), thread_cycles()));
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         let (mut needs_sends_at, private_upload, deferred_loaded) =
-            self.mips_send(number, flush_all_mips, defer_to.as_deref_mut(), work.as_mut());
-        let t_take = timed.then(Point::now);
+            self.mips_send(number, flush_all_mips, defer_to.as_deref_mut());
+        let t_take = timed.then(std::time::Instant::now);
         let drained = crate::texevents::take();
-        let t_copies = timed.then(Point::now);
+        let t_copies = timed.then(std::time::Instant::now);
         if let Some(drained) = drained {
-            if let Some(w) = &mut work {
-                w.uploads = drained.uploads.len();
-                w.mirrors = drained.mirrors.len();
-                w.unbind = drained.unbind.len();
-            }
             needs_sends_at |= self.texture_drain(number, drained, defer_to);
         }
-        let t_flips = timed.then(Point::now);
+        let t_flips = timed.then(std::time::Instant::now);
         let due = crate::texevents::due();
-        if let Some(w) = &mut work {
-            w.flips = due.len();
-        }
         if !due.is_empty() {
             let began = std::time::Instant::now();
             for handle in due {
@@ -9671,14 +9660,10 @@ impl Host {
             }
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
         }
-        let t_lingers = timed.then(Point::now);
+        let t_lingers = timed.then(std::time::Instant::now);
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
-        let lingering = crate::texevents::lingered(finished());
-        if let Some(w) = &mut work {
-            w.lingers = lingering.len();
-        }
-        for (handle, hosted) in lingering {
+        for (handle, hosted) in crate::texevents::lingered(finished()) {
             // (A slot shows only a texture that was made.)
             if let Some(texture) = hosted.made()
                 && crate::descriptor::unmake_shown(handle, texture)
@@ -9692,12 +9677,23 @@ impl Host {
                 crate::texevents::nulled();
             }
         }
-        if let (Some(w), Some((t_mips, cycles_begin)), Some(take), Some(copies), Some(flips), Some(lingers)) =
-            (work, start, t_take, t_copies, t_flips, t_lingers)
+        if let (Some((t_mips, cycles_begin)), Some(t_take), Some(t_copies), Some(t_flips), Some(t_lingers)) =
+            (start, t_take, t_copies, t_flips, t_lingers)
         {
-            let end = Point::now();
+            let t_end = std::time::Instant::now();
             let cycles = thread_cycles().saturating_sub(cycles_begin);
-            w.finish(number, [t_mips, take, copies, flips, lingers, end], cycles);
+            let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_micros() as u64;
+            note_tex_split(
+                [
+                    us(t_mips, t_end),
+                    us(t_mips, t_take),
+                    us(t_take, t_copies),
+                    us(t_copies, t_flips),
+                    us(t_flips, t_lingers),
+                    us(t_lingers, t_end),
+                ],
+                cycles,
+            );
         }
         (needs_sends_at, private_upload, deferred_loaded)
     }
@@ -9844,17 +9840,12 @@ impl Host {
         number: u64,
         flush_all: bool,
         defer_to: Option<&mut Vec<ID3D12CommandList>>,
-        mut work: Option<&mut tex_sample::Work>,
     ) -> (bool, bool, Vec<crate::mips::LoadedHandle>) {
         use crate::mips::Op;
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
-        let bytes = work.as_deref_mut().map(|w| &mut w.mip_bytes);
-        let ops = if flush_all { crate::mips::take_all(bytes) } else { crate::mips::take(bytes) };
-        if let Some(w) = work.as_deref_mut() {
-            w.mip_ops = ops.len();
-        }
+        let ops = if flush_all { crate::mips::take_all() } else { crate::mips::take() };
         if ops.is_empty() {
             return (false, false, Vec::new());
         }
@@ -10163,9 +10154,6 @@ impl Host {
         drop(seen);
         drop(ops);
         let slots = crate::texevents::slots_showing_batch(&handles);
-        if let Some(w) = work {
-            w.slots = slots.len();
-        }
         crate::mips::remade(slots.len() as u64);
         for slot in slots {
             crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);

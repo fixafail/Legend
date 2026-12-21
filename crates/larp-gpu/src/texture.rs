@@ -73,15 +73,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     };
     let Some(host) = host() else { return false };
     let through = {
-        use crate::r2probe::THROUGH as COST;
-        let observe = crate::cardzones::times();
-        let start = observe.then(std::time::Instant::now);
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(start) = start {
-            let ns = start.elapsed().as_nanos() as u64;
-            COST.add(0, 1);
-            COST.add(1, ns);
-        }
         let map = map.get_or_insert_with(HashMap::new);
         match map.get(&(placed as usize)) {
             Some(through) => {
@@ -89,9 +81,6 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 through.clone()
             }
             None => {
-                if observe {
-                    COST.add(2, 1);
-                }
                 // SAFETY: live textures.
                 let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
                 // Levels times layers (a volume's slices are one part).
@@ -110,7 +99,6 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 let mut rows = [(); 2]
                     .map(|()| vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); parts as usize]);
                 let mut bytes = [0u64; 2];
-                let start = observe.then(std::time::Instant::now);
                 // SAFETY: plain queries; the out pointers are ours and
                 // hold `parts` layouts each.
                 unsafe {
@@ -135,9 +123,6 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         Some(&mut bytes[1]),
                     );
                 }
-                if let Some(start) = start {
-                    COST.add(3, start.elapsed().as_nanos() as u64);
-                }
                 let alike = rows[0].iter().zip(&rows[1]).all(|(a, b)| {
                     let (fa, fb) = (a.Footprint, b.Footprint);
                     a.Offset == b.Offset
@@ -147,12 +132,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
                     return false;
                 }
-                let start = observe.then(std::time::Instant::now);
-                let buffer = host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0]);
-                if let Some(start) = start {
-                    COST.add(4, start.elapsed().as_nanos() as u64);
-                }
-                let Some(buffer) = buffer else {
+                let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0]) else {
                     return false;
                 };
                 crate::host::name(&buffer, || {
@@ -177,9 +157,6 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     parts: of_written.into_iter().zip(of_read).collect(),
                     used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
                 });
-                if observe {
-                    COST.add(5, 1);
-                }
                 map.insert(placed as usize, through.clone());
                 through
             }

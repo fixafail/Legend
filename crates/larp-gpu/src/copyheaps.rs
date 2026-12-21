@@ -168,26 +168,11 @@ pub(crate) fn fresh_upload(size: u64) -> Option<ID3D12Resource> {
         if !host.is_discrete_nvidia() || crate::host::on_wine() || crate::cardmem::pack_copies() {
             return None;
         }
-        use crate::r2probe::PAGES;
-        let observe = crate::cardzones::times();
-        if observe {
-            PAGES.add(0, 1);
-        }
         fresh_pages(move || {
-            if observe {
-                PAGES.add(1, 1);
-            }
             if crate::cardmem::last_figures().is_some_and(|f| f.used.saturating_add(FRESH_PAGES as u64 * STEP) > f.budget) {
-                if observe {
-                    PAGES.add(3, 1);
-                }
                 return None;
             }
-            let page = host.uav_buffer(Pool::Copies, STEP);
-            if observe {
-                PAGES.add(if page.is_some() { 2 } else { 4 }, 1);
-            }
-            page
+            host.uav_buffer(Pool::Copies, STEP)
         })
     });
     pages.as_ref()?.try_lock().ok()?.try_recv().ok()

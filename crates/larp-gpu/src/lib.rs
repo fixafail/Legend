@@ -101,7 +101,6 @@ pub mod fence;
 pub mod frame;
 mod finals;
 pub mod cardzones;
-pub mod r2probe;
 mod fillclose;
 mod formatviews;
 mod halves;
