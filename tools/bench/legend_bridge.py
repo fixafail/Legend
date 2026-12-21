@@ -1578,14 +1578,35 @@ def run_status(summary: dict[str, Any]) -> int:
 
 
 def parse_env_overrides(entries: list[str] | None) -> dict[str, str]:
-    """The NAME=VAL entries of --env by name, sorted; of a name given twice the last counts."""
-    pairs = {}
+    """The NAME=VAL entries of --env by name, sorted; of a name given twice the last counts.
+    Names are upper-cased: Windows does not tell `larp_rr` from `LARP_RR`, and the child would get
+    both, with one of them in effect. Two names that differ only in case are refused."""
+    pairs: dict[str, str] = {}
+    spelled: dict[str, str] = {}
     for kv in entries or []:
         name, sep, value = kv.partition("=")
-        if not sep or not name.strip():
+        name = name.strip()
+        if not sep or not name:
             raise ValueError(f"Invalid --env entry (expected NAME=VAL): {kv}")
-        pairs[name.strip()] = value.strip()
+        key = name.upper()
+        if spelled.setdefault(key, name) != name:
+            raise ValueError(f"--env names {spelled[key]} and {name} differ only in case; Windows takes them as one")
+        pairs[key] = value.strip()
     return dict(sorted(pairs.items()))
+
+
+def normalized_env_overrides(pairs: dict[str, str]) -> tuple[dict[str, str], set[str]]:
+    """Recorded --env overrides with upper-case names, as `parse_env_overrides` gives them; runs
+    from before that may have names that differ only in case. The second part names those of them
+    with different values: which one the run had is not known."""
+    out: dict[str, str] = {}
+    unknown: set[str] = set()
+    for name, value in pairs.items():
+        key = name.upper()
+        if key in out and out[key] != value:
+            unknown.add(key)
+        out[key] = value
+    return out, unknown
 
 
 def format_env_overrides(pairs: dict[str, str]) -> str:
@@ -1601,8 +1622,18 @@ def env_difference(ma: dict[str, Any], mb: dict[str, Any], vary: tuple[str, ...]
         return None
     if ea is None or eb is None:
         return f"env_overrides not recorded in {'A' if ea is None else 'B'}"
-    names = sorted(k for k in ea.keys() | eb.keys() if ea.get(k) != eb.get(k) and k not in vary)
-    return f"env_overrides differs ({', '.join(names)})" if names else None
+    meant = {name.upper() for name in vary}
+    (ea, unknown_a), (eb, unknown_b) = normalized_env_overrides(ea), normalized_env_overrides(eb)
+    reasons = [
+        f"env_overrides ambiguous in {side} ({', '.join(names)})"
+        for side, unknown in (("A", unknown_a), ("B", unknown_b))
+        if (names := sorted(unknown - meant))
+    ]
+    said = meant | unknown_a | unknown_b
+    names = sorted(k for k in ea.keys() | eb.keys() if ea.get(k) != eb.get(k) and k not in said)
+    if names:
+        reasons.append(f"env_overrides differs ({', '.join(names)})")
+    return ", ".join(reasons) or None
 
 
 def comparison_issues(a: dict[str, Any], b: dict[str, Any], vary: tuple[str, ...] = ()) -> list[str]:

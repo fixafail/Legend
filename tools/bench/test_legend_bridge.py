@@ -127,6 +127,15 @@ class Acceptance(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bridge.parse_env_overrides([bad])
 
+    def test_env_override_names_are_upper_case_and_one_name_is_given_once(self):
+        # Windows does not tell them apart: the child must not get both.
+        self.assertEqual({"LARP_RR": "on", "PATH": "x"}, bridge.parse_env_overrides(["larp_rr=on", "Path=x"]))
+        self.assertEqual({"LARP_RR": "off"}, bridge.parse_env_overrides(["larp_rr=on", "larp_rr=off"]))
+        with self.assertRaises(ValueError):
+            bridge.parse_env_overrides(["LARP_RR=on", "larp_rr=off"])
+        with self.assertRaises(ValueError):
+            bridge.parse_env_overrides(["LARP_RR=on", "Larp_Rr=on"])
+
     def test_compare_env_overrides(self):
         def run(overrides):
             s = sample()
@@ -147,6 +156,25 @@ class Acceptance(unittest.TestCase):
         self.assertEqual([], bridge.comparison_issues(old, sample()))
         self.assertEqual(["env_overrides not recorded in A"], bridge.comparison_issues(old, on))
         self.assertEqual(["env_overrides not recorded in B"], bridge.comparison_issues(none, old))
+
+    def test_recorded_env_names_compare_whatever_their_case(self):
+        def run(overrides):
+            s = sample()
+            s["meta"]["env_overrides"] = overrides
+            return s
+
+        on, off = run({"LARP_RR": "on"}), run({"LARP_RR": "off"})
+        # Recorded before the names were upper-cased.
+        self.assertEqual([], bridge.comparison_issues(run({"larp_rr": "on"}), on))
+        self.assertEqual(["env_overrides differs (LARP_RR)"], bridge.comparison_issues(run({"larp_rr": "on"}), off))
+        self.assertEqual([], bridge.comparison_issues(on, off, ("larp_rr",)))
+        # Both spellings, with one value: that is the one the run had.
+        self.assertEqual([], bridge.comparison_issues(run({"LARP_RR": "on", "larp_rr": "on"}), on))
+        # With two: which one the run had is not known.
+        both = run({"LARP_RR": "on", "larp_rr": "off"})
+        self.assertEqual(["env_overrides ambiguous in A (LARP_RR)"], bridge.comparison_issues(both, on))
+        self.assertEqual(["env_overrides ambiguous in B (LARP_RR)"], bridge.comparison_issues(on, both))
+        self.assertEqual([], bridge.comparison_issues(both, off, ("LARP_RR",)))
 
     def test_historical_routes_need_matching_names(self):
         a = sample()
