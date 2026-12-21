@@ -1322,7 +1322,6 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
-    let _r4_sample = crate::r4::sample(26);
     let _zone = larp_tracy::zone_fine!("list: barrier");
     if recording_host(this).is_some()
         && !barriers.is_null()
@@ -2705,7 +2704,6 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
-    let _r4_sample = crate::r4::sample(27);
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {

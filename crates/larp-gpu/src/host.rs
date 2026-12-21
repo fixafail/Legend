@@ -2154,7 +2154,6 @@ impl ClockCore {
             let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             if shared.idle[queue].take().is_some() {
                 if let Some((since, worked_then)) = shared.none.take() {
-                    crate::r4::idle(since);
                     CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
                     CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
                 }
@@ -9639,22 +9638,18 @@ impl Host {
         mut defer_to: Option<&mut Vec<ID3D12CommandList>>,
     ) -> (bool, bool, Vec<crate::mips::LoadedHandle>) {
         let _zone = larp_tracy::zone!("texture_send");
-        let mut r4 = crate::r4::Track::begin("texture", number);
         let timed = texture_timing();
         let start = timed.then(|| (std::time::Instant::now(), thread_cycles()));
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         let (mut needs_sends_at, private_upload, deferred_loaded) =
             self.mips_send(number, flush_all_mips, defer_to.as_deref_mut());
-        r4.lap();
         let t_take = timed.then(std::time::Instant::now);
         let drained = crate::texevents::take();
-        r4.lap();
         let t_copies = timed.then(std::time::Instant::now);
         if let Some(drained) = drained {
             needs_sends_at |= self.texture_drain(number, drained, defer_to);
         }
-        r4.lap();
         let t_flips = timed.then(std::time::Instant::now);
         let due = crate::texevents::due();
         if !due.is_empty() {
@@ -9665,7 +9660,6 @@ impl Host {
             }
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
         }
-        r4.lap();
         let t_lingers = timed.then(std::time::Instant::now);
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
@@ -9683,7 +9677,6 @@ impl Host {
                 crate::texevents::nulled();
             }
         }
-        r4.finish(number);
         if let (Some((t_mips, cycles_begin)), Some(t_take), Some(t_copies), Some(t_flips), Some(t_lingers)) =
             (start, t_take, t_copies, t_flips, t_lingers)
         {
@@ -9712,12 +9705,10 @@ impl Host {
         drained: crate::texevents::Drained,
         defer_to: Option<&mut Vec<ID3D12CommandList>>,
     ) -> bool {
-        let mut r4 = crate::r4::Track::begin("drain", number);
         let mut needs_sends_at = false;
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger_batch`).
         crate::texevents::linger_batch(drained.unbind, number);
-        r4.lap();
         if !drained.uploads.is_empty() {
             // (Its textures are the title's streamed ones, named by views
             // in heaps: not tracked per flight.)
@@ -9814,7 +9805,6 @@ impl Host {
         retire_unique_upload_buffers(
             drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
         );
-        r4.lap();
         if drained.mirrors.len() <= 1 {
             for handle in drained.mirrors {
                 crate::descriptor::mirror_now(handle);
@@ -9828,7 +9818,6 @@ impl Host {
                 }
             }
         }
-        r4.finish(number);
         needs_sends_at
     }
 
@@ -12468,7 +12457,6 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let _fed = crate::heapfeed::Submitting::to(queue);
         // The profiler's zones of the stages from here to the return.
-        let mut r4 = crate::r4::Track::begin("send", 0);
         let _zones = crate::submitzones::submission();
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         self.sweep(late);
@@ -12485,7 +12473,6 @@ impl Host {
         sendprep::begin();
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
-        r4.lap();
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let work_guard = WorkingGuard::enter();
         submitting(1, runs.len());
@@ -12514,7 +12501,6 @@ impl Host {
                 self.settle(&mut submitted, why);
             }
         }
-        r4.lap();
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
@@ -12637,7 +12623,6 @@ impl Host {
                 self.signal_copies();
             }
         }
-        r4.lap();
         let t_ask = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
@@ -12709,7 +12694,6 @@ impl Host {
             }
             SUBMIT_RANGES.set(ranges);
         }
-        r4.lap();
         let t_steps = std::time::Instant::now();
         PREP_SUB_PEAK_US[0].fetch_max((t_steps - t_ask).as_micros() as u64, Ordering::Relaxed);
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
@@ -12935,7 +12919,6 @@ impl Host {
                 lists.push(Some(behind));
             }
         }
-        r4.lap();
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
         let card_copies = std::mem::take(&mut batch.card_copies);
@@ -12974,7 +12957,6 @@ impl Host {
         }
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
-        r4.lap();
         let t_tex = std::time::Instant::now();
         PREP_SUB_PEAK_US[1].fetch_max((t_tex - t_steps).as_micros() as u64, Ordering::Relaxed);
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
@@ -13001,7 +12983,6 @@ impl Host {
             can_defer_tex.then_some(&mut deferred_tex_cmds),
         );
         deferred_needs_sends_at |= texture_sends;
-        r4.lap();
         let t_small = std::time::Instant::now();
         PREP_SUB_PEAK_US[2].fetch_max((t_small - t_tex).as_micros() as u64, Ordering::Relaxed);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
@@ -13039,7 +13020,6 @@ impl Host {
         crate::bufobj::check::sweep();
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
-        r4.lap();
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if crate::perf_flags::opt_copy_batch() {
             self.small_and_heap_send(this_submission);
@@ -13057,13 +13037,11 @@ impl Host {
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
         // concurrently with sparse/card_before/Touch::of prep work.
-        r4.lap();
         self.signal_copies();
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
         crate::sparse::send(self);
-        r4.lap();
         let t_pre = std::time::Instant::now();
         PREP_SUB_PEAK_US[3].fetch_max((t_pre - t_small).as_micros() as u64, Ordering::Relaxed);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
@@ -13109,7 +13087,6 @@ impl Host {
             }
         }
         let graphics_done = self.sends_signal(&mut submitted, late, private_upload && queue == crate::queues::COMPUTE);
-        r4.finish(this_submission);
         let prepared = std::time::Instant::now();
         PREP_SUB_PEAK_US[4].fetch_max((prepared - t_pre).as_micros() as u64, Ordering::Relaxed);
         // What the lists touch, kept with the flight for the other queue's
@@ -17175,7 +17152,7 @@ static TEX_FULLEST_CYCLES_PER_US: std::sync::atomic::AtomicU64 = std::sync::atom
 const TEX_FULLEST_MIN_US: u64 = 1_000;
 
 /// The cycles the calling thread has run, or 0 when Windows does not say.
-pub(crate) fn thread_cycles() -> u64 {
+fn thread_cycles() -> u64 {
     let mut cycles = 0u64;
     // SAFETY: the pseudo handle of the calling thread, and a pointer to a local
     // that lives through the call.
@@ -17562,7 +17539,6 @@ impl Meter {
         crate::skinstat::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
-        crate::r4::report(frames);
         let busy = card_clock_line(frames, ms);
         let second_peaks = WINDOW_PEAK_US.each_ref().map(|p| p.swap(0, Ordering::Relaxed));
         let second_prep_sub = PREP_SUB_PEAK_US.each_ref().map(|p| p.swap(0, Ordering::Relaxed));

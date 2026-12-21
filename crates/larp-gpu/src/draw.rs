@@ -3074,7 +3074,6 @@ impl State {
     /// cloning the COM `ID3D12Resource`). The bytes are filled when the list
     /// is submitted, once per block and host list.
     fn upload_view(&mut self, list: &HostList, address: u64) -> UploadView {
-        let _r4_sample = crate::r4::sample(13);
         if self.upload_blocks.is_empty() {
             return UploadView::Outside;
         }
@@ -3122,7 +3121,6 @@ impl State {
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
-        let _r4_sample = crate::r4::sample(19);
         self.pipeline = pipeline as usize;
         // A pipeline set puts its own sample mask back on the four pixels of
         // the quad.
@@ -3276,7 +3274,6 @@ impl State {
     /// and a slot nothing described asks again at its next bind (the
     /// persistent tables are read once the title has made them).
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
-        let _r4_sample = crate::r4::sample(14);
         let slots = &mut self.table_slots[usize::from(compute)];
         let s = slot as usize;
         if slots.len() <= s {
@@ -3294,12 +3291,10 @@ impl State {
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
-        let _r4_sample = crate::r4::sample(21);
         set(self.roots(compute), slot, Root::View(address, size));
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
-        let _r4_sample = crate::r4::sample(20);
         let roots = self.roots(compute);
         let s = slot as usize;
         if !matches!(roots.get(s), Some(Root::Constants(_))) {
@@ -3819,7 +3814,6 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Option<bool> {
-        let _r4_sample = crate::r4::sample(1);
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return None;
         }
@@ -3908,7 +3902,6 @@ impl State {
     /// nothing. False if the index buffer has no host copy (the draw is
     /// dropped).
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
-        let _r4_sample = crate::r4::sample(3);
         // Mesh draws and vertex-less fullscreen triangles read neither vertex
         // nor index buffers; skip command-list access and key validation, keeping
         // any previously bound IA buffers intact for subsequent draws.
@@ -4000,7 +3993,6 @@ impl State {
     /// layouts it needs), unless the list's last uses are as the last note
     /// of these targets left them.
     fn targets_used(&mut self, list: &HostList) {
-        let _r4_sample = crate::r4::sample(4);
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         const RENDER_TARGET: u32 = 0x4;
@@ -4066,7 +4058,6 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
-        let _r4_sample = crate::r4::sample(2);
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
@@ -4507,7 +4498,6 @@ impl State {
     /// first megabyte was never brought up to date - meshes without bodies,
     /// exploded triangles.)
     fn root_srv(&mut self, list: &HostList, address: u64, size: u64, biased: bool) -> Option<u64> {
-        let _r4_sample = crate::r4::sample(12);
         #[cfg(feature = "diagnostics")]
         let null = |why: u8| {
             crate::nullviews::path(crate::nullviews::PATH_ROOT);
@@ -5027,7 +5017,6 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
-        let _r4_sample = crate::r4::sample(18);
         if crate::pipeline::is_skipped(self.pipeline as This) {
             note_dropped();
             #[cfg(feature = "diagnostics")]
@@ -6218,7 +6207,6 @@ impl State {
         compute: bool,
         made: &mut Vec<(u8, u32)>,
     ) -> Option<(Arg, u64)> {
-        let _r4_sample = crate::r4::sample(5);
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(feature = "diagnostics")]
@@ -6275,7 +6263,6 @@ impl State {
             &mut Vec<Option<ResourceType>>,
         ),
     ) -> Option<(Arg, u64)> {
-        let _r4_sample = crate::r4::sample(6);
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         let Some(heap) = (match self.heaps[0] {
@@ -6690,7 +6677,6 @@ impl State {
         reads: Reads<'_>,
         built: &mut Built,
     ) -> Option<()> {
-        let _r4_sample = crate::r4::sample(7);
         use crate::tablefill::{self, N};
         let writes = match described {
             Described::Persistent(i) => tablefill::writes(i),
@@ -7080,7 +7066,6 @@ impl State {
         handle: u64,
         kind: ResourceType,
     ) -> Option<Lasts> {
-        let _r4_sample = crate::r4::sample(8);
         use crate::descriptor::stage;
         if title.is_none() {
             return Some(Lasts::List);
@@ -7167,7 +7152,6 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         n: usize,
     ) -> Option<(usize, u64, *mut u32)> {
-        let _r4_sample = crate::r4::sample(11);
         // (The chunk's buffer is lent for this call, not counted: the list
         // holds the chunk until its reset, `HostList::scratch_view_packed`.)
         // Table lists are read through a raw SRV (`t<SLOT_TABLES>`) and may be
@@ -7209,7 +7193,6 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         words: &[u32],
     ) -> Option<(usize, u64)> {
-        let _r4_sample = crate::r4::sample(10);
         let (chunk, offset, to) = self.place(list, heap_key, host, words.len())?;
         // SAFETY: room for these words of the list's scratch memory, which
         // nothing else writes.
@@ -7282,7 +7265,6 @@ impl State {
         read: bool,
         kept: Option<(Own, u32)>,
     ) -> Option<Entry> {
-        let _r4_sample = crate::r4::sample(9);
         use crate::descriptor::DecodedRecord;
         use crate::descriptor::stage::{self, Found, Got, QuickOrGot};
         #[cfg(feature = "diagnostics")]
@@ -7543,7 +7525,6 @@ impl State {
         handle: u64,
         kind: ResourceType,
     ) -> Option<u32> {
-        let _r4_sample = crate::r4::sample(15);
         use crate::descriptor::stage;
         let scope = (list.id(), self.part, stage::buffer_seq(), stage::moved());
         if self.byte_views_scope != scope {
@@ -7782,7 +7763,6 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
-        let _r4_sample = crate::r4::sample(17);
         if self.masked_out() {
             return;
         }
@@ -8166,7 +8146,6 @@ impl State {
         (buffer_start, arguments): (u64, u64),
         count: Option<u64>,
     ) -> bool {
-        let _r4_sample = crate::r4::sample(0);
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
@@ -8772,7 +8751,6 @@ fn readable(
     view: &View,
     staged: Option<&crate::descriptor::stage::Taken>,
 ) -> Option<Steady> {
-    let _r4_sample = crate::r4::sample(16);
     #[cfg(feature = "diagnostics")]
     use crate::descriptor::host::drawstat;
     #[cfg(feature = "diagnostics")]

@@ -221,7 +221,6 @@ fn mirror(handle: u64, by: host::By) {
 /// (`crate::texevents::slot_returning`: its record names no view, and the
 /// slot is made null).
 pub(crate) fn mirror_now(handle: u64) {
-    let _r4_sample = crate::r4::sample(24);
     mirror(handle, host::By::Drain);
 }
 
@@ -1907,7 +1906,6 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
 
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
-    let _r4_sample = crate::r4::sample(22);
     let _zone = larp_tracy::zone_fine!("views: the title copies views");
     let step = u64::from(increment(kind).unwrap_or(0));
     let len = u64::from(count) * step;
@@ -2000,7 +1998,6 @@ pub(crate) extern "system" fn copy(
     src_sizes: *const u32,
     kind: u32,
 ) {
-    let _r4_sample = crate::r4::sample(23);
     let _zone = larp_tracy::zone_fine!("views: the title copies views");
     let Some(step) = increment(kind) else {
         return;
