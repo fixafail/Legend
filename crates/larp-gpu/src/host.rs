@@ -9612,6 +9612,7 @@ impl Host {
     ) -> (bool, bool, Vec<crate::mips::LoadedHandle>) {
         let _zone = larp_tracy::zone!("texture_send");
         let t_mips = std::time::Instant::now();
+        let cycles_begin = thread_cycles();
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         let (mut needs_sends_at, private_upload, deferred_loaded) =
@@ -9650,15 +9651,19 @@ impl Host {
             }
         }
         let t_end = std::time::Instant::now();
+        let cycles = thread_cycles().saturating_sub(cycles_begin);
         let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_micros() as u64;
-        note_tex_split([
-            us(t_mips, t_end),
-            us(t_mips, t_take),
-            us(t_take, t_copies),
-            us(t_copies, t_flips),
-            us(t_flips, t_lingers),
-            us(t_lingers, t_end),
-        ]);
+        note_tex_split(
+            [
+                us(t_mips, t_end),
+                us(t_mips, t_take),
+                us(t_take, t_copies),
+                us(t_copies, t_flips),
+                us(t_flips, t_lingers),
+                us(t_lingers, t_end),
+            ],
+            cycles,
+        );
         (needs_sends_at, private_upload, deferred_loaded)
     }
 
@@ -17084,34 +17089,65 @@ static PREP_SUB_PEAK_US: [std::sync::atomic::AtomicU64; PREP_SUB_PEAKS] =
 /// (with its wait for the drain and the reads it did itself), the copies
 /// recorded for them, the due flips and the slots of released textures.
 /// What `prep-max: tex` is made of, said after the window's peaks.
+/// With the CPU cycles the submit thread spent in that send, against the
+/// most cycles per microsecond of the window's sends of 1 ms or more: a
+/// slow send with far fewer cycles per microsecond than that waited
+/// (a lock, a page in, another thread on its core) rather than worked.
+/// Cycles are only compared with cycles of the same thread and window,
+/// never turned into time (`QueryThreadCycleTime` is not a clock).
 const TEX_PHASES: usize = 6;
 static TEX_SPLIT_MAX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static TEX_SPLIT: Mutex<[u64; TEX_PHASES]> = Mutex::new([0; TEX_PHASES]);
+static TEX_SPLIT: Mutex<([u64; TEX_PHASES], u64)> = Mutex::new(([0; TEX_PHASES], 0));
+static TEX_FULLEST_CYCLES_PER_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The shortest send whose cycles per microsecond count as the window's reference.
+const TEX_FULLEST_MIN_US: u64 = 1_000;
 
-fn note_tex_split(split: [u64; TEX_PHASES]) {
+/// The cycles the calling thread has run, or 0 when Windows does not say.
+fn thread_cycles() -> u64 {
+    let mut cycles = 0u64;
+    // SAFETY: the pseudo handle of the calling thread, and a pointer to a local
+    // that lives through the call.
+    let ok = unsafe {
+        windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            &mut cycles,
+        )
+    };
+    if ok == 0 { 0 } else { cycles }
+}
+
+fn note_tex_split(split: [u64; TEX_PHASES], cycles: u64) {
+    if split[0] >= TEX_FULLEST_MIN_US {
+        TEX_FULLEST_CYCLES_PER_US.fetch_max(cycles / split[0], Ordering::Relaxed);
+    }
     if split[0] <= TEX_SPLIT_MAX_US.load(Ordering::Relaxed) {
         return;
     }
     let mut worst = TEX_SPLIT.lock().unwrap_or_else(|e| e.into_inner());
-    if split[0] > worst[0] {
-        *worst = split;
+    if split[0] > worst.0[0] {
+        *worst = (split, cycles);
         TEX_SPLIT_MAX_US.store(split[0], Ordering::Relaxed);
     }
 }
 
-fn take_tex_split() -> [u64; TEX_PHASES] {
+/// The window's slowest send by phase, its cycles, and the window's most
+/// cycles per microsecond; all reset.
+fn take_tex_split() -> ([u64; TEX_PHASES], u64, u64) {
     let mut worst = TEX_SPLIT.lock().unwrap_or_else(|e| e.into_inner());
     TEX_SPLIT_MAX_US.store(0, Ordering::Relaxed);
-    std::mem::take(&mut *worst)
+    let (split, cycles) = std::mem::take(&mut *worst);
+    (split, cycles, TEX_FULLEST_CYCLES_PER_US.swap(0, Ordering::Relaxed))
 }
 
-/// The window's slowest texture send by phase, and the waits for the
-/// descriptor heaps' made locks (with the mode of their mapping).
-fn tex_split_text(split: [u64; TEX_PHASES], stripes: (u8, [u64; 3])) -> String {
+/// The window's slowest texture send by phase, the CPU it took, and the
+/// waits for the descriptor heaps' made locks (with the mode of their mapping).
+fn tex_split_text(worst: ([u64; TEX_PHASES], u64, u64), stripes: (u8, [u64; 3])) -> String {
     let ms = |us: u64| us as f64 / 1e3;
+    let (split, cycles, fullest) = worst;
     let (mode, [waits, waited_us, longest_us]) = stripes;
     format!(
         "  tex-max split: send {:.1} ms = mips {:.1} + events' take {:.1} + copies {:.1} + flips {:.1} + lingers {:.1} ms; \
+         on the CPU {:.1} Mcycles, {} cycles/us (the window's fullest send of 1 ms or more: {fullest} cycles/us); \
          made locks (stripes mode {mode}): {waits} waited, {:.1} ms, longest {:.2} ms",
         ms(split[0]),
         ms(split[1]),
@@ -17119,6 +17155,8 @@ fn tex_split_text(split: [u64; TEX_PHASES], stripes: (u8, [u64; 3])) -> String {
         ms(split[3]),
         ms(split[4]),
         ms(split[5]),
+        cycles as f64 / 1e6,
+        cycles.checked_div(split[0]).unwrap_or(0),
         ms(waited_us),
         ms(longest_us),
     )
@@ -23022,14 +23060,19 @@ mod graphics_queue_lock_tests {
     #[test]
     fn the_slowest_texture_send_of_a_window_is_kept_by_phase_and_reset() {
         let _ = crate::host::take_tex_split();
-        crate::host::note_tex_split([5_000, 1_000, 3_000, 500, 300, 200]);
-        crate::host::note_tex_split([2_000, 2_000, 0, 0, 0, 0]);
-        crate::host::note_tex_split([12_000, 1_000, 9_500, 1_000, 300, 200]);
+        crate::host::note_tex_split([5_000, 1_000, 3_000, 500, 300, 200], 20_000_000);
+        crate::host::note_tex_split([2_000, 2_000, 0, 0, 0, 0], 8_000_000);
+        crate::host::note_tex_split([12_000, 1_000, 9_500, 1_000, 300, 200], 6_000_000);
+        crate::host::note_tex_split([900, 900, 0, 0, 0, 0], 9_000_000);
         let worst = crate::host::take_tex_split();
-        assert_eq!(worst, [12_000, 1_000, 9_500, 1_000, 300, 200]);
-        assert_eq!(crate::host::take_tex_split(), [0; crate::host::TEX_PHASES]);
+        // The slowest send is kept with its cycles; the reference is the
+        // fullest send of 1 ms or more (4000 cycles/us), not the 0.9 ms one.
+        assert_eq!(worst, ([12_000, 1_000, 9_500, 1_000, 300, 200], 6_000_000, 4_000));
+        assert_eq!(crate::host::take_tex_split(), ([0; crate::host::TEX_PHASES], 0, 0));
         let text = crate::host::tex_split_text(worst, (2, [3, 4_500, 2_000]));
         assert!(text.contains("send 12.0 ms = mips 1.0 + events' take 9.5 + copies 1.0 + flips 0.3 + lingers 0.2 ms"), "{text}");
+        assert!(text.contains("on the CPU 6.0 Mcycles, 500 cycles/us (the window's fullest send of 1 ms or more: 4000 cycles/us)"), "{text}");
+        assert!(crate::host::thread_cycles() > 0);
         assert!(text.contains("made locks (stripes mode 2): 3 waited, 4.5 ms, longest 2.00 ms"), "{text}");
     }
 
