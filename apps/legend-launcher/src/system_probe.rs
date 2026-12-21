@@ -142,6 +142,12 @@ pub struct HardwareProbe {
 }
 
 impl HardwareProbe {
+    /// A check that came to no result at all: `why` stands where a card's failure would, and
+    /// nothing else was read.
+    pub fn without_result(why: String) -> Self {
+        Self { gpu_warning: Some(why), ..Self::default() }
+    }
+
     pub fn vram_gib(&self) -> f64 {
         self.vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
     }
@@ -260,11 +266,6 @@ impl AdapterProbe {
             },
             Err(detail) => Self { gpu_warning: Some(gpu_warning(&detail)), ..Self::default() },
         }
-    }
-
-    /// A look that came to no result at all: `why` stands where a card's failure would.
-    pub fn without_result(why: String) -> Self {
-        Self { gpu_warning: Some(why), ..Self::default() }
     }
 
     /// What a check of `hw` found, for a probe a test made by hand.

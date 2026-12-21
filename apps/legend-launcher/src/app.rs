@@ -142,7 +142,7 @@ enum ProbeState {
     /// `hw` is what the last check found.
     Ready,
     /// The last check ended without a result. `hw` says so the way it says that no card passed,
-    /// so the game is not started.
+    /// so the game is not started, and nothing else: no file is read for it.
     Failed,
 }
 
@@ -219,7 +219,8 @@ pub struct LegendApp {
     /// The settings the newest check read the files with. Where they changed while it ran, the
     /// files are read again when it is back.
     probe_made_for: Option<(LauncherConfig, String)>,
-    /// What the last check found of the cards; none before the first is back.
+    /// What the last check found of the cards; none before the first is back, nor after one that
+    /// ended without a result.
     adapter: Option<AdapterProbe>,
     /// Waits for the first check's result.
     startup: Option<Startup>,
@@ -356,25 +357,28 @@ impl LegendApp {
     }
 
     /// Takes what the newest hardware check found. The first one does what the start waited for
-    /// ([`Self::first_look`]); a later one is a rescan.
+    /// ([`Self::first_look`]); a later one is a rescan. Of a check that ended without a result
+    /// nothing is run again here, where a panic would close the launcher: it leaves no card to read
+    /// the files for, so [`Self::refresh_probe`] reads nothing either until a rescan finds one.
     fn take_probe(&mut self, done: Result<ProbeResult, String>) {
         let made_for = self.probe_made_for.take();
         let failed = done.is_err();
-        let found = done.unwrap_or_else(|why| ProbeResult {
-            adapter: AdapterProbe::without_result(format!("{}\n({why})", strings(self.lang).probe_failed)),
-            hw: HardwareProbe::default(),
-            opti: OptiScan::default(),
-        });
         let current = (self.cfg.clone(), self.gfx.pipeline_cache_dir.clone());
-        let (hw, opti) = if !failed && made_for.as_ref() == Some(&current) {
-            (found.hw, found.opti)
-        } else {
-            // Read for other folders than there are now, or not at all: the files are read again.
-            let hw = inspect_system(&found.adapter, &self.cfg, &self.gfx.pipeline_cache_dir);
-            let root = self.cfg.resolved_runtime_root();
-            (hw, scan_optiscaler(&root, self.game_dir().as_deref(), found.opti.nvidia_driver))
+        let (adapter, hw, opti) = match done {
+            Ok(found) if made_for.as_ref() == Some(&current) => (Some(found.adapter), found.hw, found.opti),
+            Ok(found) => {
+                // Read for other folders than there are now: the files are read again.
+                let hw = inspect_system(&found.adapter, &self.cfg, &self.gfx.pipeline_cache_dir);
+                let root = self.cfg.resolved_runtime_root();
+                let opti = scan_optiscaler(&root, self.game_dir().as_deref(), found.opti.nvidia_driver);
+                (Some(found.adapter), hw, opti)
+            }
+            Err(why) => {
+                let why = format!("{}\n({why})", strings(self.lang).probe_failed);
+                (None, HardwareProbe::without_result(why), OptiScan::default())
+            }
         };
-        self.adapter = Some(found.adapter);
+        self.adapter = adapter;
         self.probe = if failed { ProbeState::Failed } else { ProbeState::Ready };
         match self.startup.take() {
             Some(startup) => {
@@ -498,7 +502,8 @@ impl LegendApp {
 
     /// Reads the files again for the card the last hardware check found; the cards are not asked
     /// again (that is [`Self::start_probe`]). Before the first check is back there is nothing to
-    /// read them for: it reads them itself.
+    /// read them for: it reads them itself. Nor after one that ended without a result: what
+    /// panicked on its thread is not run on the UI thread, a rescan reads them.
     fn refresh_probe(&mut self) {
         let Some(adapter) = &self.adapter else {
             return;
@@ -5513,6 +5518,38 @@ mod layout_tests {
         app.start_probe_with(&ctx, finds(&hw));
         wait_for_probe(&mut app);
         assert_eq!(app.probe, ProbeState::Ready);
+        assert!(app.can_launch());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Of a check that ended without a result nothing is run again on the UI thread, where the same
+    /// panic would close the launcher: not when it is taken, not on a save, not while a rescan runs.
+    #[test]
+    fn a_failed_hardware_check_reads_nothing_on_the_ui_thread() {
+        let hw = nvidia_missing_dlls(16);
+        let (mut app, root) = app_in("panic_ui", hw.clone());
+        let ctx = egui::Context::default();
+        app.start_probe_with(&ctx, || panic!("reading the files went wrong"));
+        wait_for_probe(&mut app);
+        assert_eq!(app.probe, ProbeState::Failed);
+        assert!(app.adapter.is_none());
+        // No Windows build, memory or monitor: nothing was read.
+        assert_eq!((app.hw.os_build, app.hw.ram_bytes, app.hw.monitor_width), (0, 0, 0));
+        let failed = format!("{:?}", app.hw);
+        assert!(app.save_all());
+        assert_eq!(format!("{:?}", app.hw), failed);
+
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let check = finds(&hw);
+        app.start_probe_with(&ctx, move || {
+            let _ = wait.recv();
+            check()
+        });
+        app.refresh_probe();
+        assert_eq!(format!("{:?}", app.hw), failed);
+        assert!(!app.can_launch());
+        go.send(()).unwrap();
+        wait_for_probe(&mut app);
         assert!(app.can_launch());
         std::fs::remove_dir_all(&root).unwrap();
     }
