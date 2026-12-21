@@ -174,8 +174,7 @@ impl LaunchPlan {
     pub fn spawn_prewarm(&self) -> Result<(Child, PathBuf)> {
         fs::create_dir_all(&self.logs_dir)
             .with_context(|| format!("creating logs dir {}", self.logs_dir.display()))?;
-        let prewarm_log = self.logs_dir.join("prewarm.log");
-        rotate_log(&prewarm_log);
+        let prewarm_log = rotate_log(&self.logs_dir.join("prewarm.log"));
         let err_file = File::create(&prewarm_log)
             .with_context(|| format!("creating {}", prewarm_log.display()))?;
 
@@ -206,8 +205,7 @@ impl LaunchPlan {
     pub fn spawn(&self) -> Result<(Child, PathBuf)> {
         fs::create_dir_all(&self.logs_dir)
             .with_context(|| format!("creating logs dir {}", self.logs_dir.display()))?;
-        let log_path = self.logs_dir.join("play.log");
-        rotate_log(&log_path);
+        let log_path = rotate_log(&self.logs_dir.join("play.log"));
         let log_stdout = File::create(&log_path)
             .with_context(|| format!("creating {}", log_path.display()))?;
         let log_stderr = log_stdout
@@ -238,14 +236,42 @@ impl LaunchPlan {
 
 /// Keeps the log of the run before this one as `<stem>.prev.log` (in place of an older one), so
 /// that starting again after a crash does not take its log away. An empty log is not kept: it would
-/// only push out one that says something. If it cannot be kept, the game starts all the same.
-fn rotate_log(path: &Path) {
+/// only push out one that says something. Returns where this run's log goes: `path`, or, where the
+/// one before could not be kept, a name of this run's own beside it, so that the game starts all
+/// the same and the only copy of the log before is not written over.
+fn rotate_log(path: &Path) -> PathBuf {
+    rotate_log_with(path, |from, to| fs::rename(from, to), |from, to| fs::copy(from, to).map(drop))
+}
+
+fn rotate_log_with(
+    path: &Path,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+    mut copy: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> PathBuf {
     if !fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0) {
-        return;
+        return path.to_owned();
     }
     let previous = path.with_extension("prev.log");
-    if fs::rename(path, &previous).is_err() {
-        let _ = fs::copy(path, &previous);
+    if rename(path, &previous).is_ok() {
+        return path.to_owned();
+    }
+    // A log still open elsewhere cannot be renamed, but copied. The copy only takes the place of
+    // the older one once it is whole.
+    let part = path.with_extension("prev.log.part");
+    if copy(path, &part).and_then(|()| rename(&part, &previous)).is_ok() {
+        return path.to_owned();
+    }
+    let _ = fs::remove_file(&part);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let mut n = 0u32;
+    loop {
+        let own = path.with_extension(format!("{stamp}-{n}.log"));
+        if !own.exists() {
+            return own;
+        }
+        n += 1;
     }
 }
 
@@ -645,11 +671,13 @@ mod tests {
     #[test]
     fn the_log_of_the_run_before_is_kept() {
         let dir = std::env::temp_dir().join(format!("legend-rotate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let (log, previous) = (dir.join("play.log"), dir.join("play.prev.log"));
         let start = |text: &str| {
-            rotate_log(&log);
-            fs::write(&log, text).unwrap();
+            let to = rotate_log(&log);
+            fs::write(&to, text).unwrap();
+            to
         };
         start("first run: crashed");
         assert!(!previous.exists(), "nothing before the first run");
@@ -662,11 +690,40 @@ mod tests {
         // A run that wrote nothing pushes nothing out.
         start("fourth run");
         assert_eq!(fs::read_to_string(&previous).unwrap(), "second run");
-        // A log that cannot be kept does not stop the start.
+        // A log that cannot be kept does not stop the start, nor is it written over: this run's
+        // log gets a name of its own.
         fs::remove_file(&previous).unwrap();
         fs::create_dir(&previous).unwrap();
-        start("fifth run");
-        assert_eq!(fs::read_to_string(&log).unwrap(), "fifth run");
+        let own = start("fifth run");
+        assert_ne!(own, log);
+        assert_eq!(fs::read_to_string(&own).unwrap(), "fifth run");
+        assert_eq!(fs::read_to_string(&log).unwrap(), "fourth run");
+        assert_ne!(rotate_log(&log), own, "the next one gets another");
+        fs::remove_dir(&previous).unwrap();
+
+        // The log is still open elsewhere, so it is copied; a copy that breaks off neither takes
+        // the place of the one kept before nor lets this run's log write over the only copy.
+        fs::write(&previous, "kept before").unwrap();
+        let locked = |_: &Path, _: &Path| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        let broken_copy = |from: &Path, to: &Path| {
+            fs::write(to, &fs::read(from)?[..3])?;
+            Err(std::io::Error::other("disk full"))
+        };
+        let to = rotate_log_with(&log, locked, broken_copy);
+        assert_ne!(to, log);
+        assert_eq!(fs::read_to_string(&previous).unwrap(), "kept before");
+        assert_eq!(fs::read_to_string(&log).unwrap(), "fourth run");
+        assert!(!dir.join("play.prev.log.part").exists());
+        // A copy that works takes its place.
+        let mut renames = 0;
+        let locked_once = |from: &Path, to: &Path| {
+            renames += 1;
+            if renames == 1 { Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)) } else { fs::rename(from, to) }
+        };
+        let to = rotate_log_with(&log, locked_once, |from, to| fs::copy(from, to).map(drop));
+        assert_eq!(to, log);
+        assert_eq!(fs::read_to_string(&previous).unwrap(), "fourth run");
+        assert!(!dir.join("play.prev.log.part").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 
