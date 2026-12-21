@@ -264,20 +264,29 @@ impl Api {
     }
 }
 
+/// One driver settings session at a time in this process. Each [`Drs::open`] initializes NVAPI and
+/// opens a session of its own, and the launcher reads the shader heap on its hardware check's
+/// thread and on its UI thread.
+static ONE_SESSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct Drs {
     api: Api,
     session: Session,
+    /// Held from NVAPI's initialization until the session is destroyed ([`ONE_SESSION`]).
+    _alone: std::sync::MutexGuard<'static, ()>,
 }
 
 impl Drs {
     fn open() -> Result<Self> {
+        // It guards no data: a panic under it leaves nothing to distrust.
+        let alone = ONE_SESSION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let api = Api::load()?;
         let mut session: Session = std::ptr::null_mut();
         let status = unsafe { (api.create_session)(&mut session) };
         if status != OK {
             bail!("NvAPI_DRS_CreateSession failed ({status})");
         }
-        let drs = Self { api, session };
+        let drs = Self { api, session, _alone: alone };
         let status = unsafe { (drs.api.load_settings)(drs.session) };
         if status != OK {
             bail!("NvAPI_DRS_LoadSettings failed ({status})");
