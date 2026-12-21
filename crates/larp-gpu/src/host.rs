@@ -19899,15 +19899,12 @@ impl Host {
     /// on the host is the common layout (`crate::barriers`): the copy and
     /// the draws read them there, bracketed like any of the layer's own at
     /// a submission if they are not. `None` if nothing was shown; else, in
-    /// diagnostics builds, whether the frame was black. `reflex`: the
-    /// frame's Reflex markers, each set here where the present gets to it
-    /// (`crate::reflex::Present`).
+    /// diagnostics builds, whether the frame was black.
     pub(crate) fn present(
         &self,
         shown: &crate::resource::HostTexture,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
-        reflex: &mut crate::reflex::Present,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
         let texture = &shown.texture;
@@ -20030,16 +20027,9 @@ impl Host {
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
-        // Handed to the layer's own frame generation, the frame's present is
-        // its lists and presents (as Streamline's are within the present of
-        // its swap chain): the present's start before them.
-        if !streamline && crate::dlssfg::takes_frames() {
-            reflex.presenting();
-        }
         if !streamline
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
-            reflex.presented();
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -20162,8 +20152,6 @@ impl Host {
                     0
                 }
             };
-            // The frame's last list is on the queue.
-            reflex.submitted();
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {
@@ -20186,14 +20174,9 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
-                    // Tagged with the number the present's markers carry
-                    // (`crate::reflex::present_frame`), before its start.
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height], sl_hudless);
                 }
-                reflex.presenting();
-                let result = self.present_swap_chain(&p.swap_chain);
-                reflex.presented();
-                presented(result);
+                presented(self.present_swap_chain(&p.swap_chain));
                 if streamline {
                     crate::slfg::after_present();
                 }

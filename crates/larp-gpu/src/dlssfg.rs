@@ -2576,14 +2576,6 @@ fn switch(
     wanted
 }
 
-/// Whether [`present`] takes the title's frame now, as it looks first:
-/// frame generation asked for and offered, or still on (to be turned off
-/// there). A few loads where it is not asked for. (`crate::host`'s present
-/// marks the frame's Reflex present as handed over here.)
-pub(crate) fn takes_frames() -> bool {
-    !crate::dlss::is_shutting_down() && (generated_each() != 0 || (asked() != 0 && wanted().1 != 0))
-}
-
 /// The title presents `shown` (a title texture's host copy of `size`)
 /// with the planes `over` it, in a window of `window`; `format` is the
 /// swap chain's, which fits `shown`. True: its picture is shown by us,

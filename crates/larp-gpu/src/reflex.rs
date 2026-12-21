@@ -15,16 +15,10 @@
 //!   thread: the tick runs the job graph that reads the pads, updates the
 //!   game, then waits for the render thread and builds the frame's draws.
 //! - The submission begins where the title's submit thread begins a frame
-//!   (the origin event, [`crate::frame`]) and ends in the layer's present of
-//!   it, once the frame's last list (the layer's copy of the picture into
-//!   the swap chain's buffer) is on the queue; the present's markers stand
-//!   right around the swap chain's present ([`Present`]). With frame
+//!   (the origin event, [`crate::frame`]) and ends at its present; the
+//!   present's markers stand around the layer's present of it. With frame
 //!   generation that is where the frame is handed over: the driver puts the
 //!   number on the swap chain's next present, whichever picture that shows.
-//!   The layer's own frame generation (`crate::dlssfg`) is handed the frame
-//!   before that, and its lists and presents (the frame's own picture
-//!   later, from its pacer) stand within the present's markers, as
-//!   Streamline's do within the present of its swap chain.
 //!
 //! A frame's number is given at its tick and has to stand on its present,
 //! which another thread makes a tick or two later. It goes there with the
@@ -109,7 +103,7 @@ const fn version<T>() -> u32 {
 }
 
 /// `NV_LATENCY_MARKER_TYPE`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy)]
 #[repr(u32)]
 enum Kind {
     SimulationStart = 0,
@@ -580,121 +574,16 @@ pub(crate) fn submit_begin() {
     mark(api, frame, Kind::SubmitStart);
 }
 
-/// The title presents: the markers of the frame its submission ends with
-/// and its present is of ([`Present`]); without the mode, a present with no
-/// number that marks nothing. The number is the one Streamline's tags of
-/// the frame take ([`presenting`]) from here on: the host's present tags it
-/// before the present's start.
-pub(crate) fn present_frame() -> Present {
-    let frame = if api().is_some() {
-        let (frame, ticked) = submitting()
-            .current
-            .take()
-            .unwrap_or_else(|| (number(), false));
-        if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
-        PRESENTING.store(frame, Relaxed);
-        frame
-    } else {
-        0
-    };
-    Present {
-        frame,
-        step: Step::Submitting,
-        sink: to_driver,
-    }
-}
-
-/// How far a present's markers have come, in NVIDIA's order: the
-/// submission's end, then the present's start and its end.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-enum Step {
-    /// The submission is open (its start was marked at the origin event).
-    Submitting,
-    /// Its end is marked: the frame's last list is on the queue.
-    Submitted,
-    /// The present's start is marked: the swap chain's present is next.
-    Presenting,
-    /// Nothing is open: the present's end is marked, or there was none.
-    Closed,
-}
-
-impl Step {
-    /// Goes on to `to`, never back, and gives the markers that takes in
-    /// their order: none where the present is there or past it already. A
-    /// present closed before its start ends its submission and marks no
-    /// present: the present's markers are a pair around a present that was
-    /// made, and a frame without them is one the driver saw no present of.
-    fn advance(&mut self, to: Step) -> &'static [Kind] {
-        let marks: &'static [Kind] = match (*self, to) {
-            (Step::Submitting, Step::Submitted | Step::Closed) => &[Kind::SubmitEnd],
-            (Step::Submitting, Step::Presenting) => &[Kind::SubmitEnd, Kind::PresentStart],
-            (Step::Submitted, Step::Presenting) => &[Kind::PresentStart],
-            (Step::Presenting, Step::Closed) => &[Kind::PresentEnd],
-            _ => &[],
-        };
-        *self = (*self).max(to);
-        marks
-    }
-}
-
-/// The markers of one present ([`present_frame`]), each where the present
-/// gets to it: the submission's end right after the frame's last list is
-/// on the queue ([`Present::submitted`]), the present's start right before
-/// the swap chain's present ([`Present::presenting`]) and its end right
-/// after it ([`Present::presented`]). Each is marked once and in that
-/// order: a step after a later one marks nothing, the present's start
-/// marks the submission's end first where that is not marked, and the
-/// present's end is marked only after its start. Dropped, it closes what
-/// is still open: a present's start gets its end, a submission with no
-/// present only its end ([`Step::advance`]).
-pub(crate) struct Present {
-    /// The frame's number; 0 without the mode, and nothing is marked.
-    frame: u64,
-    step: Step,
-    /// Where the markers go: the driver ([`to_driver`]), or a test's list.
-    sink: fn(u64, Kind),
-}
-
-impl Present {
-    fn go(&mut self, to: Step) {
-        let marks = self.step.advance(to);
-        if self.frame != 0 {
-            for &kind in marks {
-                (self.sink)(self.frame, kind);
-            }
-        }
-    }
-
-    /// The frame's last list is on the queue.
-    pub(crate) fn submitted(&mut self) {
-        self.go(Step::Submitted);
-    }
-
-    /// The swap chain's present is next (or the frame is handed to the
-    /// layer's own frame generation, which presents it).
-    pub(crate) fn presenting(&mut self) {
-        self.go(Step::Presenting);
-    }
-
-    /// The swap chain's present has returned (or frame generation has
-    /// taken the frame).
-    pub(crate) fn presented(&mut self) {
-        self.go(Step::Closed);
-    }
-}
-
-impl Drop for Present {
-    fn drop(&mut self) {
-        self.go(Step::Closed);
-    }
-}
-
-/// [`mark`] with NVAPI's or Streamline's calls, which a present with a
-/// number has: they are there for good once the mode has been on.
-fn to_driver(frame: u64, kind: Kind) {
-    if let Some(Ok(api)) = API.get() {
-        mark(api, frame, kind);
-    }
+/// The title presents: the frame its submission ends and its present
+/// begins with, for [`present_end`]; 0 without the mode.
+pub(crate) fn present_begin() -> u64 {
+    let Some(api) = api() else { return 0 };
+    let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
+    if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
+    mark(api, frame, Kind::SubmitEnd);
+    mark(api, frame, Kind::PresentStart);
+    PRESENTING.store(frame, Relaxed);
+    frame
 }
 
 /// The number of the frame being presented (0: none, Reflex inactive), for
@@ -703,6 +592,15 @@ static PRESENTING: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn presenting() -> u64 {
     if ACTIVE.load(Relaxed) { PRESENTING.load(Relaxed) } else { 0 }
+}
+
+/// The present [`present_begin`] opened has been made.
+pub(crate) fn present_end(frame: u64) {
+    if frame != 0
+        && let Some(api) = api()
+    {
+        mark(api, frame, Kind::PresentEnd);
+    }
 }
 
 /// The log's lines of what was counted since the last, while the mode is
@@ -775,157 +673,8 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Kind, LONG_SLEEP, LONG_SLEEPS, Mode, Present, SleepGuard, Step, parse_sleep_override,
-        sleep_enabled_for,
-    };
-    use std::cell::RefCell;
+    use super::{LONG_SLEEP, LONG_SLEEPS, Mode, SleepGuard, parse_sleep_override, sleep_enabled_for};
     use std::time::Duration;
-
-    thread_local! {
-        /// The markers of this thread's test presents, in their order.
-        static MARKED: RefCell<Vec<(u64, Kind)>> = const { RefCell::new(Vec::new()) };
-    }
-
-    fn record(frame: u64, kind: Kind) {
-        MARKED.with(|marked| marked.borrow_mut().push((frame, kind)));
-    }
-
-    /// What a present of `frame` marks along `path` and when it is dropped.
-    fn marked(frame: u64, path: impl FnOnce(&mut Present)) -> Vec<(u64, Kind)> {
-        MARKED.with(|marked| marked.borrow_mut().clear());
-        let mut present = Present {
-            frame,
-            step: Step::Submitting,
-            sink: record,
-        };
-        path(&mut present);
-        drop(present);
-        MARKED.with(RefCell::take)
-    }
-
-    #[test]
-    fn a_present_marks_its_submission_end_then_its_start_and_end_once_each() {
-        use Kind::{PresentEnd, PresentStart, SubmitEnd};
-        let whole: [(u64, Kind); 3] = [(7, SubmitEnd), (7, PresentStart), (7, PresentEnd)];
-        // The host's present: its last list on the queue, the swap chain's present.
-        let made = |p: &mut Present| {
-            p.submitted();
-            p.presenting();
-            p.presented();
-        };
-        assert_eq!(marked(7, made), whole);
-        // Each step again, and steps after later ones, mark nothing more.
-        assert_eq!(
-            marked(7, |p| {
-                made(p);
-                p.submitted();
-                p.presenting();
-                p.presented();
-            }),
-            whole
-        );
-        // Handed to the layer's frame generation: the present's start with
-        // the submission's end before it, then its end.
-        assert_eq!(
-            marked(7, |p| {
-                p.presenting();
-                p.presented();
-            }),
-            whole
-        );
-        // Frame generation stepped aside: the layer's copy and the swap
-        // chain's present within the markers already set.
-        assert_eq!(
-            marked(7, |p| {
-                p.presenting();
-                made(p);
-            }),
-            whole
-        );
-    }
-
-    #[test]
-    fn a_present_given_up_closes_what_it_opened() {
-        use Kind::{PresentEnd, PresentStart, SubmitEnd};
-        // Given up before its last list (no swap chain, a format it cannot
-        // show): the submission's end and no present's markers.
-        assert_eq!(marked(3, |_| {}), [(3, SubmitEnd)]);
-        // After it, before the swap chain's present: nothing more.
-        assert_eq!(marked(3, Present::submitted), [(3, SubmitEnd)]);
-        // After the present's start: its end.
-        assert_eq!(
-            marked(3, Present::presenting),
-            [(3, SubmitEnd), (3, PresentStart), (3, PresentEnd)]
-        );
-        // Never a present's end without its start.
-        assert_eq!(marked(3, Present::presented), [(3, SubmitEnd)]);
-        assert_eq!(
-            marked(3, |p| {
-                p.submitted();
-                p.presented();
-                p.presenting();
-            }),
-            [(3, SubmitEnd)]
-        );
-    }
-
-    #[test]
-    fn every_path_marks_a_whole_present_or_only_the_submission_end() {
-        use Kind::{PresentEnd, PresentStart, SubmitEnd};
-        let steps: [fn(&mut Present); 3] =
-            [Present::submitted, Present::presenting, Present::presented];
-        // Every path of up to five steps, and the drop.
-        for length in 0..=5u32 {
-            for path in 0..3usize.pow(length) {
-                let taken: Vec<usize> = (0..length).map(|i| path / 3usize.pow(i) % 3).collect();
-                let marks = marked(5, |p| taken.iter().for_each(|&step| steps[step](p)));
-                // The present's start where it came before the present was closed.
-                let started = taken
-                    .iter()
-                    .take_while(|&&step| step != 2)
-                    .any(|&step| step == 1);
-                let want: &[(u64, Kind)] = if started {
-                    &[(5, SubmitEnd), (5, PresentStart), (5, PresentEnd)]
-                } else {
-                    &[(5, SubmitEnd)]
-                };
-                assert_eq!(marks, want, "{taken:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn without_the_mode_a_present_marks_nothing() {
-        assert!(
-            marked(0, |p| {
-                p.submitted();
-                p.presenting();
-                p.presented();
-            })
-            .is_empty()
-        );
-        assert!(marked(0, Present::presenting).is_empty());
-        assert!(marked(0, |_| {}).is_empty());
-    }
-
-    #[test]
-    fn steps_go_only_forward() {
-        let all = [
-            Step::Submitting,
-            Step::Submitted,
-            Step::Presenting,
-            Step::Closed,
-        ];
-        for from in all {
-            for to in all {
-                let mut step = from;
-                let marks = step.advance(to);
-                assert_eq!(step, from.max(to));
-                assert!(to > from || marks.is_empty(), "{from:?} to {to:?}");
-            }
-        }
-    }
 
     #[test]
     fn only_a_sleep_that_hangs_again_and_again_is_given_up() {

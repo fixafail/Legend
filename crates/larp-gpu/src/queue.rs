@@ -1375,12 +1375,9 @@ fn present_now(picture: &Picture) {
         let over: Vec<_> = picture.over.iter()
             .filter_map(|&r| crate::resource::host_copy(r as This))
             .collect();
-        // Reflex's markers of the frame's submission end and present, each
-        // set where the host's present gets to it; what that leaves open is
-        // closed here.
-        let mut reflex = crate::reflex::present_frame();
-        let shown = host.present(&texture, &over, frame, &mut reflex);
-        drop(reflex);
+        let reflex = crate::reflex::present_begin();
+        let shown = host.present(&texture, &over, frame);
+        crate::reflex::present_end(reflex);
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, shown);
         #[cfg(not(feature = "diagnostics"))]
