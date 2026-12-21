@@ -64,14 +64,27 @@ fn find_log(cwd: &Path, bin: &Path) -> Option<PathBuf> {
     [root, Some(bin), Some(cwd)]
         .into_iter()
         .flatten()
-        .filter_map(|dir| {
-            let path = dir.join("logs/play.log");
+        .flat_map(|dir| play_logs(&dir.join("logs")))
+        .filter_map(|path| {
             let meta = fs::metadata(&path).ok()?;
             meta.is_file()
                 .then(|| (meta.modified().unwrap_or(UNIX_EPOCH), path))
         })
         .max_by_key(|(modified, _)| *modified)
         .map(|(_, path)| path)
+}
+
+/// `play.log` in `logs`, and the logs the launcher gives a run a name of its own in where the log
+/// before could not be kept (`play.<ms>-<n>.log`, `rotate_log` in `legend-launcher`).
+fn play_logs(logs: &Path) -> Vec<PathBuf> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let own = fs::read_dir(logs).into_iter().flatten().filter_map(|entry| {
+        let path = entry.ok()?.path();
+        let name = path.file_name()?.to_str()?;
+        let (stamp, n) = name.strip_prefix("play.")?.strip_suffix(".log")?.split_once('-')?;
+        (digits(stamp) && digits(n)).then_some(path)
+    });
+    std::iter::once(logs.join("play.log")).chain(own).collect()
 }
 
 /// The default tracing timestamp is UTC. Convert it to milliseconds on a common day axis.
@@ -542,6 +555,17 @@ mod tests {
         assert_eq!(find_log(&cwd, &bin), Some(package_log.clone()));
         fs::remove_file(package_log).unwrap();
         assert_eq!(find_log(&cwd, &bin), Some(cwd_log));
+        // A newer run that wrote to a log of its own, as the launcher names one where play.log
+        // could not be kept; its kept `.prev.log` is no such log.
+        let own_log = cwd.join("logs/play.1700000000000-0.log");
+        let previous = cwd.join("logs/play.prev.log");
+        for (path, seconds) in [(&own_log, 30), (&previous, 40)] {
+            fs::write(path, "").unwrap();
+            let file = File::options().write(true).open(path).unwrap();
+            file.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+                .unwrap();
+        }
+        assert_eq!(find_log(&cwd, &bin), Some(own_log));
         fs::remove_dir_all(root).unwrap();
     }
 }

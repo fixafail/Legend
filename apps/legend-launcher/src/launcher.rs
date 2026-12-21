@@ -170,7 +170,9 @@ impl LaunchPlan {
     }
 
     /// Spawns `Legend-FAC.exe prewarm <game_dir>` with piped stdout for live C64 progress
-    /// and stderr captured to `<logs_dir>/prewarm.log` so startup/GPU errors are never lost.
+    /// and stderr captured to `<logs_dir>/prewarm.log` (or the name [`rotate_log`] gives it) so
+    /// startup/GPU errors are never lost. Where that log cannot be made, nothing is started and the
+    /// error says why.
     pub fn spawn_prewarm(&self) -> Result<(Child, PathBuf)> {
         fs::create_dir_all(&self.logs_dir)
             .with_context(|| format!("creating logs dir {}", self.logs_dir.display()))?;
@@ -201,7 +203,9 @@ impl LaunchPlan {
     }
 
     /// Spawns a fresh `Legend.exe run ...` child process writing directly to `<logs_dir>/play.log`
-    /// so engine execution has zero GUI/OpenGL state and never hits broken pipes on launcher exit.
+    /// (or the name [`rotate_log`] gives it) so engine execution has zero GUI/OpenGL state and never
+    /// hits broken pipes on launcher exit. Where that log cannot be made, the game is not started
+    /// and the error says why.
     pub fn spawn(&self) -> Result<(Child, PathBuf)> {
         fs::create_dir_all(&self.logs_dir)
             .with_context(|| format!("creating logs dir {}", self.logs_dir.display()))?;
@@ -237,17 +241,23 @@ impl LaunchPlan {
 /// Keeps the log of the run before this one as `<stem>.prev.log` (in place of an older one), so
 /// that starting again after a crash does not take its log away. An empty log is not kept: it would
 /// only push out one that says something. Returns where this run's log goes: `path`, or, where the
-/// one before could not be kept, a name of this run's own beside it, so that the game starts all
-/// the same and the only copy of the log before is not written over.
+/// one before could not be kept, a name of this run's own beside it (`<stem>.<ms>-<n>.log`), so
+/// that the only copy of the log before is not written over. Whether this run's log can be made
+/// there is up to the caller, which starts nothing where it cannot. Of the logs with a name of
+/// their own only the newest [`OWN_LOGS_KEPT`] are kept.
 fn rotate_log(path: &Path) -> PathBuf {
     rotate_log_with(path, |from, to| fs::rename(from, to), |from, to| fs::copy(from, to).map(drop))
 }
+
+/// How many of the logs [`rotate_log`] gave a run's own name are kept beside one: the newest.
+const OWN_LOGS_KEPT: usize = 3;
 
 fn rotate_log_with(
     path: &Path,
     mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
     mut copy: impl FnMut(&Path, &Path) -> std::io::Result<()>,
 ) -> PathBuf {
+    prune_own_logs(path, OWN_LOGS_KEPT);
     if !fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0) {
         return path.to_owned();
     }
@@ -273,6 +283,40 @@ fn rotate_log_with(
         }
         n += 1;
     }
+}
+
+/// Removes all but the newest `keep` of the logs [`rotate_log_with`] gave a run's own name beside
+/// `path`. Where the folder cannot be listed nothing is removed, and a log that cannot be removed
+/// (its game still writes it) is left for a later start: either only delays the cleanup.
+fn prune_own_logs(path: &Path, keep: usize) {
+    let (Some(dir), Some(stem)) = (path.parent(), path.file_stem().and_then(|s| s.to_str())) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut own: Vec<((u128, u32), PathBuf)> = entries
+        .filter_map(|entry| {
+            let found = entry.ok()?.path();
+            let order = own_log_order(stem, found.file_name()?.to_str()?)?;
+            Some((order, found))
+        })
+        .collect();
+    own.sort_unstable_by_key(|(order, _)| std::cmp::Reverse(*order));
+    for (_, old) in own.into_iter().skip(keep) {
+        let _ = fs::remove_file(old);
+    }
+}
+
+/// Where `name` is a log [`rotate_log_with`] gave a run's own name beside `<stem>.log`, the time
+/// and the number it was named with.
+fn own_log_order(stem: &str, name: &str) -> Option<(u128, u32)> {
+    let (stamp, n) = name.strip_prefix(stem)?.strip_prefix('.')?.strip_suffix(".log")?.split_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !(digits(stamp) && digits(n)) {
+        return None;
+    }
+    Some((stamp.parse().ok()?, n.parse().ok()?))
 }
 
 /// Whether `settings.ini`'s `frame_generation` asks for generated frames
@@ -724,6 +768,31 @@ mod tests {
         assert_eq!(to, log);
         assert_eq!(fs::read_to_string(&previous).unwrap(), "fourth run");
         assert!(!dir.join("play.prev.log.part").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Of the logs runs got a name of their own for, a start keeps only the newest few, and leaves
+    /// every other file alone.
+    #[test]
+    fn only_the_newest_logs_with_a_name_of_their_own_are_kept() {
+        let dir = std::env::temp_dir().join(format!("legend-own-logs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("play.log");
+        fs::write(&log, "still open elsewhere").unwrap();
+        let own: Vec<PathBuf> = (0..5).map(|n| dir.join(format!("play.17000000000{n}-0.log"))).collect();
+        let others = ["play.prev.log", "prewarm.170000000000-0.log", "play.x-0.log", "play.1-.log", "play.1-2.txt"]
+            .map(|name| dir.join(name));
+        for path in own.iter().chain(&others) {
+            fs::write(path, "").unwrap();
+        }
+        let locked = |_: &Path, _: &Path| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        let to = rotate_log_with(&log, locked, locked);
+        assert!(own_log_order("play", &to.file_name().unwrap().to_string_lossy()).is_some(), "{}", to.display());
+        let kept: Vec<bool> = own.iter().map(|path| path.exists()).collect();
+        assert_eq!(kept, [false, false, true, true, true]);
+        assert!(others.iter().all(|path| path.exists()));
+        assert_eq!(fs::read_to_string(&log).unwrap(), "still open elsewhere");
         fs::remove_dir_all(&dir).unwrap();
     }
 
