@@ -128,7 +128,6 @@ mod residency;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
-mod r3diag;
 mod rt;
 mod sampler;
 pub mod shader_cache;

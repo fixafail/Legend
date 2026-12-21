@@ -3148,7 +3148,6 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
-        if debug { crate::r3diag::install(&device); }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -3171,9 +3170,6 @@ fn create() -> windows::core::Result<Host> {
             Type: D3D12_COMMAND_LIST_TYPE_COPY,
             ..Default::default()
         })?;
-        name(&queue, || "R3 GRAPHICS".into());
-        name(&compute, || "R3 COMPUTE".into());
-        name(&copy_queue, || "R3 COPY".into());
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
@@ -9489,7 +9485,6 @@ impl Host {
             fail(format_args!("no list for the copy queue"));
         };
         let mut local = [0u64; 2 * COPY_CLASSES];
-        let mut destinations = FastSet::default();
         // SAFETY: `list` is open on this thread's copy allocator; the caller
         // keeps source and destination buffers alive until `number` finishes.
         // `copy_spans` resolves every byte to its last writer, so all emitted
@@ -9498,13 +9493,11 @@ impl Host {
             crate::submitzones::host(|| -> windows::core::Result<()> {
                 plan.emit(upload, opt, |index, at, offset, len| {
                     let c = &copies[index];
-                    destinations.insert(c.to.as_raw() as usize);
                     list.CopyBufferRegion(c.to, at, c.from, offset, len);
                     local[2 * c.class as usize] += 1;
                     local[2 * c.class as usize + 1] += len;
                 });
                 list.Close()?;
-                for &r in &destinations {self.r3_copy(r,0);}
                 self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                 Ok(())
             })
@@ -11731,16 +11724,6 @@ impl Host {
         Ok(value)
     }
 
-    fn r3_trace(&self, queue: usize, submitted: &[u64; 2], lists: &[Option<ID3D12CommandList>]) {
-        if names_on() {
-            let other = crate::queues::other(queue);
-            let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[queue];
-            // SAFETY: plain query of a live fence.
-            let done = unsafe { self.fences[other].GetCompletedValue() };
-            crate::r3diag::submit(lists, queue, submitted[queue] + 1, waited, done, submitted[other]);
-        }
-    }
-
     /// Sends a submission's `lists` to host queue `queue` and signals its
     /// fence behind them: the value. Counted as sent beside the other
     /// queue's work where that queue has work the card may still run that
@@ -11755,11 +11738,8 @@ impl Host {
         // the signal is sent.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
-            self.r3_trace(queue, submitted, lists);
-            let start_r3 = crate::r3diag::mark(&self.messages);
             // SAFETY: closed lists and our queue.
             self.with_queue(queue, |q| unsafe { q.ExecuteCommandLists(lists) });
-            crate::r3diag::check(&self.messages, start_r3, queue, submitted[queue] + 1);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -11821,11 +11801,8 @@ impl Host {
         let mut start = 0;
         for &end in ends {
             crate::cardzones::sending(self, queue);
-            self.r3_trace(queue, submitted, &lists[start..end]);
-            let start_r3 = crate::r3diag::mark(&self.messages);
             // SAFETY: closed lists and our queue.
             self.with_queue(queue, |q| unsafe { q.ExecuteCommandLists(&lists[start..end]) });
-            crate::r3diag::check(&self.messages, start_r3, queue, submitted[queue] + 1);
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
@@ -11951,30 +11928,6 @@ impl Host {
         done
     }
 
-    pub(crate) fn r3_copy(&self,r:usize,map:u8) {
-        let f=self.copy_sent.load(Ordering::Acquire)+1;
-        let waited=self.tiles_waited.load(Ordering::Acquire);
-        let sent=self.tiles_sent.load(Ordering::Acquire);
-        // SAFETY: query only.
-        let done=unsafe {self.tiles_fence.GetCompletedValue()};
-        tracing::info!("R3P r={r:x} f={f} map={map} waited={waited} done={done} sent={sent}");
-    }
-    pub(crate) fn r3_map(&self, resource: &ID3D12Resource, tile: u32, tiles: u32, mode: u8, class:u32) {
-        if !names_on() {return;}
-        let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[0];
-        let f = self.signalled[0].load(Ordering::Acquire) + 1;
-        let sent = self.signalled[1].load(Ordering::Acquire);
-        // SAFETY: query the live compute fence before recording a graphics tile mapping.
-        let done = unsafe { self.fences[1].GetCompletedValue() };
-        let r = resource.as_raw() as usize;
-        let cw=self.copy_waited.lock().unwrap_or_else(|e| e.into_inner())[0];
-        let cs=self.copy_sent.load(Ordering::Acquire);
-        let tf=self.tiles_sent.load(Ordering::Acquire)+1;
-        // SAFETY: query only.
-        let cd=unsafe {self.copy_fence.GetCompletedValue()};
-        tracing::info!("R3M r={r:x} f={f} tile={tile} n={tiles} mode={mode} waited={waited} done={done} sent={sent} class={class} cw={cw} cs={cs} cd={cd} tf={tf}");
-    }
-
     /// Tile mappings of reserved buffers (`crate::sparse`) go to the
     /// graphics queue ahead of the submission's lists: `send` puts them on
     /// the queue it is given. With `unmaps` (mappings taken out) the queue
@@ -11984,16 +11937,13 @@ impl Host {
     /// New mappings need no wait: nothing sent before them reaches their
     /// tiles. Either way the send is marked, so that every compute submission
     /// from here on goes behind it ([`Host::sends_signal`]).
-    pub(crate) fn tiles_send(&self, unmaps: bool, ops: &mut [crate::sparse::Op], mode: u8) {
+    pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
         Self::send_tile_mappings(
             unmaps,
             || self.behind_copies(crate::queues::GRAPHICS),
             || self.graphics_send(crate::queues::SEND_TILES, |_| false),
             || self.sends_made.store(true, Ordering::Relaxed),
-            || {
-                crate::sparse::report_maps(self, ops, mode);
-                crate::submitzones::host(|| self.with_queue(crate::queues::GRAPHICS, |q| crate::sparse::update(q, ops)))
-            },
+            || crate::submitzones::host(|| self.with_queue(crate::queues::GRAPHICS, send)),
         );
     }
 
@@ -13663,7 +13613,6 @@ impl Host {
                 }
             }
             queue.ClearStoredMessages();
-            crate::r3diag::totals();
         }
         first_error
     }
