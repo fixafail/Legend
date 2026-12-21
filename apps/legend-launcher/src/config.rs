@@ -234,7 +234,7 @@ impl DlssFgBackend {
 }
 
 /// Launcher-side configuration saved in `legend-launcher.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LauncherConfig {
     /// Path to `game_scarlett_master.exe` (strictly read-only!).

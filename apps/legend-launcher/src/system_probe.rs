@@ -9,7 +9,7 @@
 //! Hardware, runtime DLL, Agility SDK, and shader/pipeline cache inspection.
 //!
 //! Shares the runtime's hardware selection policy. Temporary D3D12 devices
-//! are released before the dashboard opens.
+//! are made and released on a thread of their own ([`AdapterProbe`]).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -233,16 +233,57 @@ impl HardwareProbe {
     }
 }
 
-/// Runs a complete hardware, runtime DLL, NVIDIA DRS heap, and cache inspection.
-pub fn inspect_system(cfg: &LauncherConfig, settings_pipeline_dir: &str) -> HardwareProbe {
-    let mut kernel_hags = None;
-    let (gpu_name, gpu_vendor, vram_bytes, gpu_warning) = match larp_gpu::adapter::preflight() {
-        Ok(gpu) => {
-            kernel_hags = gpu.hardware_scheduling();
-            (gpu.name, GpuVendor::from_pci_id(gpu.vendor), gpu.vram_bytes, None)
+/// What the look at the graphics cards found: the slow part of a hardware check. It makes a D3D12
+/// device on every card, and a driver can take seconds over that (one maps its whole shader cache
+/// file then), so it is done on a thread of its own, at the start and on a rescan only.
+/// [`inspect_system`] reads everything else anew from it.
+#[derive(Debug, Clone, Default)]
+pub struct AdapterProbe {
+    pub gpu_name: String,
+    pub gpu_vendor: GpuVendor,
+    pub vram_bytes: u64,
+    /// Why no card can run the game, where none can.
+    pub gpu_warning: Option<String>,
+    kernel_hags: Option<bool>,
+}
+
+impl AdapterProbe {
+    /// Asks every card (`larp_gpu::adapter::preflight`); the devices are released again.
+    pub fn detect() -> Self {
+        match larp_gpu::adapter::preflight() {
+            Ok(gpu) => Self {
+                kernel_hags: gpu.hardware_scheduling(),
+                gpu_name: gpu.name,
+                gpu_vendor: GpuVendor::from_pci_id(gpu.vendor),
+                vram_bytes: gpu.vram_bytes,
+                gpu_warning: None,
+            },
+            Err(detail) => Self { gpu_warning: Some(gpu_warning(&detail)), ..Self::default() },
         }
-        Err(detail) => (String::new(), GpuVendor::Unknown, 0, Some(gpu_warning(&detail))),
-    };
+    }
+
+    /// A look that came to no result at all: `why` stands where a card's failure would.
+    pub fn without_result(why: String) -> Self {
+        Self { gpu_warning: Some(why), ..Self::default() }
+    }
+
+    /// What a check of `hw` found, for a probe a test made by hand.
+    #[cfg(test)]
+    pub fn of(hw: &HardwareProbe) -> Self {
+        Self {
+            gpu_name: hw.gpu_name.clone(),
+            gpu_vendor: hw.gpu_vendor,
+            vram_bytes: hw.vram_bytes,
+            gpu_warning: hw.gpu_warning.clone(),
+            kernel_hags: hw.hags,
+        }
+    }
+}
+
+/// Reads the runtime DLLs, the NVIDIA DRS heap, the monitor and the caches for the card `adapter`
+/// found. Quick enough for every save and start; the cards themselves are not asked again.
+pub fn inspect_system(adapter: &AdapterProbe, cfg: &LauncherConfig, settings_pipeline_dir: &str) -> HardwareProbe {
+    let AdapterProbe { gpu_name, gpu_vendor, vram_bytes, gpu_warning, kernel_hags } = adapter.clone();
     let ram_bytes = detect_system_ram();
     let os_build = detect_windows_build();
     let (monitor_width, monitor_height, monitor_hz) = detect_primary_monitor_mode();

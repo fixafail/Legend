@@ -59,8 +59,8 @@ use crate::settings_ini::{
     sanitize_for_stability, ultrawide_allowed, ultrawide_switch_resolution,
 };
 use crate::system_probe::{
-    GpuVendor, HardwareProbe, HeapAction, NvidiaArch, apply_nvidia_shader_heap_2048_elevated, clear_cache_dir_safely,
-    format_bytes, inspect_system, open_with_shell, run_zip_logs,
+    AdapterProbe, GpuVendor, HardwareProbe, HeapAction, NvidiaArch, apply_nvidia_shader_heap_2048_elevated,
+    clear_cache_dir_safely, format_bytes, inspect_system, open_with_shell, run_zip_logs,
 };
 use crate::theme::{
     AMIGA_AMBER, AMIGA_AMBER_HOVER, BEVEL_HIGHLIGHT, BOTTOM_BAR_BG, C64_CYAN, CANVAS_BG,
@@ -131,6 +131,72 @@ struct DlssPopup {
     accepted: bool,
 }
 
+/// Where the hardware check stands. Until one is back, `hw` may be a stand-in that says nothing of
+/// the card (no warning, no Windows build), so nothing that acts on it is done: no start, no
+/// preset, no repair, no Stability Guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeState {
+    /// The newest check asked for, by its number, is on its way.
+    Pending { number: u64 },
+    /// `hw` is what the last check found.
+    Ready,
+    /// The last check ended without a result. `hw` says so the way it says that no card passed,
+    /// so the game is not started.
+    Failed,
+}
+
+/// What one hardware check found, on a thread of its own.
+struct ProbeResult {
+    adapter: AdapterProbe,
+    hw: HardwareProbe,
+    /// With the NVIDIA driver's version ([`OptiScan::nvidia_driver`]).
+    opti: OptiScan,
+}
+
+impl ProbeResult {
+    /// The whole check, the files as `cfg` and `settings.ini`'s cache folder `pipelines` say.
+    fn detect(cfg: &LauncherConfig, pipelines: &str) -> Self {
+        let adapter = AdapterProbe::detect();
+        let hw = inspect_system(&adapter, cfg, pipelines);
+        let nvidia_driver = if hw.gpu_vendor == GpuVendor::Nvidia {
+            detect_nvidia_driver()
+        } else {
+            None
+        };
+        let game_dir = cfg.valid_game_exe().and_then(|p| p.parent().map(Path::to_path_buf));
+        let opti = scan_optiscaler(&cfg.resolved_runtime_root(), game_dir.as_deref(), nvidia_driver);
+        Self { adapter, hw, opti }
+    }
+}
+
+/// A check's result, or why it has none, under the number it was asked for with.
+type ProbeSlot = Arc<Mutex<Option<(u64, Result<ProbeResult, String>)>>>;
+
+/// Leaves a check's result for the UI thread, unless a newer check's is already there.
+fn deliver_probe(slot: &ProbeSlot, number: u64, done: Result<ProbeResult, String>) {
+    let mut there = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if there.as_ref().is_none_or(|(newest, _)| *newest < number) {
+        *there = Some((number, done));
+    }
+}
+
+/// A panic's message, where it has one.
+fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
+    let said = panic
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| panic.downcast_ref::<String>().cloned());
+    format!("panic: {}", said.unwrap_or_default())
+}
+
+/// What the launcher's start found of its two files. What is done with them needs the first
+/// hardware check's result ([`LegendApp::first_look`]).
+#[derive(Debug, Clone, Copy)]
+struct Startup {
+    cfg_existed: bool,
+    ini_existed: bool,
+}
+
 pub struct LegendApp {
     tab: Tab,
     gfx_view: GfxView,
@@ -142,6 +208,17 @@ pub struct LegendApp {
     gfx: GraphicsSettings,
     hw: HardwareProbe,
     opti: OptiScan,
+    probe: ProbeState,
+    /// The number of the newest hardware check asked for.
+    probe_number: u64,
+    probe_slot: ProbeSlot,
+    /// The settings the newest check read the files with. Where they changed while it ran, the
+    /// files are read again when it is back.
+    probe_made_for: Option<(LauncherConfig, String)>,
+    /// What the last check found of the cards; none before the first is back.
+    adapter: Option<AdapterProbe>,
+    /// Waits for the first check's result.
+    startup: Option<Startup>,
     dirty_settings: bool,
     status_line: String,
     status_is_error: bool,
@@ -181,70 +258,15 @@ impl LegendApp {
         apply_workbench_style(&cc.egui_ctx);
         cc.egui_ctx.set_zoom_factor(initial_zoom);
 
-        let (mut cfg, cfg_path, cfg_existed) = LauncherConfig::load_with_status();
+        let (cfg, cfg_path, cfg_existed) = LauncherConfig::load_with_status();
         let lang = cfg.ui_language.unwrap_or_else(UiLang::detect_system);
         let ini_path = cfg.resolved_settings_ini();
         let ini_existed = ini_path.is_file();
-        let mut ini = SettingsIniFile::load_or_default(&ini_path).unwrap_or_default();
-        let mut gfx = GraphicsSettings::from_ini(&ini);
-        let hw = inspect_system(&cfg, &gfx.pipeline_cache_dir);
-
-        let mut status_line = String::new();
-        if hw.gpu_warning.is_some() {
-            status_line = "D3D12 hardware check failed — see System for details.".to_owned();
-        } else if !cfg_existed && !ini_existed {
-            let initial_preset = default_preset_for_hardware(&hw);
-            apply_preset(initial_preset, &hw, &mut cfg, &mut gfx);
-            cfg.active_preset = Some(initial_preset);
-            cfg.active_preset_revision = CURRENT_PRESET_REVISION;
-            let _ = cfg.save(&cfg_path);
-            gfx.apply_to_ini(&mut ini);
-            let _ = ini.save(&ini_path);
-        } else {
-            let migrated = migrate_active_preset_if_needed(&hw, &mut cfg, &mut gfx);
-            let fixes = sanitize_for_stability(&hw, &mut cfg, &mut gfx);
-            let waited = cfg.preset_waits_for_dlss;
-            let dlss_given = give_preset_dlss(&hw, &mut cfg, &mut gfx);
-            if migrated.is_some() || !fixes.is_empty() || dlss_given || waited != cfg.preset_waits_for_dlss {
-                let _ = cfg.save(&cfg_path);
-                gfx.apply_to_ini(&mut ini);
-                let _ = ini.save(&ini_path);
-                status_line = match (migrated, fixes.len()) {
-                    (Some(preset), 0) => format!(
-                        "Updated preset \"{}\" to v{LEGEND_VERSION} defaults.",
-                        preset.title()
-                    ),
-                    (Some(preset), n) => format!(
-                        "Updated preset \"{}\" and auto-repaired {n} setting(s).",
-                        preset.title()
-                    ),
-                    (None, 0) => String::new(),
-                    (None, n) => format!("Stability Guard auto-repaired {n} setting(s)."),
-                };
-            }
-        }
-
-        gfx.engine_lowest = EngineLowest::Keep;
-        let settings_audit = if ini_existed {
-            audit_settings_ini(&ini, &hw)
-        } else {
-            SettingsIniAudit::default()
-        };
-        if hw.gpu_warning.is_none() && settings_audit.needs_attention() {
-            status_line = format!("settings.ini: {}", settings_audit.short_summary());
-        }
+        let ini = SettingsIniFile::load_or_default(&ini_path).unwrap_or_default();
+        let gfx = GraphicsSettings::from_ini(&ini);
 
         let icon_tex = load_texture(&cc.egui_ctx, "legend_icon", ICON_PNG);
         let update_state = Arc::new(Mutex::new(UpdateCheckState::Idle));
-        let nvidia_driver = if hw.gpu_vendor == GpuVendor::Nvidia {
-            detect_nvidia_driver()
-        } else {
-            None
-        };
-        let game_dir = cfg
-            .valid_game_exe()
-            .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
-        let opti = scan_optiscaler(&cfg.resolved_runtime_root(), game_dir.as_deref(), nvidia_driver);
 
         let mut app = Self {
             tab: Tab::Play,
@@ -255,10 +277,17 @@ impl LegendApp {
             ini,
             ini_path,
             gfx,
-            hw,
-            opti,
+            // A stand-in until the check below is back.
+            hw: HardwareProbe::default(),
+            opti: OptiScan::default(),
+            probe: ProbeState::Pending { number: 0 },
+            probe_number: 0,
+            probe_slot: Arc::default(),
+            probe_made_for: None,
+            adapter: None,
+            startup: Some(Startup { cfg_existed, ini_existed }),
             dirty_settings: false,
-            status_line,
+            status_line: String::new(),
             status_is_error: false,
             icon_tex,
             update_state,
@@ -271,7 +300,7 @@ impl LegendApp {
             preview_intro_active: Arc::new(AtomicBool::new(false)),
             confirm_clear: None,
             import_dialog: None,
-            settings_audit,
+            settings_audit: SettingsIniAudit::default(),
             settings_audit_dismissed: false,
             cleanup_dialog: None,
             preset_help: None,
@@ -279,14 +308,146 @@ impl LegendApp {
             pending_launch,
         };
 
+        app.start_probe(&cc.egui_ctx);
         if app.cfg.check_updates_on_startup {
             app.trigger_update_check(cc.egui_ctx.clone());
         }
-        if app.hw.gpu_warning.is_none() {
-            app.sync_optiscaler_coupling();
-        }
 
         app
+    }
+
+    /// Starts a hardware check on a thread of its own: the window opens, and stays responsive,
+    /// while a driver takes its time over the D3D12 devices.
+    fn start_probe(&mut self, ctx: &egui::Context) {
+        let (cfg, pipelines) = (self.cfg.clone(), self.gfx.pipeline_cache_dir.clone());
+        self.start_probe_with(ctx, move || ProbeResult::detect(&cfg, &pipelines));
+    }
+
+    /// Starts `work` as the newest hardware check. What it finds is taken by
+    /// [`Self::poll_background_results`]; one that ends without a result (it panicked, or no thread
+    /// could be made for it) leaves why, and the check counts as failed.
+    fn start_probe_with(&mut self, ctx: &egui::Context, work: impl FnOnce() -> ProbeResult + Send + 'static) {
+        self.probe_number += 1;
+        let number = self.probe_number;
+        self.probe = ProbeState::Pending { number };
+        self.probe_made_for = Some((self.cfg.clone(), self.gfx.pipeline_cache_dir.clone()));
+        let (slot, ctx) = (self.probe_slot.clone(), ctx.clone());
+        let started = std::thread::Builder::new()
+            .name("legend-hardware-check".to_owned())
+            .spawn(move || {
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                    .map_err(|panic| panic_text(panic.as_ref()));
+                deliver_probe(&slot, number, done);
+                ctx.request_repaint();
+            });
+        if let Err(e) = started {
+            deliver_probe(&self.probe_slot, number, Err(e.to_string()));
+        }
+    }
+
+    /// Whether a hardware check is on its way: until it is back nothing that acts on `hw` is done.
+    fn probe_pending(&self) -> bool {
+        matches!(self.probe, ProbeState::Pending { .. })
+    }
+
+    /// Takes what the newest hardware check found. The first one does what the start waited for
+    /// ([`Self::first_look`]); a later one is a rescan.
+    fn take_probe(&mut self, done: Result<ProbeResult, String>) {
+        let made_for = self.probe_made_for.take();
+        let failed = done.is_err();
+        let found = done.unwrap_or_else(|why| ProbeResult {
+            adapter: AdapterProbe::without_result(format!("{}\n({why})", strings(self.lang).probe_failed)),
+            hw: HardwareProbe::default(),
+            opti: OptiScan::default(),
+        });
+        let current = (self.cfg.clone(), self.gfx.pipeline_cache_dir.clone());
+        let (hw, opti) = if !failed && made_for.as_ref() == Some(&current) {
+            (found.hw, found.opti)
+        } else {
+            // Read for other folders than there are now, or not at all: the files are read again.
+            let hw = inspect_system(&found.adapter, &self.cfg, &self.gfx.pipeline_cache_dir);
+            let root = self.cfg.resolved_runtime_root();
+            (hw, scan_optiscaler(&root, self.game_dir().as_deref(), found.opti.nvidia_driver))
+        };
+        self.adapter = Some(found.adapter);
+        self.probe = if failed { ProbeState::Failed } else { ProbeState::Ready };
+        match self.startup.take() {
+            Some(startup) => {
+                self.hw = hw;
+                self.opti = opti;
+                self.first_look(startup);
+            }
+            None => {
+                self.nv_heap_pending |= self.hw.needs_nvidia_shader_heap_fix();
+                self.hw = hw;
+                self.opti = opti;
+                self.settle_preset();
+                self.nv_heap_pending = self.hw.heap_action(self.nv_heap_pending) != HeapAction::Ready;
+                self.settings_audit = audit_settings_ini(&self.ini, &self.hw);
+                if !failed {
+                    self.sync_optiscaler_coupling();
+                    self.set_status("Hardware, runtime DLLs, and cache refreshed.", false);
+                }
+            }
+        }
+        if failed {
+            self.set_status(strings(self.lang).probe_failed, true);
+        }
+    }
+
+    /// What the start waited for the first hardware check for, done once: a first preset where
+    /// neither file was there, else the preset's update and the Stability Guard's repairs; then the
+    /// check of `settings.ini` and OptiScaler's coupling.
+    fn first_look(&mut self, startup: Startup) {
+        if self.hw.gpu_warning.is_some() {
+            self.set_status("D3D12 hardware check failed — see System for details.", false);
+        } else if !startup.cfg_existed && !startup.ini_existed {
+            let initial_preset = default_preset_for_hardware(&self.hw);
+            apply_preset(initial_preset, &self.hw, &mut self.cfg, &mut self.gfx);
+            self.cfg.active_preset = Some(initial_preset);
+            self.cfg.active_preset_revision = CURRENT_PRESET_REVISION;
+            let _ = self.cfg.save(&self.cfg_path);
+            self.gfx.apply_to_ini(&mut self.ini);
+            let _ = self.ini.save(&self.ini_path);
+        } else {
+            let migrated = migrate_active_preset_if_needed(&self.hw, &mut self.cfg, &mut self.gfx);
+            let fixes = sanitize_for_stability(&self.hw, &mut self.cfg, &mut self.gfx);
+            let waited = self.cfg.preset_waits_for_dlss;
+            let dlss_given = give_preset_dlss(&self.hw, &mut self.cfg, &mut self.gfx);
+            if migrated.is_some() || !fixes.is_empty() || dlss_given || waited != self.cfg.preset_waits_for_dlss {
+                let _ = self.cfg.save(&self.cfg_path);
+                self.gfx.apply_to_ini(&mut self.ini);
+                let _ = self.ini.save(&self.ini_path);
+                let said = match (migrated, fixes.len()) {
+                    (Some(preset), 0) => format!(
+                        "Updated preset \"{}\" to v{LEGEND_VERSION} defaults.",
+                        preset.title()
+                    ),
+                    (Some(preset), n) => format!(
+                        "Updated preset \"{}\" and auto-repaired {n} setting(s).",
+                        preset.title()
+                    ),
+                    (None, 0) => String::new(),
+                    (None, n) => format!("Stability Guard auto-repaired {n} setting(s)."),
+                };
+                if !said.is_empty() {
+                    self.set_status(said, false);
+                }
+            }
+        }
+
+        self.gfx.engine_lowest = EngineLowest::Keep;
+        self.settings_audit = if startup.ini_existed {
+            audit_settings_ini(&self.ini, &self.hw)
+        } else {
+            SettingsIniAudit::default()
+        };
+        if self.hw.gpu_warning.is_none() {
+            if self.settings_audit.needs_attention() {
+                self.set_status(format!("settings.ini: {}", self.settings_audit.short_summary()), false);
+            }
+            self.sync_optiscaler_coupling();
+        }
     }
 
     fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
@@ -299,7 +460,8 @@ impl LegendApp {
     }
 
     fn can_launch(&self) -> bool {
-        self.has_valid_game()
+        self.probe == ProbeState::Ready
+            && self.has_valid_game()
             && !self.hw.missing_win10_agility_sdk()
             && self.hw.gpu_warning.is_none()
     }
@@ -332,9 +494,15 @@ impl LegendApp {
             })
     }
 
+    /// Reads the files again for the card the last hardware check found; the cards are not asked
+    /// again (that is [`Self::start_probe`]). Before the first check is back there is nothing to
+    /// read them for: it reads them itself.
     fn refresh_probe(&mut self) {
+        let Some(adapter) = &self.adapter else {
+            return;
+        };
         self.nv_heap_pending |= self.hw.needs_nvidia_shader_heap_fix();
-        self.hw = inspect_system(&self.cfg, &self.gfx.pipeline_cache_dir);
+        self.hw = inspect_system(adapter, &self.cfg, &self.gfx.pipeline_cache_dir);
         self.settle_preset();
         self.nv_heap_pending = self.hw.heap_action(self.nv_heap_pending) != HeapAction::Ready;
         self.settings_audit = audit_settings_ini(&self.ini, &self.hw);
@@ -384,7 +552,8 @@ impl LegendApp {
     }
 
     fn save_all(&mut self) -> bool {
-        if self.hw.gpu_warning.is_none() {
+        // Not on a stand-in for the card: it would take Reflex from an NVIDIA card, say.
+        if !self.probe_pending() && self.hw.gpu_warning.is_none() {
             let _ = sanitize_for_stability(&self.hw, &mut self.cfg, &mut self.gfx);
         }
         if !self.write_settings() {
@@ -433,6 +602,9 @@ impl LegendApp {
     }
 
     fn apply_selected_preset(&mut self, preset: HardwarePreset) {
+        if self.probe_pending() {
+            return;
+        }
         apply_preset(preset, &self.hw, &mut self.cfg, &mut self.gfx);
         self.cfg.active_preset = Some(preset);
         self.cfg.active_preset_revision = CURRENT_PRESET_REVISION;
@@ -442,6 +614,9 @@ impl LegendApp {
     }
 
     fn apply_nv_heap_fix_now(&mut self) -> bool {
+        if self.probe_pending() {
+            return false;
+        }
         // A manual repair button can have a stale probe. Launch already refreshed on save.
         self.refresh_probe();
         self.check_nv_heap(Self::offer_nv_heap_repair, Self::refresh_probe)
@@ -553,6 +728,9 @@ impl LegendApp {
     }
 
     fn open_dlss_popup(&mut self) {
+        if self.probe_pending() {
+            return;
+        }
         self.dlss_work.forget();
         self.dlss_popup = Some(DlssPopup::default());
     }
@@ -657,6 +835,13 @@ impl LegendApp {
     }
 
     fn poll_background_results(&mut self) {
+        // Only the newest check counts; an older one's result is dropped.
+        let probed = self.probe_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some((number, done)) = probed
+            && self.probe == (ProbeState::Pending { number })
+        {
+            self.take_probe(done);
+        }
         let taken = self
             .zip_logs_result
             .lock()
@@ -677,7 +862,7 @@ impl LegendApp {
     }
 
     fn handle_launch_click(&mut self, ctx: &egui::Context) {
-        if self.dlss_still_comes() {
+        if self.probe_pending() || self.dlss_still_comes() {
             return;
         }
         if !self.save_all() || self.hw.gpu_warning.is_some() {
@@ -954,6 +1139,8 @@ impl LegendApp {
             // Left: single status dot + human-readable status message
             let (dot_color, default_msg) = if self.status_is_error {
                 (LED_ERR, self.status_line.clone())
+            } else if self.probe_pending() {
+                (LED_WARN, s.probe_checking.to_owned())
             } else if !self.status_line.is_empty() {
                 (
                     if can_launch { LED_OK } else { LED_WARN },
@@ -1043,9 +1230,7 @@ impl LegendApp {
                             spawn_preview_window(self.preview_intro_active.clone());
                         }
                         if ui.button(s.quick_rescan).clicked() {
-                            self.refresh_probe();
-                            self.sync_optiscaler_coupling();
-                            self.set_status("Hardware, runtime DLLs, and cache refreshed.", false);
+                            self.start_probe(ctx);
                         }
                         if ui.button(s.quick_open_data).clicked() {
                             let data = self.cfg.resolved_data_dir();
@@ -1067,7 +1252,9 @@ impl LegendApp {
                     self.handle_launch_click(ctx);
                 }
                 if !can_launch {
-                    let reason = if self.hw.missing_win10_agility_sdk() {
+                    let reason = if self.probe_pending() {
+                        s.probe_checking
+                    } else if self.hw.missing_win10_agility_sdk() {
                         "Place D3D12\\D3D12Core.dll (Agility SDK 1.620) beside Legend-FAC.exe (required on Windows 10)"
                     } else if let Some(message) = &self.hw.gpu_warning {
                         message.as_str()
@@ -1248,8 +1435,14 @@ impl LegendApp {
         ui.add_space(4.0);
 
         // Same presets and active-setup overview as the ready Play page.
+        let pending = self.probe_pending();
         ui.columns(2, |cols| {
-            cols[0].vertical(|ui| self.draw_presets_card(ui));
+            cols[0].vertical(|ui| {
+                if pending {
+                    ui.disable();
+                }
+                self.draw_presets_card(ui);
+            });
             cols[1].vertical(|ui| self.draw_summary_card(ui));
         });
     }
@@ -1305,19 +1498,23 @@ impl LegendApp {
         // Hardware readiness pills
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-            led_pill(
-                ui,
-                "GPU",
-                &self.hw.short_gpu_label(),
-                if self.hw.gpu_warning.is_some() {
-                    LedStatus::Error
-                } else if self.hw.vram_bytes > 0 {
-                    LedStatus::Ok
-                } else {
-                    LedStatus::Warn
-                },
-                Some(self.hw.gpu_warning.as_deref().unwrap_or(&self.hw.gpu_name)),
-            );
+            if self.probe_pending() {
+                led_pill(ui, "GPU", s.probe_checking, LedStatus::Info, None);
+            } else {
+                led_pill(
+                    ui,
+                    "GPU",
+                    &self.hw.short_gpu_label(),
+                    if self.hw.gpu_warning.is_some() {
+                        LedStatus::Error
+                    } else if self.hw.vram_bytes > 0 {
+                        LedStatus::Ok
+                    } else {
+                        LedStatus::Warn
+                    },
+                    Some(self.hw.gpu_warning.as_deref().unwrap_or(&self.hw.gpu_name)),
+                );
+            }
             led_pill(
                 ui,
                 "RAM",
@@ -1401,8 +1598,13 @@ impl LegendApp {
         }
 
         // Two-column dashboard: Left = 4 Presets + optional attention banner; Right = Active Setup
+        let pending = self.probe_pending();
         ui.columns(2, |cols| {
             cols[0].vertical(|ui| {
+                // Presets and repairs wait for the hardware check.
+                if pending {
+                    ui.disable();
+                }
                 self.draw_presets_card(ui);
 
                 if self.hw.missing_win10_agility_sdk() {
@@ -1717,6 +1919,10 @@ impl LegendApp {
             }
         });
         ui.add_space(6.0);
+        // What the card can take, and what is there for it, is known once the hardware check is back.
+        if self.probe_pending() {
+            ui.disable();
+        }
         if self.gfx_view == GfxView::Upscalers {
             ui.columns(2, |cols| {
                 cols[0].vertical(|ui| {
@@ -2196,6 +2402,10 @@ impl LegendApp {
     /// Runs the file-backed export or import for `path` without opening an OS dialog.
     fn share_preset_at(&mut self, path: &Path, import: bool) {
         use larp_hle::settings::presets;
+        // The import's VRAM guard needs the card.
+        if import && self.probe_pending() {
+            return;
+        }
         let settings = self.cfg.resolved_settings_ini();
         let controls = self.cfg.resolved_controls_ini();
         let targets = ImportTargets::for_config(&self.cfg);
@@ -2652,6 +2862,9 @@ impl LegendApp {
     /// off whenever OptiFG is on. Switching OptiScaler off restores what the
     /// player had before.
     fn sync_optiscaler_coupling(&mut self) {
+        if self.probe_pending() {
+            return;
+        }
         let active = self.opti.state == OptiState::Active;
         let mut changed = false;
         match (active, self.cfg.optiscaler_saved.is_some()) {
@@ -2981,9 +3194,7 @@ impl LegendApp {
                             spawn_preview_window(self.preview_intro_active.clone());
                         }
                         if steel_button(ui, s.sys_rescan_btn).clicked() {
-                            self.refresh_probe();
-                            self.sync_optiscaler_coupling();
-                            self.set_status("Hardware, runtime DLLs, and cache refreshed.", false);
+                            self.start_probe(&ui.ctx().clone());
                         }
                     });
                 });
@@ -3462,6 +3673,8 @@ impl LegendApp {
         let text = |text: &str| egui::RichText::new(text).size(12.0).color(TEXT_SECONDARY);
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let (mut install, mut recheck, mut use_dlss, mut open) = (false, false, false, None);
+        // A rescan is on its way: what is missing is known once it is back.
+        let known = !self.probe_pending();
 
         egui::Window::new(t.title)
             .collapsible(false)
@@ -3495,7 +3708,7 @@ impl LegendApp {
                         ui.horizontal(|ui| {
                             let name = self.gfx.upscaler.to_uppercase();
                             ui.label(text(&format!("{} {name}", t.upscaler_is)));
-                            use_dlss = steel_button(ui, t.use_dlss).clicked();
+                            use_dlss = ui.add_enabled_ui(known, |ui| steel_button(ui, t.use_dlss).clicked()).inner;
                         });
                     }
                 } else {
@@ -3517,7 +3730,7 @@ impl LegendApp {
                         );
                     } else {
                         let update = self.update_on_its_way();
-                        ui.add_enabled_ui(popup.accepted && update.is_none(), |ui| {
+                        ui.add_enabled_ui(popup.accepted && update.is_none() && known, |ui| {
                             install = orange_button(ui, t.download).clicked();
                         });
                         if let Some(stage) = update {
@@ -3587,6 +3800,10 @@ impl LegendApp {
     }
 
     fn pick_import_source(&mut self) {
+        // The import checks settings.ini's keys against the card.
+        if self.probe_pending() {
+            return;
+        }
         let Some(picked) = rfd::FileDialog::new()
             .set_title("Select another Legend / larp installation (read-only)")
             .pick_folder()
@@ -3606,6 +3823,7 @@ impl LegendApp {
         };
         let mut keep_open = true;
         let mut run_import = false;
+        let known = !self.probe_pending();
         egui::Window::new("Import Saves & Settings")
             .collapsible(false)
             .resizable(false)
@@ -3657,9 +3875,8 @@ impl LegendApp {
                     );
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if amber_cta_button(ui, "Import (Backup)", plan.any_selected()).clicked()
-                            && plan.any_selected()
-                        {
+                        let ready = plan.any_selected() && known;
+                        if amber_cta_button(ui, "Import (Backup)", ready).clicked() && ready {
                             run_import = true;
                         }
                         if steel_button(ui, "Cancel").clicked() {
@@ -3745,6 +3962,7 @@ impl LegendApp {
         };
         let mut keep_open = true;
         let mut run_cleanup = false;
+        let known = !self.probe_pending();
 
         egui::Window::new("Clean settings.ini (Backup First)")
             .collapsible(false)
@@ -3831,7 +4049,8 @@ impl LegendApp {
                     );
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if amber_cta_button(ui, "Clean (Backup)", true).clicked() {
+                        // The Stability Guard's repairs need the card.
+                        if amber_cta_button(ui, "Clean (Backup)", known).clicked() && known {
                             run_cleanup = true;
                         }
                         if steel_button(ui, "Ignore").clicked() {
@@ -4175,8 +4394,14 @@ mod layout_tests {
                 ini: SettingsIniFile::default(),
                 ini_path: PathBuf::from(r"C:\Legend\data\7952987A\settings.ini"),
                 gfx,
+                adapter: Some(AdapterProbe::of(&hw)),
                 hw,
                 opti: OptiScan::default(),
+                probe: ProbeState::Ready,
+                probe_number: 0,
+                probe_slot: Arc::default(),
+                probe_made_for: None,
+                startup: None,
                 dirty_settings: true,
                 status_line: "Stability Guard auto-repaired 3 setting(s) — layout test status line."
                     .to_owned(),
@@ -4882,6 +5107,220 @@ mod layout_tests {
         assert_eq!(on_disk(&app), (false, "dlss".to_owned()));
         assert_eq!(app.cfg.active_preset, Some(HardwarePreset::AutoRecommended));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// An app with the game chosen whose two files lie in a folder of its own.
+    fn app_in(tag: &str, hw: HardwareProbe) -> (LegendApp, PathBuf) {
+        let root = std::env::temp_dir().join(format!("legend_probe_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cfg = LauncherConfig {
+            game_exe: std::env::current_exe().unwrap().to_string_lossy().into_owned(),
+            data_dir: root.join("data").to_string_lossy().into_owned(),
+            ..LauncherConfig::default()
+        };
+        let ini_path = cfg.resolved_settings_ini();
+        std::fs::create_dir_all(ini_path.parent().unwrap()).unwrap();
+        let mut app = LegendApp::for_layout_test(cfg, GraphicsSettings::default(), hw, UiLang::En);
+        app.cfg_path = root.join("legend-launcher.json");
+        app.ini_path = ini_path;
+        (app, root)
+    }
+
+    /// A hardware check that finds `hw`.
+    fn finds(hw: &HardwareProbe) -> impl FnOnce() -> ProbeResult + Send + use<> {
+        let hw = hw.clone();
+        move || ProbeResult { adapter: AdapterProbe::of(&hw), hw, opti: OptiScan::default() }
+    }
+
+    /// Takes the hardware check's result once it is there, as each frame does.
+    fn wait_for_probe(app: &mut LegendApp) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while app.probe_pending() {
+            assert!(std::time::Instant::now() < until, "the hardware check never came back");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            app.poll_background_results();
+        }
+    }
+
+    /// Waits until a check that is no longer the newest has left its result.
+    fn wait_for_slot(app: &LegendApp) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while app.probe_slot.lock().unwrap().is_none() {
+            assert!(std::time::Instant::now() < until, "the older check never ended");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// Before the hardware check is back the card is a stand-in with no warning and no Windows
+    /// build: nothing may start the game or act on it, and every way there says why.
+    #[test]
+    fn nothing_acts_on_the_card_before_the_hardware_check_is_back() {
+        let hw = nvidia_missing_dlls(16);
+        let (mut app, root) = app_in("pending", hw.clone());
+        assert!(app.can_launch());
+        let ctx = egui::Context::default();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let check = finds(&hw);
+        app.start_probe_with(&ctx, move || {
+            let _ = wait.recv();
+            check()
+        });
+        app.hw = HardwareProbe::default();
+        assert!(app.probe_pending() && !app.can_launch());
+        app.handle_launch_click(&ctx);
+        assert!(app.pending_launch.lock().unwrap().is_none());
+        app.apply_selected_preset(HardwarePreset::MaxFps);
+        assert_eq!(app.cfg.active_preset, None);
+        app.open_dlss_popup();
+        assert!(app.dlss_popup.is_none());
+        assert!(!app.apply_nv_heap_fix_now());
+        // A save on the way does not let the Stability Guard judge the stand-in.
+        app.gfx.reflex = "on".to_owned();
+        assert!(app.save_all());
+        assert_eq!(app.gfx.reflex, "on");
+
+        go.send(()).unwrap();
+        wait_for_probe(&mut app);
+        assert_eq!((app.probe, app.hw.gpu_name.as_str()), (ProbeState::Ready, "NVIDIA GeForce RTX 4080"));
+        assert!(app.can_launch());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The preset's update and the Stability Guard's repairs the start waited for are done with the
+    /// first result, and a rescan does not do them again.
+    #[test]
+    fn the_first_hardware_check_does_what_the_start_waited_for_once() {
+        let amd = HardwareProbe {
+            gpu_name: "AMD Radeon RX 7900 XTX".to_owned(),
+            gpu_vendor: GpuVendor::Amd,
+            nvidia_shader_heap_mb: None,
+            ..nvidia_missing_dlls(24)
+        };
+        let (mut app, root) = app_in("first", HardwareProbe::default());
+        app.cfg.active_preset = Some(HardwarePreset::LowLatency);
+        app.cfg.active_preset_revision = 0;
+        app.gfx.reflex = "on".to_owned();
+        // As `new` leaves it.
+        app.adapter = None;
+        app.startup = Some(Startup { cfg_existed: true, ini_existed: true });
+        let ctx = egui::Context::default();
+        app.start_probe_with(&ctx, finds(&amd));
+        wait_for_probe(&mut app);
+        assert_eq!(app.probe, ProbeState::Ready);
+        assert_eq!(app.cfg.active_preset_revision, CURRENT_PRESET_REVISION);
+        assert_eq!(app.gfx.reflex, "default", "NVIDIA Reflex is reset on the Radeon");
+        let saved: LauncherConfig = serde_json::from_str(&std::fs::read_to_string(&app.cfg_path).unwrap()).unwrap();
+        assert_eq!(saved.active_preset_revision, CURRENT_PRESET_REVISION);
+
+        // What only the first does is seen to be left alone by the second.
+        app.cfg.active_preset_revision = 0;
+        app.gfx.reflex = "on".to_owned();
+        app.start_probe_with(&ctx, finds(&amd));
+        wait_for_probe(&mut app);
+        assert_eq!((app.cfg.active_preset_revision, app.gfx.reflex.as_str()), (0, "on"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Only the newest check counts: an older one that ends later, or sooner, changes nothing.
+    #[test]
+    fn only_the_newest_hardware_check_counts() {
+        let old = HardwareProbe { gpu_name: "NVIDIA GeForce RTX 3060 Ti".to_owned(), ..nvidia_missing_dlls(8) };
+        let new = nvidia_missing_dlls(16);
+        let (mut app, root) = app_in("newest", new.clone());
+        let ctx = egui::Context::default();
+        let blocked = |hw: &HardwareProbe| {
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            let check = finds(hw);
+            (go, move || {
+                let _ = wait.recv();
+                check()
+            })
+        };
+
+        // The older one ends last.
+        let (go, late) = blocked(&old);
+        app.start_probe_with(&ctx, late);
+        app.start_probe_with(&ctx, finds(&new));
+        wait_for_probe(&mut app);
+        go.send(()).unwrap();
+        wait_for_slot(&app);
+        app.poll_background_results();
+        assert_eq!((app.probe, app.hw.gpu_name.as_str()), (ProbeState::Ready, "NVIDIA GeForce RTX 4080"));
+
+        // The older one ends first.
+        app.start_probe_with(&ctx, finds(&old));
+        let (go, late) = blocked(&new);
+        app.start_probe_with(&ctx, late);
+        wait_for_slot(&app);
+        app.poll_background_results();
+        assert!(app.probe_pending());
+        go.send(()).unwrap();
+        wait_for_probe(&mut app);
+        assert_eq!(app.hw.gpu_name, "NVIDIA GeForce RTX 4080");
+
+        // Nor does a result left late push out a newer one not taken yet.
+        let slot = ProbeSlot::default();
+        deliver_probe(&slot, 2, Err("newer".to_owned()));
+        deliver_probe(&slot, 1, Err("older".to_owned()));
+        assert!(matches!(slot.lock().unwrap().as_ref(), Some((2, Err(why))) if why == "newer"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A check that ends without a result is no stand-in that lets the game start: it is said, and
+    /// a rescan that works makes all well again.
+    #[test]
+    fn a_hardware_check_that_panics_is_a_failed_one() {
+        let hw = nvidia_missing_dlls(16);
+        let (mut app, root) = app_in("panic", hw.clone());
+        let ctx = egui::Context::default();
+        app.start_probe_with(&ctx, || panic!("the driver went away"));
+        wait_for_probe(&mut app);
+        assert_eq!(app.probe, ProbeState::Failed);
+        assert!(!app.can_launch());
+        let s = strings(UiLang::En);
+        let warning = app.hw.gpu_warning.clone().unwrap_or_default();
+        assert!(warning.starts_with(s.probe_failed) && warning.contains("the driver went away"), "{warning}");
+        assert_eq!((app.status_line.as_str(), app.status_is_error), (s.probe_failed, true));
+        app.handle_launch_click(&ctx);
+        assert!(app.pending_launch.lock().unwrap().is_none());
+
+        app.start_probe_with(&ctx, finds(&hw));
+        wait_for_probe(&mut app);
+        assert_eq!(app.probe, ProbeState::Ready);
+        assert!(app.can_launch());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// While the check runs, every page fits in every language with both fonts, and the status bar
+    /// says what is going on.
+    #[test]
+    fn every_tab_fits_and_says_so_while_the_hardware_check_runs() {
+        let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let size = Vec2::new(DESIGN_WIDTH, DESIGN_HEIGHT);
+        for system_fonts in [false, true] {
+            for lang in UiLang::ALL {
+                for game_exe in [String::new(), exe.clone()] {
+                    let tabs: &[Tab] = if game_exe.is_empty() { &[Tab::Play] } else { &Tab::ALL };
+                    let cfg = LauncherConfig { game_exe, ..LauncherConfig::default() };
+                    let mut app = LegendApp::for_layout_test(cfg, GraphicsSettings::default(), HardwareProbe::default(), lang);
+                    app.probe = ProbeState::Pending { number: 1 };
+                    app.adapter = None;
+                    assert!(!app.can_launch());
+                    for &tab in tabs {
+                        for view in [GfxView::Settings, GfxView::Upscalers] {
+                            app.gfx_view = view;
+                            let (overflow, out) = render_for_test(&mut app, tab, system_fonts, size, 1.0);
+                            let place = format!("{lang:?} fonts {system_fonts} {tab:?}/{view:?}");
+                            assert!(overflow <= 0.5, "{place}: {overflow:.1} pt");
+                            let said = collect_text_rects(&out.shapes)
+                                .iter()
+                                .any(|(text, _, _)| text == strings(lang).probe_checking);
+                            assert!(said, "{place}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     trait FindTextExt {

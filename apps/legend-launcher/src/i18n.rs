@@ -135,6 +135,10 @@ pub struct Strings {
     pub quick_rescan: &'static str,
     pub quick_open_data: &'static str,
     pub quick_open_logs: &'static str,
+    /// Said while the hardware check is on its way; nothing that needs the card is done until then.
+    pub probe_checking: &'static str,
+    /// The hardware check ended without a result (its reason follows on a line of its own).
+    pub probe_failed: &'static str,
 
     // First-run setup checklist (when game_exe not yet selected)
     pub setup_title: &'static str,
@@ -552,6 +556,8 @@ const EN: Strings = Strings {
     quick_rescan: "Rescan Hardware",
     quick_open_data: "Open Data Folder",
     quick_open_logs: "Open Logs Folder",
+    probe_checking: "Checking hardware…",
+    probe_failed: "The hardware check ended without a result. Rescan to try again.",
 
     setup_title: "Set up Legend",
     setup_subtitle: "Legend detects almost everything automatically.",
@@ -657,6 +663,8 @@ const DE: Strings = Strings {
     quick_rescan: "Hardware neu prüfen",
     quick_open_data: "Datenordner öffnen",
     quick_open_logs: "Protokolle öffnen",
+    probe_checking: "Hardware wird geprüft …",
+    probe_failed: "Die Hardwareprüfung endete ohne Ergebnis. Prüfe die Hardware neu, um es noch einmal zu versuchen.",
 
     setup_title: "Legend einrichten",
     setup_subtitle: "Legend erkennt das meiste automatisch.",
@@ -762,6 +770,8 @@ const ES: Strings = Strings {
     quick_rescan: "Reescanear hardware",
     quick_open_data: "Abrir carpeta de datos",
     quick_open_logs: "Abrir registros",
+    probe_checking: "Comprobando el hardware…",
+    probe_failed: "La comprobación del hardware terminó sin resultado. Vuelve a escanear para intentarlo de nuevo.",
 
     setup_title: "Configurar Legend",
     setup_subtitle: "Legend detecta casi todo automáticamente.",
@@ -867,6 +877,8 @@ const FR: Strings = Strings {
     quick_rescan: "Réanalyser le matériel",
     quick_open_data: "Ouvrir dossier Data",
     quick_open_logs: "Ouvrir journaux",
+    probe_checking: "Vérification du matériel…",
+    probe_failed: "La vérification du matériel s'est terminée sans résultat. Relancez l'analyse pour réessayer.",
 
     setup_title: "Configurer Legend",
     setup_subtitle: "Legend détecte presque tout automatiquement.",
@@ -972,6 +984,8 @@ const PT: Strings = Strings {
     quick_rescan: "Reescanear hardware",
     quick_open_data: "Abrir pasta Data",
     quick_open_logs: "Abrir pasta Logs",
+    probe_checking: "Verificando o hardware…",
+    probe_failed: "A verificação do hardware terminou sem resultado. Reescaneie para tentar de novo.",
 
     setup_title: "Configurar Legend",
     setup_subtitle: "O Legend detecta quase tudo automaticamente.",
@@ -1077,6 +1091,8 @@ const PL: Strings = Strings {
     quick_rescan: "Skanuj sprzęt ponownie",
     quick_open_data: "Otwórz folder Data",
     quick_open_logs: "Otwórz folder Logs",
+    probe_checking: "Sprawdzanie sprzętu…",
+    probe_failed: "Sprawdzanie sprzętu zakończyło się bez wyniku. Skanuj ponownie, aby spróbować jeszcze raz.",
 
     setup_title: "Konfiguracja Legend",
     setup_subtitle: "Legend wykrywa prawie wszystko automatycznie.",
@@ -1856,6 +1872,17 @@ mod tests {
                 for pt in b.points {
                     assert!(!pt.is_empty());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn all_languages_say_what_the_hardware_check_is_doing() {
+        let en = strings(UiLang::En);
+        for lang in UiLang::ALL {
+            let s = strings(lang);
+            for (text, english) in [(s.probe_checking, en.probe_checking), (s.probe_failed, en.probe_failed)] {
+                assert!(!text.is_empty() && (lang == UiLang::En || text != english), "{lang:?}: {text:?}");
             }
         }
     }
