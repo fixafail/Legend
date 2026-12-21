@@ -4189,8 +4189,8 @@ impl InFlightUploadGuard {
 
     /// The card has the bytes already: nothing goes up, and the piece cut
     /// from `arena` is free again.
-    fn nothing(self, arena: Option<usize>, offset: u64, len: u64) {
-        OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()).staging.give_back(arena, offset, len);
+    fn nothing(self, arena: Option<usize>) {
+        OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()).staging.taken(arena, 0);
     }
 }
 
@@ -4399,7 +4399,7 @@ fn owned_upload_unlocked(
         }
     }
     if parts.is_empty() {
-        ticket.nothing(arena, offset, len);
+        ticket.nothing(arena);
         return;
     }
     ticket.finish(OwnedSend { copy: shadow.clone(), upload, offset, len, parts, arena });

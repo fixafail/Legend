@@ -73,26 +73,7 @@ struct Usage {
     idle_since: Option<u64>,
 }
 
-fn piece_bytes(len: u64) -> u64 {
-    len.max(1).next_multiple_of(16)
-}
-
 impl Usage {
-    /// Called once per abandoned reservation under the staging lock. An
-    /// outstanding reservation pins the arena even when a newer one filled
-    /// it. Only reclaim a contiguous tail of the current arena. No change
-    /// to the highest fence of submitted pieces.
-    fn abandon(&mut self, used: &mut u64, current: bool, offset: u64, len: u64) {
-        if self.waiting == 0 {
-            return;
-        }
-        self.waiting -= 1;
-        if current && len <= ARENA_PIECE_MOST && offset.checked_add(piece_bytes(len)) == Some(*used) {
-            *used = offset;
-        }
-    }
-
-
     fn reusable(&self, finished: u64) -> bool {
         self.waiting == 0 && self.sent_in <= finished
     }
@@ -136,7 +117,7 @@ impl Staging {
         if len > ARENA_PIECE_MOST {
             return Err(want(true));
         }
-        let piece = piece_bytes(len);
+        let piece = len.max(1).next_multiple_of(16);
         if !self.has_room(piece) {
             let finished = crate::host::finished();
             let free = self
@@ -177,7 +158,7 @@ impl Staging {
         } else {
             self.arenas[i] = arena;
         }
-        let piece = piece_bytes(len);
+        let piece = len.max(1).next_multiple_of(16);
         if !self.has_room(piece) {
             self.current = Some(i);
         }
@@ -223,15 +204,6 @@ impl Staging {
             let usage = &mut self.arenas[i].as_mut().unwrap().usage;
             usage.waiting = usage.waiting.saturating_sub(1);
             usage.sent_in = usage.sent_in.max(number);
-        }
-    }
-
-    /// Release a piece after its last CPU access, only if no copy of it
-    /// was published. Dedicated resources are released by their owner.
-    pub(crate) fn give_back(&mut self, arena: Option<usize>, offset: u64, len: u64) {
-        if let Some(i) = arena {
-            let a = self.arenas[i].as_mut().unwrap();
-            a.usage.abandon(&mut a.used, self.current == Some(i), offset, len);
         }
     }
 
@@ -375,57 +347,6 @@ pub(crate) struct Made {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_a_current_unsent_tail_can_be_cut_again() {
-        for len in [0, 1, 16, 17, ARENA_PIECE_MOST] {
-            let mut u = Usage { waiting: 1, sent_in: 18, idle_since: None };
-            let mut used = 32 + piece_bytes(len);
-            u.abandon(&mut used, true, 32, len);
-            assert_eq!(used, 32);
-            assert!(!u.reusable(17));
-            assert!(u.reusable(18));
-        }
-    }
-
-    #[test]
-    fn abandoning_an_earlier_piece_preserves_later_work_and_inactive_arenas() {
-        let mut u = Usage { waiting: 2, ..Usage::default() };
-        let mut used = 48;
-        u.abandon(&mut used, true, 0, 17);
-        assert_eq!((used, u.waiting), (48, 1));
-        assert!(!u.reusable(u64::MAX));
-        u.abandon(&mut used, false, 32, 1);
-        assert_eq!((used, u.waiting), (48, 0));
-        u.abandon(&mut used, true, 32, 1);
-        assert_eq!(used, 48);
-    }
-
-    #[test]
-    fn abandoned_tails_in_reverse_order_release_exactly_their_own_bytes() {
-        let mut u = Usage { waiting: 2, ..Usage::default() };
-        let mut used = 80;
-        u.abandon(&mut used, true, 64, 1);
-        assert_eq!((used, u.waiting), (64, 1));
-        u.abandon(&mut used, true, 32, 31);
-        assert_eq!((used, u.waiting), (32, 0));
-    }
-
-    #[test]
-    #[ignore = "requires D3D12 upload buffers"]
-    fn abandoned_piece_reuses_offset_and_keeps_a_submitted_prefix() {
-        let mut staging = Staging::new("upload return", |_, _| {});
-        let made = Want { len: 17, own: false, name: "upload return", made: |_, _| {} }.make().unwrap();
-        let first = staging.cut_with(17, made).ok().unwrap();
-        staging.taken(first.arena, 7);
-        let last = staging.cut(19).ok().unwrap();
-        staging.give_back(last.arena, last.offset, 19);
-        let reused = staging.cut(30).ok().unwrap();
-        assert_eq!((reused.arena, reused.offset), (last.arena, 32));
-        assert_eq!(reused.data, last.data);
-        staging.give_back(reused.arena, reused.offset, 30);
-        assert_eq!(staging.arenas[0].as_ref().unwrap().usage.sent_in, 7);
-    }
 
     #[test]
     fn make_for_close_falls_back_to_dedicated_piece_when_arena_fails() {
