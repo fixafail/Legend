@@ -2573,14 +2573,19 @@ impl LegendApp {
                 Ok(r) => {
                     let mut cfg_save_err: Option<String> = None;
                     if r.applied > 0 {
-                        self.reload_ini_from_disk();
-                        // Persist the cleared preset highlight to legend-launcher.json without
-                        // rewriting the freshly imported settings.ini / controls.ini.
-                        if self.cfg.active_preset.take().is_some()
+                        // The imported settings are no preset's: the preset, and its wait for
+                        // DLSS, end before the files are looked at again. Else a look that finds
+                        // DLSS arrived meanwhile ends the wait and sets the preset's DLSS over an
+                        // imported FSR. Persisted to legend-launcher.json without rewriting the
+                        // freshly imported settings.ini / controls.ini.
+                        let had_preset = self.cfg.active_preset.take().is_some();
+                        let waited = std::mem::take(&mut self.cfg.preset_waits_for_dlss);
+                        if (had_preset || waited)
                             && let Err(e) = self.cfg.save(&self.cfg_path)
                         {
                             cfg_save_err = Some(e.to_string());
                         }
+                        self.reload_ini_from_disk();
                     }
                     if let Some(err) = cfg_save_err {
                         self.set_status(
@@ -5806,6 +5811,62 @@ mod layout_tests {
         assert!(ini_after.contains("motion_blur = off"), "ini:\n{ini_after}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An import while a preset waits for DLSS, whose files came meanwhile: the import's look at
+    /// the system finds them, and the imported upscaler stays, also where it is the one the preset
+    /// sets without DLSS (FSR, where its files are there), which the end of the wait would take
+    /// for the preset's own and set DLSS over. The preset and its wait end, in the launcher's file
+    /// too. An import that fails or applies nothing leaves both as they were.
+    #[test]
+    fn an_import_ends_a_preset_that_waits_for_dlss_before_the_files_are_looked_at() {
+        let (mut app, root) = waiting_for_dlss("import_fsr");
+        // No game picked: the test's game folder is where the launcher's controls.ini lies, and an
+        // import writes nothing there.
+        app.cfg.game_exe.clear();
+        let dlss = root.join("dlss");
+        std::fs::create_dir_all(&dlss).unwrap();
+        std::fs::write(dlss.join("nvngx_dlss.dll"), b"MZ").unwrap();
+        app.cfg.dlss_path = dlss.to_string_lossy().into_owned();
+        assert!(!app.hw.dlss_present, "no look at the system found them yet");
+        // What the import's look at the system finds; the preset's upscaler without DLSS there.
+        let found = inspect_system(app.adapter.as_ref().unwrap(), &app.cfg, &app.gfx.pipeline_cache_dir);
+        assert!(found.dlss_present);
+        let (mut cfg, mut without) = (app.cfg.clone(), GraphicsSettings::default());
+        apply_preset(HardwarePreset::AutoRecommended, &HardwareProbe { dlss_present: false, ..found }, &mut cfg, &mut without);
+        let imported = without.upscaler;
+        let still_waits = |app: &LegendApp| {
+            let (waits, _) = saved(app);
+            (app.cfg.active_preset, app.cfg.preset_waits_for_dlss, waits)
+        };
+        let waiting = (Some(HardwarePreset::AutoRecommended), true, true);
+
+        let import = root.join("import.ini");
+        app.share_preset_at(&import, true);
+        assert!(app.status_is_error, "{}", app.status_line);
+        assert_eq!(still_waits(&app), waiting, "a failed import");
+        std::fs::write(&import, "[larp-settings]\nformat = larp-settings\nversion = 1\n\n[settings]\n").unwrap();
+        app.share_preset_at(&import, true);
+        assert_eq!(still_waits(&app), waiting, "an import that applies nothing");
+
+        std::fs::write(
+            &import,
+            format!("[larp-settings]\nformat = larp-settings\nversion = 1\n\n[settings]\nupscaler = {imported}\nmotion_blur = on\n"),
+        )
+        .unwrap();
+        app.share_preset_at(&import, true);
+        assert!(!app.status_is_error, "{}", app.status_line);
+        assert!(app.hw.dlss_present, "the import's look at the system found the files");
+        assert_eq!(still_waits(&app), (None, false, false));
+        let saved_cfg: LauncherConfig = serde_json::from_str(&std::fs::read_to_string(&app.cfg_path).unwrap()).unwrap();
+        assert_eq!(saved_cfg.active_preset, None);
+        let (_, ini) = saved(&app);
+        assert_eq!((ini.upscaler.as_str(), ini.motion_blur.as_str()), (imported.as_str(), "on"));
+        assert_eq!(app.gfx.upscaler, imported);
+        // Nor does a later look.
+        app.refresh_probe();
+        assert_eq!(saved(&app).1.upscaler, imported);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
