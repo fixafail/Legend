@@ -400,3 +400,7 @@ title's code in `shaders.rpf` and read both title sites and the reset that uses 
 own Q3 guard, only where Ray Reconstruction is available at the start, and all of it or nothing. Legend also keeps the title's
 opaque resolve (`4031c6c05fa7ec48`) and the blur after it (`dce085c07b9414b6`) at what the title does, where Fidelity runs them raw:
 raw, bright reflections came out 1.5 to 3 times as bright as the title's.
+
+- **larp-more-better/larp-more-better** (b72e757, #100, GPL-3.0-or-later) provided the separate presentation
+  mutex, adapted for Streamline proxy swap chains only. Legend retains the
+  original graphics queue gate for the native FG pacer.
