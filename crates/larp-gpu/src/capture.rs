@@ -326,11 +326,26 @@ pub struct BenchFrameStats {
     pub delta_p95_ms: f64,
 }
 
+
+// R4 flight diagnostics only. Read process-wide values exactly at the two
+// benchmark boundaries. This includes driver CPU work in this process.
+fn r4_meter(end: bool) {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: pseudo-handle for this process and four separate, live outputs.
+    let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) };
+    let ticks = |v: FILETIME| (u64::from(v.dwHighDateTime) << 32) | u64::from(v.dwLowDateTime);
+    tracing::info!("R4CPU end={end} ok={} user={} kernel={}", ok != 0, ticks(user), ticks(kernel));
+}
+
 /// Begins recording exact present-to-present frame intervals (`dt_us`).
 pub fn bench_start() {
     let mut v = BENCH_DT_US.lock().unwrap_or_else(|e| e.into_inner());
     v.clear();
     v.reserve(8192);
+    r4_meter(false);
     BENCH_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
 }
 
@@ -348,6 +363,7 @@ pub(crate) fn bench_sample(dt_us: u32) {
 /// Stops recording and computes exact global percentiles across all captured frames.
 pub fn bench_finish() -> Option<BenchFrameStats> {
     BENCH_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+    r4_meter(true);
     let raw = {
         let mut v = BENCH_DT_US.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *v)
