@@ -3170,9 +3170,6 @@ fn create() -> windows::core::Result<Host> {
             Type: D3D12_COMMAND_LIST_TYPE_COPY,
             ..Default::default()
         })?;
-        name(&queue, || "R3 GRAPHICS".into());
-        name(&compute, || "R3 COMPUTE".into());
-        name(&copy_queue, || "R3 COPY".into());
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
@@ -11727,16 +11724,6 @@ impl Host {
         Ok(value)
     }
 
-    fn r3_trace(&self, queue: usize, submitted: &[u64; 2], lists: &[Option<ID3D12CommandList>]) {
-        if names_on() {
-            let other = crate::queues::other(queue);
-            let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[queue];
-            // SAFETY: plain query of a live fence.
-            let done = unsafe { self.fences[other].GetCompletedValue() };
-            crate::r3diag::submit(lists, queue, submitted[queue] + 1, waited, done, submitted[other]);
-        }
-    }
-
     /// Sends a submission's `lists` to host queue `queue` and signals its
     /// fence behind them: the value. Counted as sent beside the other
     /// queue's work where that queue has work the card may still run that
@@ -11751,11 +11738,8 @@ impl Host {
         // the signal is sent.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
-            self.r3_trace(queue, submitted, lists);
-            let start_r3 = crate::r3diag::mark(&self.messages);
             // SAFETY: closed lists and our queue.
             self.with_queue(queue, |q| unsafe { q.ExecuteCommandLists(lists) });
-            crate::r3diag::check(&self.messages, start_r3, queue, submitted[queue] + 1);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -11817,11 +11801,8 @@ impl Host {
         let mut start = 0;
         for &end in ends {
             crate::cardzones::sending(self, queue);
-            self.r3_trace(queue, submitted, &lists[start..end]);
-            let start_r3 = crate::r3diag::mark(&self.messages);
             // SAFETY: closed lists and our queue.
             self.with_queue(queue, |q| unsafe { q.ExecuteCommandLists(&lists[start..end]) });
-            crate::r3diag::check(&self.messages, start_r3, queue, submitted[queue] + 1);
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
@@ -11945,17 +11926,6 @@ impl Host {
             self.sends_at.store(done, Ordering::Release);
         }
         done
-    }
-
-    pub(crate) fn r3_map(&self, resource: &ID3D12Resource, tile: u32, tiles: u32, mode: u8) {
-        if !names_on() {return;}
-        let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[0];
-        let f = self.signalled[0].load(Ordering::Acquire) + 1;
-        let sent = self.signalled[1].load(Ordering::Acquire);
-        // SAFETY: query the live compute fence before recording a graphics tile mapping.
-        let done = unsafe { self.fences[1].GetCompletedValue() };
-        let r = resource.as_raw() as usize;
-        tracing::info!("R3M r={r:x} f={f} tile={tile} n={tiles} mode={mode} waited={waited} done={done} sent={sent}");
     }
 
     /// Tile mappings of reserved buffers (`crate::sparse`) go to the

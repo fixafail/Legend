@@ -753,14 +753,6 @@ pub(crate) fn send(host: &crate::host::Host) {
     if geometry_gfx_any && tiles_after_copies() {
         host.tiles_behind_copies();
     }
-    if crate::host::names_on() {
-        for op in &unmaps {
-            host.r3_map(&op.resource, op.tile, op.tiles, 2);
-        }
-        for op in &gfx_maps {
-            host.r3_map(&op.resource, op.tile, op.tiles, u8::from(geometry_gpu_written_map));
-        }
-    }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
     }
