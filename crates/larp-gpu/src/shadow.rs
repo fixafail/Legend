@@ -4166,19 +4166,6 @@ static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     in_flight: 0,
 });
 
-fn r24_tail_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !larp_core::switch::on("LARP_R24_OLD_TAIL"))
-}
-
-pub(crate) fn r24_tail() {
-    let r = {
-        let v = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-        v.staging.r24
-    };
-    tracing::info!("R24 arena enabled={} counters={r:?}", r24_tail_enabled());
-}
-
 /// Notified whenever `Sends::in_flight` drops to 0.
 static OWNED_IN_FLIGHT_DONE: std::sync::Condvar = std::sync::Condvar::new();
 
@@ -4203,12 +4190,7 @@ impl InFlightUploadGuard {
     /// The card has the bytes already: nothing goes up, and the piece cut
     /// from `arena` is free again.
     fn nothing(self, arena: Option<usize>, offset: u64, len: u64) {
-        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e|e.into_inner());
-        if r24_tail_enabled() {
-            sends.staging.give_back(arena, offset, len);
-        } else {
-            sends.staging.taken(arena, 0);
-        }
+        OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()).staging.give_back(arena, offset, len);
     }
 }
 

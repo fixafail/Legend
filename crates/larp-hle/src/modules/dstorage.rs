@@ -917,8 +917,6 @@ fn work(scheduler: &'static Scheduler, leading: bool) {
     crate::modules::placement::background_thread();
     let base = DSTORAGE_BASE_PRIORITY;
     let mut current = base;
-    let mut jobs = 0u64;
-    let mut last_time = r24_time();
     let _ = set_worker_priority(base);
     let mut lanes = scheduler.lock();
     loop {
@@ -973,17 +971,6 @@ fn work(scheduler: &'static Scheduler, leading: bool) {
             larp_gpu::mips::landed(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
-        jobs += 1;
-        if jobs.is_multiple_of(64) {
-            let time = r24_time();
-            if let (Some(a), Some(b)) = (last_time, time) {
-                r24_add(3,b.saturating_sub(a));
-                r24_add(4,64);
-            } else {
-                r24_add(5,1);
-            }
-            last_time = time;
-        }
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion.
         job.request.release_file();
@@ -1606,36 +1593,6 @@ thread_local! {
     static MID_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-// Temporary R2-3 counters. One launch setting, sampled only at the two markers.
-static R24_IO: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
-
-fn r24_reuse() -> bool {
-    static REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *REUSE.get_or_init(|| !larp_core::switch::on("LARP_R24_OLD_SOURCE"))
-}
-
-fn r24_add(i:usize, n:u64) {
-    R24_IO[i].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub(crate) fn r24_io() {
-    let v = R24_IO.each_ref().map(|x| x.load(std::sync::atomic::Ordering::Relaxed));
-    tracing::info!("R24 IO reuse={} counters={v:?}", r24_reuse());
-}
-
-// Aggregate worker CPU time near the previous group of 64 jobs. This misses
-// the last partial group and includes the tail before the first marker.
-fn r24_time() -> Option<u64> {
-    use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
-    let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };4];
-    // SAFETY: pseudo-handle of this thread, four writable FILETIMEs.
-    if unsafe { GetThreadTimes(GetCurrentThread(), &mut t[0], &mut t[1], &mut t[2], &mut t[3]) } == 0 {
-        return None;
-    }
-    Some(t[2..].iter().map(|x| u64::from(x.dwHighDateTime)<<32 | u64::from(x.dwLowDateTime)).sum())
-}
-
 /// Checked-out thread-local scratch buffer that returns to its TLS cell on drop
 /// (shrinking back to [`TLS_SCRATCH_CAP`] if a single large request overshot).
 struct TlsScratch {
@@ -1659,16 +1616,9 @@ impl TlsScratch {
     fn read(request: &Request) -> Result<Self, HRESULT> {
         let len = request.source_size as usize;
         let mut buf = SRC_SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
-        if !r24_reuse() {
-            buf.clear();
-        }
-        let zero = len.saturating_sub(buf.len());
         if len > buf.len() {
             buf.resize(len, 0);
         }
-        r24_add(0,1);
-        r24_add(1,len as u64);
-        r24_add(2,zero as u64);
         let mut data = Self { cell: &SRC_SCRATCH, buf, len };
         read_into(request, &mut data)?;
         Ok(data)
@@ -1691,7 +1641,7 @@ impl std::ops::DerefMut for TlsScratch {
 impl Drop for TlsScratch {
     fn drop(&mut self) {
         let mut buf = std::mem::take(&mut self.buf);
-        if r24_reuse() { buf.truncate(TLS_SCRATCH_CAP); } else { buf.clear(); }
+        buf.truncate(TLS_SCRATCH_CAP);
         if buf.capacity() > TLS_SCRATCH_CAP {
             buf.shrink_to(TLS_SCRATCH_CAP);
         }

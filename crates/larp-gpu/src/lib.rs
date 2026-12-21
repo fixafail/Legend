@@ -136,11 +136,6 @@ pub mod shader_replace;
 pub mod sharpen;
 mod memory;
 mod shadow;
-
-pub fn r24_snapshot() {
-    shadow::r24_tail();
-    sampler::r24_af();
-}
 mod safecopy;
 mod staging;
 #[cfg(feature = "diagnostics")]
