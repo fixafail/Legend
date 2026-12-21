@@ -2745,6 +2745,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         if let (Some(f), Some(r)) = (&from_range, &range) {
             let copies = &ready.copies;
             copies.copy.bind(l);
+            crate::r3diag::write(l.raw_list(), &copies._pool, r.at, r.len, true);
             let quads = (f.len / 16) as u32;
             let groups = quads.div_ceil(64).clamp(1, MOST_GROUPS);
             // SAFETY: an open list; the pool lives as long as the process, both ranges while
@@ -3974,6 +3975,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut before = vec![uav_barrier()];
     if let Some(p) = &post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+    }
+    for (_, range) in &writes {
+        crate::r3diag::write(l.raw_list(), &ready.copies._pool, range.at, range.len, false);
     }
     // SAFETY: an open list; the post-build buffer is new, in the common state.
     unsafe { l4.ResourceBarrier(&before) };

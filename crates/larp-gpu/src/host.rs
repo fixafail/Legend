@@ -11947,6 +11947,17 @@ impl Host {
         done
     }
 
+    pub(crate) fn r3_map(&self, resource: &ID3D12Resource, tile: u32, tiles: u32, mode: u8) {
+        if !names_on() {return;}
+        let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[0];
+        let f = self.signalled[0].load(Ordering::Acquire) + 1;
+        let sent = self.signalled[1].load(Ordering::Acquire);
+        // SAFETY: query the live compute fence before recording a graphics tile mapping.
+        let done = unsafe { self.fences[1].GetCompletedValue() };
+        let r = resource.as_raw() as usize;
+        tracing::info!("R3M r={r:x} f={f} tile={tile} n={tiles} mode={mode} waited={waited} done={done} sent={sent}");
+    }
+
     /// Tile mappings of reserved buffers (`crate::sparse`) go to the
     /// graphics queue ahead of the submission's lists: `send` puts them on
     /// the queue it is given. With `unmaps` (mappings taken out) the queue

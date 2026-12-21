@@ -11,6 +11,7 @@ use windows::core::Interface;
 #[derive(Clone, Debug)]
 enum Item {
     Depth(usize, [u32; 2], [u32; 6]),
+    Before(usize, [u32; 2], [u32; 2], [u32; 2], [u32; 6]),
     Input(usize),
     As(usize, u64, u64, bool),
 }
@@ -55,6 +56,18 @@ pub(crate) fn clear(list: &ID3D12GraphicsCommandList) {
     if crate::host::names_on() {
         let k = key(list);
         STATE.lock().unwrap().lists.remove(&k);
+    }
+}
+pub(crate) fn before(
+    list: &ID3D12GraphicsCommandList7,
+    r: usize,
+    pair: [u32; 2],
+    access: [u32; 2],
+    sync: [u32; 2],
+    sub: [u32; 6],
+) {
+    if r != 0 && DEPTH.iter().any(|slot| slot.load(Relaxed) == r) {
+        add(list, Item::Before(r, pair, access, sync, sub));
     }
 }
 pub(crate) fn barrier(list: &ID3D12GraphicsCommandList7, r: usize, pair: [u32; 2], sub: [u32; 6]) {
@@ -129,6 +142,13 @@ pub(crate) fn submit(
         };
         for item in items {
             match item {
+                Item::Before(r, pair, access, sync, sub) => {
+                    if t.depth_rows < 480 {
+                        tracing::info!(
+                            "R3B q={q} f={f} cmd={k:x} r={r:x} in={pair:?} access={access:x?} sync={sync:x?} sub={sub:?}"
+                        );
+                    }
+                }
                 Item::Depth(r, pair, sub) => {
                     let Some(layout) = t.layout.get_mut(&r) else {
                         continue;
@@ -160,6 +180,11 @@ pub(crate) fn submit(
         }
     }
     for (r, spans) in wr {
+        tracing::info!(
+            "R3A q={q} f={f} r={r:x} waited={waited} done={done} sent={sent} copies={copies} n={} span={:?}",
+            spans.len(),
+            spans[0]
+        );
         if let Some((old, prior)) = t.last.get(&(r, 1 - q)) {
             let prev = *old;
             let hazard = *old > waited.max(done);
