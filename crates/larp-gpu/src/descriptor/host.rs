@@ -953,9 +953,7 @@ impl HostHeap {
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
         // (A value with spaces, as `set X=2 && ...` leaves it, is read as written.)
-        // R3 measurement only. Same pipeline description and manifest path.
-        let mode = std::env::var("LARP_BENCH_R3_STRIPES")
-            .or_else(|_| std::env::var("LARP_DESCRIPTOR_STRIPES"))
+        let mode = std::env::var("LARP_DESCRIPTOR_STRIPES")
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(0);
@@ -963,8 +961,6 @@ impl HostHeap {
             stripes::set_mode(mode);
         }
         let stripes = Stripes::new(count as usize, mode);
-        static R3_LOG: std::sync::Once = std::sync::Once::new();
-        R3_LOG.call_once(|| tracing::info!("R3 descriptor heap mode={mode} slots={count} stripes={}", stripes.len()));
         let h = HostHeap {
             heap,
             cpu,
