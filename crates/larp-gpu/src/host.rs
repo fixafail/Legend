@@ -13994,7 +13994,6 @@ impl HostList {
     pub(crate) fn reset(&self) {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        crate::r3diag::clear(&self.list);
         self._alive.used();
         self.finish_close();
         if !crate::perf_flags::opt_list_reuse() || self.dirty_bits.load(Ordering::Acquire) != 0 {

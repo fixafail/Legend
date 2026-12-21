@@ -18,7 +18,8 @@ enum Item {
 struct Trace {
     lists: HashMap<usize, Vec<Item>>,
     last: HashMap<(usize, usize), (u64, Vec<(u64, u64)>)>,
-    layout: HashMap<usize, u32>,
+    layout: HashMap<usize, [u32; 2]>,
+    edges: Vec<[u64; 8]>,
     depth_rows: usize,
     examples: usize,
     checked: usize,
@@ -29,13 +30,13 @@ struct Trace {
 static STATE: LazyLock<Mutex<Trace>> = LazyLock::new(Default::default);
 static DEPTH: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
 pub(crate) fn watch(resource: &ID3D12Resource, layout: u32, flags: u32) {
-    if !crate::host::names_on() {
+    if !crate::host::names_on() || flags != 0x4800002 {
         return;
     }
     let id = resource.as_raw() as usize;
     for slot in &DEPTH {
         if slot.load(Relaxed) == id || slot.compare_exchange(0, id, Relaxed, Relaxed).is_ok() {
-            STATE.lock().unwrap().layout.insert(id, layout);
+            STATE.lock().unwrap().layout.insert(id, [layout; 2]);
             tracing::info!("R3D init r={id:x} l={layout} flags={flags:x}");
             return;
         }
@@ -78,6 +79,37 @@ pub(crate) fn write(
     }
 }
 
+fn advance(layout: &mut [u32; 2], pair: [u32; 2], sub: [u32; 6]) -> bool {
+    let mut mismatch = false;
+    for (n, x) in layout.iter_mut().enumerate() {
+        let n = n as u32;
+        let selected = if sub[0] == u32::MAX {
+            true
+        } else if sub[1] == 0 {
+            sub[0] == n
+        } else {
+            n >= sub[4] && n < sub[4].saturating_add(sub[5])
+        };
+        if selected {
+            mismatch |= pair[0] != u32::MAX && pair[0] != *x;
+            *x = pair[1];
+        }
+    }
+    mismatch
+}
+#[test]
+fn depth_and_stencil_advance_independently() {
+    let mut layouts = [1, 1];
+    let all = [u32::MAX, 0, 0, 0, 0, 0];
+    assert!(!advance(&mut layouts, [1, 19], [0, 1, 0, 1, 0, 1]));
+    assert!(!advance(&mut layouts, [1, 4], [0, 1, 0, 1, 1, 1]));
+    assert_eq!(layouts, [19, 4]);
+    assert!(!advance(&mut layouts, [4, 19], [1, 0, 0, 0, 0, 0]));
+    assert!(advance(&mut layouts, [1, 4], all));
+    assert!(!advance(&mut layouts, [u32::MAX, 1], all));
+    assert_eq!(layouts, [1, 1]);
+}
+
 pub(crate) fn submit(
     lists: &[Option<ID3D12CommandList>],
     q: usize,
@@ -87,6 +119,7 @@ pub(crate) fn submit(
     sent: u64,
 ) {
     let mut t = STATE.lock().unwrap();
+    t.edges.clear();
     let mut wr = HashMap::<usize, Vec<(u64, u64)>>::new();
     let mut copies = 0;
     for list in lists.iter().flatten() {
@@ -97,9 +130,12 @@ pub(crate) fn submit(
         for item in items {
             match item {
                 Item::Depth(r, pair, sub) => {
-                    let prev = t.layout.insert(r, pair[1]);
-                    let mismatch = prev != Some(pair[0]) && pair[0] != u32::MAX;
-                    if t.depth_rows < 180 || (mismatch && t.breaks < 50) {
+                    let Some(layout) = t.layout.get_mut(&r) else {
+                        continue;
+                    };
+                    let prev = *layout;
+                    let mismatch = advance(layout, pair, sub);
+                    if t.depth_rows < 480 || (mismatch && t.breaks < 120) {
                         tracing::info!(
                             "R3D q={q} f={f} cmd={k:x} r={r:x} prev={prev:?} pair={pair:?} sub={sub:?} gap={mismatch}"
                         );
@@ -125,6 +161,7 @@ pub(crate) fn submit(
     }
     for (r, spans) in wr {
         if let Some((old, prior)) = t.last.get(&(r, 1 - q)) {
+            let prev = *old;
             let hazard = *old > waited.max(done);
             if (hazard && t.collisions < 200) || t.examples < 24 {
                 let overlap = prior
@@ -139,6 +176,16 @@ pub(crate) fn submit(
                 );
                 t.examples += 1;
             }
+            t.edges.push([
+                r as u64,
+                prev,
+                waited,
+                done,
+                sent,
+                copies as u64,
+                spans.len() as u64,
+                spans[0].0,
+            ]);
             t.checked += 1;
             t.collisions += usize::from(hazard);
         }
@@ -180,6 +227,10 @@ pub(crate) fn check(messages: &Option<ID3D12InfoQueue>, start: Option<u64>, q: u
                 let id = (*message).ID.0;
                 if id == 1047 || id == 1334 {
                     tracing::info!("R3E q={q} f={f} id={id} idx={i}");
+                    if id == 1047 {
+                        let t = STATE.lock().unwrap();
+                        tracing::info!("R3E writes q={q} f={f} edges={:?}", t.edges);
+                    }
                 }
             }
         }
