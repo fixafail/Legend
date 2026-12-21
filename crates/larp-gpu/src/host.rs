@@ -21536,6 +21536,10 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     #[cfg(windows)]
     {
         let shown = SHOWN_IN.load(Ordering::Acquire);
+        // Both title and presenter windows pass here. Observe, never consume.
+        if shown != 0 && hwnd as usize == shown {
+            crate::slfg::observe_ping(message);
+        }
         if shown != 0 && hwnd as usize == shown && matches!(message, WM_ACTIVATE | WM_SIZE) {
             FULLSCREEN_RETRIES.store(0, Ordering::Relaxed);
             CHECK_FULLSCREEN.store(true, Ordering::Release);

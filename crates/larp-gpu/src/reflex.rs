@@ -510,6 +510,9 @@ pub fn tick_begin() {
     }
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
+    if api.streamline {
+        crate::slfg::sample_ping(frame);
+    }
 }
 
 /// Counts a sleep before a game tick of `us` microseconds, for [`line`].
