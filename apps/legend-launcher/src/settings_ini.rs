@@ -11,6 +11,7 @@
 use std::borrow::Cow;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 
@@ -341,6 +342,12 @@ impl SettingsIniFile {
     /// Updates `key = value` in place at its last occurrence (preserving inline comments),
     /// or inserts it at the end of `section` if absent.
     pub fn set(&mut self, key: &str, value: &str, section: IniSection) {
+        self.set_under(key, value, Some(&format!("[{}]", section.header())));
+    }
+
+    /// [`Self::set`] for a section given by its header line; `None` is the part before the first
+    /// header.
+    fn set_under(&mut self, key: &str, value: &str, header: Option<&str>) {
         let formatted = format!("{key} = {}", format_ini_value(value));
         if let Some(idx) = self
             .lines
@@ -354,11 +361,15 @@ impl SettingsIniFile {
             return;
         }
 
-        let header = format!("[{}]", section.header());
+        let Some(header) = header else {
+            let first = self.lines.iter().position(|l| l.trim().starts_with('['));
+            self.lines.insert(first.unwrap_or(self.lines.len()), formatted);
+            return;
+        };
         if let Some(start) = self
             .lines
             .iter()
-            .position(|l| l.trim().eq_ignore_ascii_case(&header))
+            .position(|l| l.trim().eq_ignore_ascii_case(header))
         {
             let end = self.lines[start + 1..]
                 .iter()
@@ -373,7 +384,7 @@ impl SettingsIniFile {
             if self.lines.last().is_some_and(|l| !l.trim().is_empty()) {
                 self.lines.push(String::new());
             }
-            self.lines.push(header);
+            self.lines.push(header.to_owned());
             self.lines.push(formatted);
         }
     }
@@ -387,17 +398,57 @@ impl SettingsIniFile {
     /// Atomically writes `settings.ini` via temporary sibling file and rename,
     /// retrying transient `PermissionDenied` errors (e.g., Windows Defender or
     /// indexer briefly holding the destination open).
+    ///
+    /// The temporary file has a name of the launcher's own: the game writes the same file through
+    /// `settings.ini.new`, and two writers must not share one.
     pub fn save(&self, path: &Path) -> Result<()> {
+        static SAVES: AtomicU64 = AtomicU64::new(0);
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
-        let tmp = path.with_extension("ini.new");
-        fs::write(&tmp, self.to_text())
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        rename_replacing(&tmp, path)
+        let mut name = path.file_name().unwrap_or("settings.ini".as_ref()).to_os_string();
+        name.push(format!(
+            ".legend-launcher-{}-{}.new",
+            std::process::id(),
+            SAVES.fetch_add(1, Ordering::Relaxed)
+        ));
+        let tmp = path.with_file_name(name);
+        let saved = fs::write(&tmp, self.to_text())
+            .with_context(|| format!("writing {}", tmp.display()))
+            .and_then(|()| rename_replacing(&tmp, path));
+        if saved.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        saved
+    }
+
+    /// `self` is the file the launcher read, `untouched`, with the launcher's settings written into
+    /// it; `disk` is the file as it is now, written to by the game's own menu since. Every key
+    /// whose value here differs from `untouched` is set in `disk`, every other one keeps its value
+    /// there. The launcher only sets keys, so a key missing here is left as it is on disk too.
+    pub fn merged_into(&self, untouched: &Self, mut disk: Self) -> Self {
+        let before = untouched.entries();
+        let mut header = None;
+        for line in &self.lines {
+            if line.trim().starts_with('[') {
+                header = Some(line.trim());
+            }
+            let Some((key, value)) = parse_entry(line) else {
+                continue;
+            };
+            // Only the last value of a key counts, as in `get`.
+            if self.get(key).as_deref() != Some(value) {
+                continue;
+            }
+            let was = before.iter().find(|(k, _)| k.eq_ignore_ascii_case(key));
+            if was.is_none_or(|(_, v)| v != value) {
+                disk.set_under(key, value, header);
+            }
+        }
+        disk
     }
 
     /// Every `key = value` entry, once per key (case-insensitive), in the order
@@ -1181,6 +1232,9 @@ pub fn migrate_active_preset_if_needed(
 /// upscaler for cards without DLSS. Only what that changes is set, and only where it still is as the
 /// preset left it: the game's own menu writes the same file, and what the player picked there stays.
 /// So does an upscaler picked while DLSS was there. True if a setting changed.
+///
+/// Without the files it notes that the preset waits for them. Their arrival does not end the wait
+/// here: the caller ends it once what this changed is saved ([`preset_dlss_wait_over`]).
 pub fn give_preset_dlss(hw: &HardwareProbe, cfg: &mut LauncherConfig, gfx: &mut GraphicsSettings) -> bool {
     let Some(preset) = cfg.active_preset.filter(|_| hw.gpu_vendor == GpuVendor::Nvidia) else {
         return false;
@@ -1189,7 +1243,7 @@ pub fn give_preset_dlss(hw: &HardwareProbe, cfg: &mut LauncherConfig, gfx: &mut 
         cfg.preset_waits_for_dlss = true;
         return false;
     }
-    if !std::mem::take(&mut cfg.preset_waits_for_dlss) {
+    if !cfg.preset_waits_for_dlss {
         return false;
     }
     let preset_sets = |dlss_present| {
@@ -1206,6 +1260,15 @@ pub fn give_preset_dlss(hw: &HardwareProbe, cfg: &mut LauncherConfig, gfx: &mut 
         gfx.upscaler_sharpening = with.upscaler_sharpening;
     }
     true
+}
+
+/// Whether the active preset waited for DLSS and the files are there now: then the wait is over,
+/// whether [`give_preset_dlss`] changes a setting or the player picked another upscaler meanwhile.
+pub fn preset_dlss_wait_over(hw: &HardwareProbe, cfg: &LauncherConfig) -> bool {
+    cfg.preset_waits_for_dlss
+        && cfg.active_preset.is_some()
+        && hw.gpu_vendor == GpuVendor::Nvidia
+        && hw.dlss_present
 }
 
 /// `[untested]` quality keys whose `ultra` tier needs more of the title's
@@ -2390,10 +2453,14 @@ mod tests {
             let (mut cfg, mut gfx) = set(preset, &without);
             assert_eq!(gfx.upscaler, "fsr", "{preset:?}");
             assert!(!give_preset_dlss(&without, &mut cfg, &mut gfx));
+            assert!(!preset_dlss_wait_over(&without, &cfg));
             assert!(give_preset_dlss(&with, &mut cfg, &mut gfx), "{preset:?}");
             let (_, meant) = set(preset, &with);
             assert_eq!((&gfx.upscaler, &gfx.upscaler_sharpening), (&meant.upscaler, &meant.upscaler_sharpening), "{preset:?}");
             assert_eq!(gfx.upscaler, "dlss");
+            // The wait ends with the caller, once the files are saved.
+            assert!(cfg.preset_waits_for_dlss && preset_dlss_wait_over(&with, &cfg));
+            cfg.preset_waits_for_dlss = false;
             gfx.upscaler = "fsr".to_owned();
             assert!(!give_preset_dlss(&with, &mut cfg, &mut gfx), "FSR picked with DLSS there stays");
 
@@ -2411,6 +2478,8 @@ mod tests {
             gfx.upscaler = "off".to_owned();
             assert!(!give_preset_dlss(&with, &mut cfg, &mut gfx));
             assert_eq!(gfx.upscaler, "off", "{preset:?}");
+            // Over all the same: what was picked stays.
+            assert!(preset_dlss_wait_over(&with, &cfg));
         }
 
         // A file from before 0.4.1 does not say whether its preset waits: a look without the files does.
@@ -2424,10 +2493,69 @@ mod tests {
         let (mut cfg, mut gfx) = set(HardwarePreset::LowLatency, &without);
         cfg.active_preset = None;
         assert!(!give_preset_dlss(&with, &mut cfg, &mut gfx));
+        assert!(!preset_dlss_wait_over(&with, &cfg));
         let radeon = HardwareProbe { gpu_vendor: GpuVendor::Amd, ..without.clone() };
         let (mut cfg, mut gfx) = set(HardwarePreset::LowLatency, &radeon);
         assert!(!cfg.preset_waits_for_dlss && !give_preset_dlss(&radeon, &mut cfg, &mut gfx));
         assert!(!cfg.preset_waits_for_dlss);
+    }
+
+    #[test]
+    fn a_save_over_a_file_changed_since_keeps_what_the_launcher_did_not_change() {
+        let read = SettingsIniFile::parse(
+            "; mine\nlanguage = en\n[picture]\nupscaler = fsr ; picked\nmotion_blur = off\nhud_scale = default\n[layer]\naudio_buffer = default\n",
+        );
+        let mut mine = read.clone();
+        mine.set("upscaler", "dlss", IniSection::Picture);
+        mine.set("hud_scale", "90", IniSection::Picture);
+        mine.set("reflex", "on", IniSection::Picture);
+        mine.set("audio_reverb", "high", IniSection::Layer);
+        // The game's menu wrote the file since: another motion blur, the same HUD scale changed
+        // too, a key of its own, and a comment.
+        let disk = SettingsIniFile::parse(
+            "; mine\nlanguage = de\n[picture]\nupscaler = fsr ; picked\nmotion_blur = on\nhud_scale = 110\n; game\nfov = 80\n[layer]\naudio_buffer = default\n",
+        );
+        let merged = mine.merged_into(&read, disk);
+        let got = |key: &str| merged.get(key).unwrap_or_default();
+        assert_eq!(got("motion_blur"), "on", "kept from the game");
+        assert_eq!(got("language"), "de", "kept from the game");
+        assert_eq!(got("fov"), "80", "kept from the game");
+        assert_eq!(got("upscaler"), "dlss", "changed in the launcher");
+        assert_eq!(got("hud_scale"), "90", "changed in both: the save is the newer pick");
+        assert_eq!(got("reflex"), "on");
+        assert_eq!(got("audio_reverb"), "high");
+        let text = merged.to_text();
+        assert!(text.contains("upscaler = dlss ; picked") && text.contains("; game"), "{text}");
+        let layer = text.find("[layer]").unwrap();
+        assert!(text.find("reflex = on").unwrap() < layer && text.find("audio_reverb = high").unwrap() > layer, "{text}");
+        // Nothing changed in the launcher: the file stays as the game left it.
+        let disk = SettingsIniFile::parse("[picture]\nmotion_blur = on\n");
+        assert_eq!(read.merged_into(&read, disk.clone()), disk);
+    }
+
+    #[test]
+    fn the_launcher_writes_through_a_file_of_its_own() {
+        let dir = std::env::temp_dir().join(format!("legend_ini_tmp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.ini");
+        // The game is writing the file at the same time.
+        fs::write(dir.join("settings.ini.new"), "game").unwrap();
+        let mut ini = SettingsIniFile::default();
+        ini.set("upscaler", "dlss", IniSection::Picture);
+        ini.save(&path).unwrap();
+        ini.save(&path).unwrap();
+        assert_eq!(SettingsIniFile::load_or_default(&path).unwrap(), ini);
+        assert_eq!(fs::read_to_string(dir.join("settings.ini.new")).unwrap(), "game");
+        let mut names: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, ["settings.ini", "settings.ini.new"]);
+        // A failed save leaves nothing behind either.
+        let blocked = dir.join("blocked.ini");
+        fs::create_dir_all(blocked.join("inside")).unwrap();
+        assert!(ini.save(&blocked).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

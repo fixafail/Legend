@@ -51,7 +51,8 @@ use crate::settings_ini::{
     AUDIO_BUFFER_CHOICES, AUDIO_REVERB_CHOICES, EXPOSURE_CHOICES, EngineLowest, FRAME_RATE_CHOICES,
     GraphicsSettings, HUD_PLACEMENT_CHOICES, HUD_SCALE_CHOICES, HardwarePreset, LANGUAGE_CHOICES,
     REFLEX_CHOICES, SHARPENING_CHOICES, SWITCH_CHOICES, SettingsIniAudit, SettingsIniFile,
-    TEXTURE_DETAIL_CHOICES, apply_preset, audit_settings_ini, default_preset_for_hardware, give_preset_dlss,
+    TEXTURE_DETAIL_CHOICES, IniSection, apply_preset, audit_settings_ini, default_preset_for_hardware,
+    give_preset_dlss, preset_dlss_wait_over,
     is_ultrawide_resolution, low_vram_1440p_class, low_vram_1440p_possible,
     migrate_active_preset_if_needed, monitor_aspect_label, monitor_is_ultrawide,
     native_4k_ultra_pool_warning, safe_frame_generation_choices, safe_frame_generator_choices,
@@ -204,6 +205,9 @@ pub struct LegendApp {
     cfg: LauncherConfig,
     cfg_path: PathBuf,
     ini: SettingsIniFile,
+    /// `settings.ini` as the launcher last read or wrote it: what changed on disk since, the
+    /// game's own menu wrote.
+    ini_read: SettingsIniFile,
     ini_path: PathBuf,
     gfx: GraphicsSettings,
     hw: HardwareProbe,
@@ -274,6 +278,7 @@ impl LegendApp {
             lang,
             cfg,
             cfg_path,
+            ini_read: ini.clone(),
             ini,
             ini_path,
             gfx,
@@ -407,17 +412,13 @@ impl LegendApp {
             self.cfg.active_preset = Some(initial_preset);
             self.cfg.active_preset_revision = CURRENT_PRESET_REVISION;
             let _ = self.cfg.save(&self.cfg_path);
-            self.gfx.apply_to_ini(&mut self.ini);
-            let _ = self.ini.save(&self.ini_path);
+            let _ = self.save_ini(self.ini_path.clone());
         } else {
             let migrated = migrate_active_preset_if_needed(&self.hw, &mut self.cfg, &mut self.gfx);
             let fixes = sanitize_for_stability(&self.hw, &mut self.cfg, &mut self.gfx);
-            let waited = self.cfg.preset_waits_for_dlss;
-            let dlss_given = give_preset_dlss(&self.hw, &mut self.cfg, &mut self.gfx);
-            if migrated.is_some() || !fixes.is_empty() || dlss_given || waited != self.cfg.preset_waits_for_dlss {
+            if migrated.is_some() || !fixes.is_empty() {
                 let _ = self.cfg.save(&self.cfg_path);
-                self.gfx.apply_to_ini(&mut self.ini);
-                let _ = self.ini.save(&self.ini_path);
+                let _ = self.save_ini(self.ini_path.clone());
                 let said = match (migrated, fixes.len()) {
                     (Some(preset), 0) => format!(
                         "Updated preset \"{}\" to v{LEGEND_VERSION} defaults.",
@@ -434,6 +435,7 @@ impl LegendApp {
                     self.set_status(said, false);
                 }
             }
+            self.settle_preset();
         }
 
         self.gfx.engine_lowest = EngineLowest::Keep;
@@ -526,11 +528,64 @@ impl LegendApp {
         if self.unread_ini_there() {
             return;
         }
+        if preset_dlss_wait_over(&self.hw, &self.cfg) {
+            self.end_dlss_wait();
+            return;
+        }
         let waited = self.cfg.preset_waits_for_dlss;
-        if give_preset_dlss(&self.hw, &mut self.cfg, &mut self.gfx) {
-            let _ = self.write_settings();
-        } else if waited != self.cfg.preset_waits_for_dlss {
+        // Without the files this only notes that the preset waits for them.
+        let _ = give_preset_dlss(&self.hw, &mut self.cfg, &mut self.gfx);
+        if waited != self.cfg.preset_waits_for_dlss {
             let _ = self.cfg.save(&self.cfg_path);
+        }
+    }
+
+    /// The files a preset waited for are there. `settings.ini` is read again, since the game's own
+    /// menu may have written it meanwhile, and only the upscaler and its sharpening are set there;
+    /// the rest stays as the file has it. The wait ends once both files are saved: until then each
+    /// look at the system tries again.
+    fn end_dlss_wait(&mut self) {
+        // Settings not saved yet at a new place: their save there ends the wait.
+        if self.cfg.resolved_settings_ini() != self.ini_path {
+            return;
+        }
+        let mut disk = match SettingsIniFile::load_or_default(&self.ini_path) {
+            Ok(ini) => ini,
+            Err(e) => {
+                self.set_status(format!("Failed reading settings.ini: {e}"), true);
+                return;
+            }
+        };
+        let was = GraphicsSettings::from_ini(&disk);
+        let mut fresh = was.clone();
+        if give_preset_dlss(&self.hw, &mut self.cfg, &mut fresh) {
+            let given = [
+                ("upscaler", fresh.upscaler.as_str()),
+                ("upscaler_sharpening", fresh.upscaler_sharpening.as_str()),
+            ];
+            for (key, value) in given {
+                disk.set(key, value, IniSection::Picture);
+            }
+            if let Err(e) = disk.save(&self.ini_path) {
+                self.set_status(format!("Could not save settings.ini: {e}"), true);
+                return;
+            }
+            for (key, value) in given {
+                self.ini.set(key, value, IniSection::Picture);
+                self.ini_read.set(key, value, IniSection::Picture);
+            }
+            // What was picked here and is not saved yet stays picked.
+            if self.gfx.upscaler == was.upscaler {
+                self.gfx.upscaler = fresh.upscaler;
+            }
+            if self.gfx.upscaler_sharpening == was.upscaler_sharpening {
+                self.gfx.upscaler_sharpening = fresh.upscaler_sharpening;
+            }
+        }
+        self.cfg.preset_waits_for_dlss = false;
+        if let Err(e) = self.cfg.save(&self.cfg_path) {
+            self.cfg.preset_waits_for_dlss = true;
+            self.set_status(format!("Could not save launcher config: {e}"), true);
         }
     }
 
@@ -539,6 +594,7 @@ impl LegendApp {
         match SettingsIniFile::load_or_default(&self.ini_path) {
             Ok(ini) => {
                 self.gfx = GraphicsSettings::from_ini(&ini);
+                self.ini_read = ini.clone();
                 self.ini = ini;
                 self.dirty_settings = false;
                 self.settings_audit_dismissed = false;
@@ -569,15 +625,44 @@ impl LegendApp {
             self.set_status(format!("Could not save launcher config: {e}"), true);
             return false;
         }
-        self.ini_path = self.cfg.resolved_settings_ini();
-        self.gfx.apply_to_ini(&mut self.ini);
-        if let Err(e) = self.ini.save(&self.ini_path) {
+        if let Err(e) = self.save_ini(self.cfg.resolved_settings_ini()) {
             self.set_status(format!("Could not save settings.ini: {e}"), true);
             return false;
         }
         self.gfx.engine_lowest = EngineLowest::Keep;
         self.dirty_settings = false;
         true
+    }
+
+    /// Writes the settings into `settings.ini` at `ini_path`. Where the game's own menu changed
+    /// the file since the launcher read it, what it wrote stays for every key not changed here
+    /// ([`SettingsIniFile::merged_into`]), and the settings shown are read from the result.
+    fn save_ini(&mut self, ini_path: PathBuf) -> anyhow::Result<()> {
+        let mut mine = self.ini.clone();
+        self.gfx.apply_to_ini(&mut mine);
+        let on_disk = if ini_path == self.ini_path {
+            match std::fs::read(&ini_path) {
+                Ok(bytes) => Some(SettingsIniFile::parse(&SettingsIniFile::decode_bytes(&bytes))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(anyhow::Error::new(e).context(format!("reading {}", ini_path.display()))),
+            }
+        } else {
+            None
+        };
+        let merged = on_disk.filter(|disk| *disk != self.ini_read).map(|disk| {
+            let mut untouched = self.ini_read.clone();
+            GraphicsSettings::from_ini(&self.ini_read).apply_to_ini(&mut untouched);
+            mine.merged_into(&untouched, disk)
+        });
+        let ini = merged.clone().unwrap_or(mine);
+        ini.save(&ini_path)?;
+        if merged.is_some() {
+            self.gfx = GraphicsSettings::from_ini(&ini);
+        }
+        self.ini_read = ini.clone();
+        self.ini = ini;
+        self.ini_path = ini_path;
+        Ok(())
     }
 
     fn pick_game_exe(&mut self) {
@@ -4110,6 +4195,7 @@ impl LegendApp {
                         self.set_status("Cleaned settings.ini safely (verified backup created).", false);
                     }
                     self.gfx = GraphicsSettings::from_ini(&cleaned);
+                    self.ini_read = cleaned.clone();
                     self.ini = cleaned;
                     self.dirty_settings = false;
                     self.settings_audit_dismissed = false;
@@ -4392,6 +4478,7 @@ mod layout_tests {
                 cfg,
                 cfg_path: PathBuf::from("legend-launcher.layout-test.json"),
                 ini: SettingsIniFile::default(),
+                ini_read: SettingsIniFile::default(),
                 ini_path: PathBuf::from(r"C:\Legend\data\7952987A\settings.ini"),
                 gfx,
                 adapter: Some(AdapterProbe::of(&hw)),
@@ -5106,6 +5193,99 @@ mod layout_tests {
         app.settle_preset();
         assert_eq!(on_disk(&app), (false, "dlss".to_owned()));
         assert_eq!(app.cfg.active_preset, Some(HardwarePreset::AutoRecommended));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// An app with a preset that waits for DLSS, both files saved.
+    fn waiting_for_dlss(tag: &str) -> (LegendApp, PathBuf) {
+        let (mut app, root) = app_in(tag, nvidia_missing_dlls(16));
+        app.cfg.active_preset = Some(HardwarePreset::AutoRecommended);
+        apply_preset(HardwarePreset::AutoRecommended, &app.hw, &mut app.cfg, &mut app.gfx);
+        assert!(app.write_settings());
+        assert!(app.cfg.preset_waits_for_dlss);
+        (app, root)
+    }
+
+    /// Whether the launcher's file says the preset waits for DLSS, and the game's settings.
+    fn saved(app: &LegendApp) -> (bool, GraphicsSettings) {
+        let cfg: LauncherConfig = serde_json::from_str(&std::fs::read_to_string(&app.cfg_path).unwrap()).unwrap();
+        let ini = SettingsIniFile::load_or_default(&app.ini_path).unwrap();
+        (cfg.preset_waits_for_dlss, GraphicsSettings::from_ini(&ini))
+    }
+
+    /// The game's own menu writes `settings.ini`.
+    fn game_menu_sets(app: &LegendApp, settings: &[(&str, &str)]) {
+        let mut ini = SettingsIniFile::load_or_default(&app.ini_path).unwrap();
+        for (key, value) in settings {
+            ini.set(key, value, IniSection::Picture);
+        }
+        std::fs::write(&app.ini_path, ini.to_text()).unwrap();
+    }
+
+    /// What the game's own menu wrote while a preset waited for DLSS stays when the files come:
+    /// only the upscaler and its sharpening are set, and the upscaler only where the menu left it
+    /// as the preset had it. A save in the launcher later keeps it too.
+    #[test]
+    fn what_the_game_menu_wrote_stays_when_dlss_comes() {
+        for (picked_in_game, upscaler) in [("fsr", "dlss"), ("off", "off")] {
+            let (mut app, root) = waiting_for_dlss(&format!("menu_{picked_in_game}"));
+            game_menu_sets(&app, &[("motion_blur", "on"), ("upscaler", picked_in_game)]);
+            app.hw.dlss_present = true;
+            app.settle_preset();
+            let (waits, ini) = saved(&app);
+            assert!(!waits && !app.cfg.preset_waits_for_dlss && !app.status_is_error, "{}", app.status_line);
+            assert_eq!((ini.motion_blur.as_str(), ini.upscaler.as_str()), ("on", upscaler));
+
+            game_menu_sets(&app, &[("texture_detail", "1 level down")]);
+            app.gfx.hud_scale = "75%".to_owned();
+            assert!(app.write_settings());
+            let (_, ini) = saved(&app);
+            let got = [&ini.motion_blur, &ini.upscaler, &ini.texture_detail, &ini.hud_scale];
+            assert_eq!(got, ["on", upscaler, "1 level down", "75%"], "{picked_in_game}");
+            assert_eq!(app.gfx.texture_detail, "1 level down", "the launcher shows what was saved");
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// Where `settings.ini` cannot be written, the preset keeps waiting for DLSS and the status
+    /// says why; once it can, the next look ends the wait. The same for the launcher's own file.
+    #[cfg(windows)]
+    #[test]
+    fn a_preset_waits_for_dlss_until_both_files_are_saved() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        // Others may read the file, but not replace it.
+        let hold = |path: &Path| {
+            std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path).unwrap()
+        };
+        let (mut app, root) = waiting_for_dlss("dlss_blocked");
+        app.hw.dlss_present = true;
+
+        let held = hold(&app.ini_path);
+        app.settle_preset();
+        assert!(app.status_is_error && app.status_line.contains("settings.ini"), "{}", app.status_line);
+        assert!(app.cfg.preset_waits_for_dlss);
+        let (waits, ini) = saved(&app);
+        assert!(waits);
+        assert_eq!(ini.upscaler, "fsr");
+        drop(held);
+
+        let held = hold(&app.cfg_path);
+        app.settle_preset();
+        assert!(app.status_is_error && app.status_line.contains("launcher config"), "{}", app.status_line);
+        assert!(app.cfg.preset_waits_for_dlss);
+        let (waits, ini) = saved(&app);
+        assert!(waits);
+        assert_eq!(ini.upscaler, "dlss");
+        drop(held);
+
+        app.set_status("", false);
+        app.settle_preset();
+        assert!(!app.status_is_error, "{}", app.status_line);
+        assert!(!app.cfg.preset_waits_for_dlss);
+        let (waits, ini) = saved(&app);
+        assert!(!waits);
+        assert_eq!((ini.upscaler.as_str(), app.gfx.upscaler.as_str()), ("dlss", "dlss"));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
