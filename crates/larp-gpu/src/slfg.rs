@@ -862,6 +862,25 @@ static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
+// A release run does not drain the diagnostics window counters. Read them
+// only at the two bench-flight markers. These are counts, not frame labels.
+#[cfg(not(feature = "diagnostics"))]
+pub fn flight_counts() {
+    if live() {
+        tracing::info!(
+            "R2 Streamline presents={} shown={} tagged={} missing={} status={}",
+            PRESENTS.load(Relaxed),
+            SHOWN.load(Relaxed),
+            TAGGED.load(Relaxed),
+            UNTAGGED.load(Relaxed),
+            FG_STATUS.load(Relaxed),
+        );
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+pub fn flight_counts() {}
+
 /// Before the present of frame `frame` (its Reflex number) of a picture of
 /// `size` (the back buffer's): the frame's constants and tags (depth, motion
 /// vectors, and optional HUD-less color from `crate::hudless`), and frame

@@ -1910,6 +1910,7 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
                                 (sp.total_len() / route.duration_s) * 3.6
                             };
                             let (h, m, s) = unsafe { read_clock(base) };
+                            larp_gpu::slfg::flight_counts();
                             tracing::info!(
                                 "[bench-flight] BENCHMARK_START route={}{} duration_s={:.2} speed_kmh={:.2} spline_len_m={:.2} pos=({:.2}, {:.2}, {:.2}) clock={:02}:{:02}:{:02}",
                                 route.name, if route.player_flight { " mode=player_flight" } else { "" },
@@ -2053,6 +2054,7 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
                             if route.capture_interval_s > 0.0 {
                                 larp_gpu::capture::request_named("bench-end");
                             }
+                            larp_gpu::slfg::flight_counts();
                             tracing::info!(
                                 "[bench-flight] BENCHMARK_END route={}{} elapsed_s={:.3} dist_m={:.2} speed_kmh={:.2} ticks={} pos=({:.2}, {:.2}, {:.2})",
                                 route.name, if route.player_flight { " mode=player_flight" } else { "" },
