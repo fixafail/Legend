@@ -298,7 +298,14 @@ fn summarize(log: &str) -> Result<String> {
             render_wait = count(message, "ms");
         }
     }
-    let Some(last) = events.iter().rposition(Option::is_some) else {
+    // The title can finish render setup while input is still held. Only
+    // these two milestones are independent. Keep the prerequisite checks
+    // and the original slots for the cache counters and the scene sample.
+    let mut order = [0, 1, 2, 3];
+    if matches!(events, [_, _, Some(input), Some(render)] if render < input) {
+        order.swap(2, 3);
+    }
+    let Some(last) = order.into_iter().rfind(|&i| events[i].is_some()) else {
         bail!("no timestamped LARP startup markers found (use a launcher log with INFO messages)");
     };
     let first = first.context("no timestamped lines")?;
@@ -314,8 +321,9 @@ fn summarize(log: &str) -> Result<String> {
     }
     lines.push_str("\nStartup\n");
     let mut previous = first;
-    for ((label, _), at) in MARKERS.into_iter().zip(events) {
-        if let Some(at) = at {
+    for index in order {
+        if let Some(at) = events[index] {
+            let label = MARKERS[index].0;
             ensure!(at >= previous, "startup timestamps are out of order");
             previous = at;
             let _ = writeln!(lines, "  {label:35} +{:.2} s", secs(at, first));
@@ -380,11 +388,19 @@ fn summarize(log: &str) -> Result<String> {
         lines.push_str("  No pipeline wait was recorded during render setup.\n");
     }
     if let [_, _, Some(input), Some(render)] = events {
-        let _ = writeln!(
-            lines,
-            "  The {:.2} s from input release to render setup may include time in the menu.",
-            secs(render, input)
-        );
+        if input <= render {
+            let _ = writeln!(
+                lines,
+                "  The {:.2} s from input release to render setup may include time in the menu.",
+                secs(render, input)
+            );
+        } else {
+            let _ = writeln!(
+                lines,
+                "  {:.2} s from render setup to input release.",
+                secs(input, render)
+            );
+        }
     }
     if device_lost {
         lines.push_str("  GPU device removal was recorded.\n");
@@ -422,6 +438,38 @@ mod tests {
         assert!(report.contains("Pipelines made without a blob: 90274"));
         assert!(report.contains("Pipeline wait during render setup: 0 ms"));
         assert!(!report.contains("private"));
+    }
+
+    #[test]
+    fn render_setup_can_finish_before_menu_release() {
+        let log = LOG.replace("12:05:20.548", "12:04:54.090");
+        let report = summarize(&log).unwrap();
+        assert!(
+            report.find("Title render phases ready").unwrap()
+                < report.find("Menu input released").unwrap()
+        );
+        assert!(report.contains("Last startup marker observed: Menu input released"));
+        assert!(report.contains("Earlier pipelines queued to menu input release: 1114.27 s"));
+        assert!(report.contains("3.50 s from render setup to input release"));
+        assert!(!report.contains("time in the menu"));
+        assert!(report.contains("Pipeline wait during render setup: 0 ms"));
+        let tied = summarize(&LOG.replace("12:05:20.548", "12:04:57.590")).unwrap();
+        assert!(tied.contains("Last startup marker observed: Title render phases ready"));
+    }
+
+    #[test]
+    fn both_ready_markers_must_follow_queueing() {
+        for marker in ["12:04:57", "12:05:20", "11:46:23"] {
+            let log = LOG.replace(marker, "11:46:21");
+            assert!(
+                summarize(&log)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("out of order")
+            );
+        }
+        let menu = LOG.lines().nth(3).unwrap();
+        assert!(summarize(&format!("{LOG}{menu}")).is_err());
     }
 
     #[test]
