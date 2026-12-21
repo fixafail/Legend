@@ -8249,16 +8249,9 @@ impl State {
             .and(p.stages.first())
             .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()))
             .filter(|_| !water.as_ref().is_some_and(|r| r.needs_split));
-        let parts = if r4_enabled() {
-            split_record(based, exempt.is_some(), || {
-                host_signature(DISPATCH, crate::indirect::PART_BYTES as u32)
-            })
-        } else {
-            based
-                .filter(|_| exempt.is_none())
-                .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32))
-        };
-        let owned;
+        let parts = split_record(based, exempt.is_some(), || {
+            host_signature(DISPATCH, crate::indirect::PART_BYTES as u32)
+        });
         // The original record stays borrowed from args. Only a split needs
         // another owner, for the scratch record returned by bound_split.
         let scratch;
@@ -8283,9 +8276,6 @@ impl State {
             let bounded = if parts.is_some() {
                 scratch = crate::indirect::bound_split(list, (&args.buffer, offset));
                 scratch.as_ref().map(|(buffer, at)| (buffer, *at))
-            } else if !r4_enabled() {
-                owned = args.buffer.clone();
-                Some((&owned, offset))
             } else {
                 Some((&args.buffer, offset))
             };
@@ -8495,54 +8485,7 @@ fn split_record<S>(
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
-fn host_signature(kind: u32, stride: u32) -> Option<R4Signature> {
-    if r4_enabled() {
-        host_signature_local(kind, stride).map(R4Signature::Shared)
-    } else {
-        host_signature_original(kind, stride).map(R4Signature::Normal)
-    }
-}
-
-fn r4_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let x = std::env::var("LARP_BENCH_R4_CPU").is_ok_and(|s| s == "1");
-        tracing::info!("R4 option={x}");
-        x
-    })
-}
-
-enum R4Signature {
-    Normal(ID3D12CommandSignature),
-    Shared(std::rc::Rc<ID3D12CommandSignature>),
-}
-
-impl R4Signature {
-    fn as_ref(&self) -> &ID3D12CommandSignature {
-        match self {
-            Self::Normal(s) => s,
-            Self::Shared(s) => s.as_ref(),
-        }
-    }
-}
-
-fn host_signature_original(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    type Made = Vec<((u32, u32), ID3D12CommandSignature)>;
-    // Each thread keeps the ones it asked for: the lock is taken at a
-    // thread's first ask of a kind only.
-    thread_local! {
-        static MINE: std::cell::RefCell<Made> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    let mine = MINE.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|(_, s)| s.clone()));
-    if mine.is_some() {
-        return mine;
-    }
-    let signature = host_signature_made(kind, stride)?;
-    MINE.with_borrow_mut(|m| m.push(((kind, stride), signature.clone())));
-    Some(signature)
-}
-
-fn host_signature_local(kind: u32, stride: u32) -> Option<std::rc::Rc<ID3D12CommandSignature>> {
+fn host_signature(kind: u32, stride: u32) -> Option<std::rc::Rc<ID3D12CommandSignature>> {
     // A hit clones only this thread's Rc. Keep one COM reference per
     // thread and key, without holding a TLS borrow over recording.
     type Made = Vec<((u32, u32), std::rc::Rc<ID3D12CommandSignature>)>;
