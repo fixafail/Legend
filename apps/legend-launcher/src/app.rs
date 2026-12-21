@@ -191,7 +191,7 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
 }
 
 /// What the launcher's start found of its two files. What is done with them needs the first
-/// hardware check's result ([`LegendApp::first_look`]).
+/// hardware check's result ([`LegendApp::first_look`]), which looks for `settings.ini` again.
 #[derive(Debug, Clone, Copy)]
 struct Startup {
     cfg_existed: bool,
@@ -410,9 +410,12 @@ impl LegendApp {
     /// neither file was there, else the preset's update and the Stability Guard's repairs; then the
     /// check of `settings.ini` and OptiScaler's coupling.
     fn first_look(&mut self, startup: Startup) {
+        // While the check ran, the game may have been picked, with a settings.ini of its own at its
+        // place, or the settings saved: a settings.ini there now gets no first preset over it.
+        let ini_existed = startup.ini_existed || self.ini_path.is_file();
         if self.hw.gpu_warning.is_some() {
             self.set_status("D3D12 hardware check failed — see System for details.", false);
-        } else if !startup.cfg_existed && !startup.ini_existed {
+        } else if !startup.cfg_existed && !ini_existed {
             let initial_preset = default_preset_for_hardware(&self.hw);
             apply_preset(initial_preset, &self.hw, &mut self.cfg, &mut self.gfx);
             self.cfg.active_preset = Some(initial_preset);
@@ -445,7 +448,7 @@ impl LegendApp {
         }
 
         self.gfx.engine_lowest = EngineLowest::Keep;
-        self.settings_audit = if startup.ini_existed {
+        self.settings_audit = if ini_existed {
             audit_settings_ini(&self.ini, &self.hw)
         } else {
             SettingsIniAudit::default()
@@ -5479,6 +5482,36 @@ mod layout_tests {
         app.start_probe_with(&ctx, finds(&amd));
         wait_for_probe(&mut app);
         assert_eq!((app.cfg.active_preset_revision, app.gfx.reflex.as_str()), (0, "on"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// On a first start, where the folders move while the first check runs (as picking the game
+    /// does) to a place with a settings.ini, the check's return writes no first preset over it.
+    #[test]
+    fn a_settings_ini_found_while_the_first_check_runs_gets_no_first_preset() {
+        let hw = nvidia_missing_dlls(16);
+        let (mut app, root) = app_in("first_preset_moved", hw.clone());
+        // As `new` leaves it where neither file was there.
+        app.adapter = None;
+        app.startup = Some(Startup { cfg_existed: false, ini_existed: false });
+        let ctx = egui::Context::default();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let check = finds(&hw);
+        app.start_probe_with(&ctx, move || {
+            let _ = wait.recv();
+            check()
+        });
+        app.cfg.data_dir = root.join("picked").to_string_lossy().into_owned();
+        let theirs = app.cfg.resolved_settings_ini();
+        std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+        std::fs::write(&theirs, "[picture]\nmotion_blur = on\nupscaler_mode = ultra performance\n").unwrap();
+        app.reload_ini_from_disk();
+        assert_eq!(app.ini_path, theirs);
+        go.send(()).unwrap();
+        wait_for_probe(&mut app);
+        assert_eq!((app.probe, app.cfg.active_preset), (ProbeState::Ready, None));
+        let ini = GraphicsSettings::from_ini(&SettingsIniFile::load_or_default(&theirs).unwrap());
+        assert_eq!((ini.motion_blur.as_str(), ini.upscaler_mode.as_str()), ("on", "ultra performance"));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
