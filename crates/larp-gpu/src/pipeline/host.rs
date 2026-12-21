@@ -1707,6 +1707,9 @@ fn root_signature(
     compute: bool,
     deny: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+    for desc in samplers {
+        crate::r2probe::sampler(2, desc.Filter.0, desc.MaxAnisotropy);
+    }
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {

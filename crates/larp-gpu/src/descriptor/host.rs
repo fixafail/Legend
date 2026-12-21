@@ -4496,12 +4496,14 @@ fn make_checked(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, failed: &mut bool)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             };
+            crate::r2probe::sampler(1, desc.Filter.0, desc.MaxAnisotropy);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
         }
         View::ConsoleSampler(words) => {
             let desc = crate::sampler::console(words);
+            crate::r2probe::sampler(0, desc.Filter.0, desc.MaxAnisotropy);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
