@@ -24,6 +24,7 @@ use crate::host::host;
 
 mod stripes;
 use stripes::Stripes;
+pub(crate) use stripes::take_waits as stripe_waits;
 
 #[repr(align(64))]
 struct MadeStripe(Mutex<()>);
@@ -951,10 +952,12 @@ impl HostHeap {
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        // (A value with spaces, as `set X=2 && ...` leaves it, is read as written.)
         let mode = std::env::var("LARP_DESCRIPTOR_STRIPES")
             .ok()
-            .and_then(|v| v.parse().ok())
+            .and_then(|v| v.trim().parse().ok())
             .unwrap_or(0);
+        stripes::set_mode(mode);
         let stripes = Stripes::new(count as usize, mode);
         let h = HostHeap {
             heap,
@@ -1705,10 +1708,7 @@ impl HostHeap {
     /// then: the decision and the null are one step to every making.
     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
         use windows::core::Interface;
-        let _stripe = self.made_locks[self.stripes.at(index)]
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _stripe = stripes::lock_counted(&self.made_locks[self.stripes.at(index)].0);
         let shows = self.kept.get(index as usize).is_some_and(|k| {
             k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| kept.as_raw() == texture.as_raw())
         });
@@ -1745,7 +1745,10 @@ impl HostHeap {
             Err(std::sync::TryLockError::WouldBlock) => {
                 #[cfg(feature = "diagnostics")]
                 super::RECORDS[super::EVENT_WRITES_WAITED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                lock.lock().unwrap_or_else(|e| e.into_inner())
+                let began = std::time::Instant::now();
+                let made = lock.lock().unwrap_or_else(|e| e.into_inner());
+                stripes::waited(began.elapsed().as_micros() as u64);
+                made
             }
         };
         f()
@@ -2248,7 +2251,7 @@ impl HostHeap {
         }
         let stripe = &self.made_locks[self.stripes.at(index)].0;
         #[cfg(not(feature = "diagnostics"))]
-        let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
+        let _made_guard = stripes::lock_counted(stripe);
         // For a draw, the wait is timed only when another thread holds
         // the lock.
         #[cfg(feature = "diagnostics")]

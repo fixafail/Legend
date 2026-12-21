@@ -5,6 +5,46 @@
 // Adapted from Darner 710852a (descriptor/host.rs), based on ReVIctory
 // 74ff043. The mapping is fixed for each heap's entire lifetime. Every
 // reader, writer, eviction check and try-lock must choose the same stripe.
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, MutexGuard, TryLockError};
+
+/// Waits for a made lock another thread held, since the last window line,
+/// in every build: how many, their microseconds, the longest. Whether the
+/// stripes contend at all decides whether more of them can help.
+static WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// The mapping mode the heaps were made with (`LARP_DESCRIPTOR_STRIPES`).
+static MODE: AtomicU8 = AtomicU8::new(0);
+
+pub(super) fn set_mode(mode: u8) {
+    MODE.store(mode, Relaxed);
+}
+
+/// A wait of `us` microseconds for a made lock another thread held.
+pub(super) fn waited(us: u64) {
+    WAITS[0].fetch_add(1, Relaxed);
+    WAITS[1].fetch_add(us, Relaxed);
+    WAITS[2].fetch_max(us, Relaxed);
+}
+
+/// Locks `lock`; when another thread holds it, the wait is timed and counted.
+pub(super) fn lock_counted(lock: &Mutex<()>) -> MutexGuard<'_, ()> {
+    match lock.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            let began = std::time::Instant::now();
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            waited(began.elapsed().as_micros() as u64);
+            guard
+        }
+    }
+}
+
+/// The mode and, since the last call, the waits: count, microseconds, the longest.
+pub(crate) fn take_waits() -> (u8, [u64; 3]) {
+    (MODE.load(Relaxed), WAITS.each_ref().map(|c| c.swap(0, Relaxed)))
+}
+
 pub(super) struct Stripes {
     bits: u32,
     hash: bool,
@@ -64,6 +104,28 @@ mod tests {
                 .len()
                 > 200
         );
+    }
+
+    #[test]
+    fn a_lock_held_elsewhere_is_waited_for_and_counted() {
+        let lock = std::sync::Arc::new(Mutex::new(()));
+        let held = lock.lock().unwrap();
+        let other = std::sync::Arc::clone(&lock);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            tx.send(()).unwrap();
+            drop(lock_counted(&other));
+        });
+        rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        drop(held);
+        t.join().unwrap();
+        let free = lock_counted(&lock);
+        drop(free);
+        let (_, [n, us, longest]) = take_waits();
+        assert!(n >= 1, "the blocked lock is counted");
+        assert!(us >= 20_000 && longest >= 20_000, "{us} {longest}");
+        assert_eq!(take_waits().1, [0, 0, 0], "taken and reset");
     }
 
     #[test]
