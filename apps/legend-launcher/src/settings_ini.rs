@@ -1026,7 +1026,7 @@ pub fn low_vram_1440p_possible(hw: &HardwareProbe) -> bool {
 
 fn resolution_pixels(res: &str) -> Option<u64> {
     let (w, h) = res.trim().split_once(['x', 'X'])?;
-    Some(w.parse::<u64>().ok()? * h.parse::<u64>().ok()?)
+    w.parse::<u64>().ok()?.checked_mul(h.parse::<u64>().ok()?)
 }
 
 /// Returns only verified output resolutions safe for the detected GPU's VRAM.
@@ -1096,6 +1096,52 @@ pub fn sanitize_for_stability(
     cfg: &mut LauncherConfig,
     gfx: &mut GraphicsSettings,
 ) -> Vec<String> {
+    guard_settings(hw, cfg, gfx, false)
+}
+
+/// Retain explicit Series S choices from the player's own file at a known small output.
+/// Imports, profile changes and the experimental 1440p mode still use strict limits.
+fn player_scale_and_detail(hw: &HardwareProbe, cfg: &LauncherConfig, gfx: &GraphicsSettings) -> bool {
+    hw.is_low_vram_gpu() && hw.gpu_warning.is_none() && hw.vram_bytes != 0
+        && cfg.console == ConsoleProfile::SeriesS && !incompatible_preset(hw, cfg)
+        && !gfx.use_custom_resolution
+        && resolution_pixels(&gfx.resolution).is_some_and(|px| (1..=1920 * 1080).contains(&px))
+        && RESOLUTION_CHOICES.iter().any(|&(res, _)| res == gfx.resolution)
+}
+
+/// An explicit change in the game menu takes precedence over a preset upgrade.
+/// Absent keys read as default and are not evidence of such a change.
+pub fn detach_custom_series_s(hw: &HardwareProbe, cfg: &mut LauncherConfig, gfx: &GraphicsSettings) -> bool {
+    let Some(preset) = cfg.active_preset else { return false };
+    if !player_scale_and_detail(hw, cfg, gfx) {
+        return false;
+    }
+    let mut expected = GraphicsSettings::default();
+    apply_preset(preset, hw, &mut cfg.clone(), &mut expected);
+    if (gfx.upscaler_mode != "default" && gfx.upscaler_mode != expected.upscaler_mode)
+        || (gfx.texture_detail != "default" && gfx.texture_detail != expected.texture_detail)
+    {
+        cfg.active_preset = None;
+        cfg.preset_waits_for_dlss = false;
+        return true;
+    }
+    false
+}
+
+pub fn guard_player_settings(
+    hw: &HardwareProbe,
+    cfg: &mut LauncherConfig,
+    gfx: &mut GraphicsSettings,
+) -> Vec<String> {
+    guard_settings(hw, cfg, gfx, player_scale_and_detail(hw, cfg, gfx))
+}
+
+fn guard_settings(
+    hw: &HardwareProbe,
+    cfg: &mut LauncherConfig,
+    gfx: &mut GraphicsSettings,
+    allow_tuning: bool,
+) -> Vec<String> {
     let mut fixes = Vec::new();
 
     if incompatible_preset(hw, cfg) {
@@ -1142,11 +1188,11 @@ pub fn sanitize_for_stability(
             gfx.resolution = "1920x1080".to_owned();
             fixes.push("Resolution clamped to 1920x1080 below 10 GiB VRAM".to_owned());
         }
-        if gfx.upscaler_mode.eq_ignore_ascii_case("native") {
+        if !allow_tuning && gfx.upscaler_mode.eq_ignore_ascii_case("native") {
             gfx.upscaler_mode = "balanced".to_owned();
             fixes.push("Upscaler mode changed from Native to Balanced below 10 GiB VRAM".to_owned());
         }
-        if gfx.texture_detail.eq_ignore_ascii_case("full")
+        if (!allow_tuning && gfx.texture_detail.eq_ignore_ascii_case("full"))
             || gfx.texture_detail.eq_ignore_ascii_case("default")
         {
             gfx.texture_detail = "1 level down".to_owned();
@@ -2188,6 +2234,31 @@ mod tests {
         let mut gfx = GraphicsSettings { resolution: "3440x1440".to_owned(), ..GraphicsSettings::default() };
         let _ = sanitize_for_stability(&rtx4060, &mut cfg, &mut gfx);
         assert_eq!(gfx.resolution, "1920x1080");
+    }
+
+    #[test]
+    fn player_overrides_only_apply_to_a_known_small_series_s_output() {
+        let hw = HardwareProbe { vram_bytes: 8 << 30, ..HardwareProbe::default() };
+        for (res, console, keep) in [
+            ("1920x1080", ConsoleProfile::SeriesS, true),
+            ("1920x1080", ConsoleProfile::SeriesX, false),
+            ("default", ConsoleProfile::SeriesS, false),
+            ("2560x1440", ConsoleProfile::SeriesS, false),
+            ("18446744073709551615x2", ConsoleProfile::SeriesS, false),
+        ] {
+            let mut cfg = LauncherConfig { console, ..LauncherConfig::default() };
+            let mut gfx = GraphicsSettings {
+                resolution: res.to_owned(), texture_detail: "full".to_owned(), upscaler_mode: "native".to_owned(),
+                ..GraphicsSettings::default()
+            };
+            guard_player_settings(&hw, &mut cfg, &mut gfx);
+            assert_eq!(cfg.console, ConsoleProfile::SeriesS);
+            assert_eq!(gfx.texture_detail == "full", keep);
+            assert_eq!(gfx.upscaler_mode == "native", keep);
+            sanitize_for_stability(&hw, &mut cfg, &mut gfx);
+            assert_eq!(gfx.texture_detail, "1 level down");
+            assert_ne!(gfx.upscaler_mode, "native");
+        }
     }
 
     #[test]

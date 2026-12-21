@@ -57,7 +57,7 @@ use crate::settings_ini::{
     migrate_active_preset_if_needed, monitor_aspect_label, monitor_is_ultrawide,
     native_4k_ultra_pool_warning, safe_frame_generation_choices, safe_frame_generator_choices,
     safe_resolution_choices, safe_upscaler_choices, safe_upscaler_mode_choices,
-    sanitize_for_stability, ultrawide_allowed, ultrawide_switch_resolution,
+    detach_custom_series_s, guard_player_settings, ultrawide_allowed, ultrawide_switch_resolution,
 };
 use crate::system_probe::{
     AdapterProbe, GpuVendor, HardwareProbe, HeapAction, NvidiaArch, apply_nvidia_shader_heap_2048_elevated,
@@ -432,12 +432,13 @@ impl LegendApp {
             let _ = self.cfg.save(&self.cfg_path);
             let _ = self.save_ini(self.ini_path.clone());
         } else {
+            let custom = detach_custom_series_s(&self.hw, &mut self.cfg, &self.gfx);
             let migrated = migrate_active_preset_if_needed(&self.hw, &mut self.cfg, &mut self.gfx);
-            let fixes = sanitize_for_stability(&self.hw, &mut self.cfg, &mut self.gfx);
+            let fixes = guard_player_settings(&self.hw, &mut self.cfg, &mut self.gfx);
             if migrated.is_some() {
                 self.preset_unsaved = migrated;
             }
-            if migrated.is_some() || !fixes.is_empty() {
+            if custom || migrated.is_some() || !fixes.is_empty() {
                 let _ = self.cfg.save(&self.cfg_path);
                 let _ = self.save_ini(self.ini_path.clone());
                 let said = match (migrated, fixes.len()) {
@@ -649,7 +650,7 @@ impl LegendApp {
 
     fn save_all(&mut self) -> bool {
         if self.guard_may_judge() {
-            let _ = sanitize_for_stability(&self.hw, &mut self.cfg, &mut self.gfx);
+            let _ = guard_player_settings(&self.hw, &mut self.cfg, &mut self.gfx);
         }
         if !self.write_settings() {
             return false;
@@ -709,6 +710,9 @@ impl LegendApp {
         self.ini = ini;
         self.ini_path = ini_path;
         self.preset_unsaved = None;
+        if self.guard_may_judge() && detach_custom_series_s(&self.hw, &mut self.cfg, &self.gfx) {
+            self.cfg.save(&self.cfg_path)?;
+        }
         Ok(())
     }
 
@@ -722,7 +726,7 @@ impl LegendApp {
         }
         let read = GraphicsSettings::from_ini(&merged);
         let mut repaired = read.clone();
-        if sanitize_for_stability(&self.hw, &mut self.cfg.clone(), &mut repaired).is_empty() {
+        if guard_player_settings(&self.hw, &mut self.cfg.clone(), &mut repaired).is_empty() {
             return merged;
         }
         let (mut before, mut after) = (merged.clone(), merged.clone());
@@ -5295,8 +5299,12 @@ mod layout_tests {
     }
 
     /// Whether the launcher's file says the preset waits for DLSS, and the game's settings.
+    fn saved_cfg(app: &LegendApp) -> LauncherConfig {
+        serde_json::from_slice(&std::fs::read(&app.cfg_path).unwrap()).unwrap()
+    }
+
     fn saved(app: &LegendApp) -> (bool, GraphicsSettings) {
-        let cfg: LauncherConfig = serde_json::from_str(&std::fs::read_to_string(&app.cfg_path).unwrap()).unwrap();
+        let cfg = saved_cfg(app);
         let ini = SettingsIniFile::load_or_default(&app.ini_path).unwrap();
         (cfg.preset_waits_for_dlss, GraphicsSettings::from_ini(&ini))
     }
@@ -5358,16 +5366,22 @@ mod layout_tests {
     /// change it (the next, as Play makes one, and one after the file was read anew, as at a
     /// start). What is picked here is written, and the guard still repairs what the menu writes.
     #[test]
-    fn what_a_save_takes_from_the_game_menu_is_held_to_the_stability_guard() {
+    fn a_series_s_player_can_keep_full_detail_and_native_without_changing_console() {
         let (mut app, root) = app_in("guard_merge", nvidia_missing_dlls(8));
+        app.apply_selected_preset(HardwarePreset::Vram8GbSafeSeriesS);
+        assert!(app.cfg.active_preset.is_some());
         assert!(app.save_all());
         game_menu_sets(&app, &[("texture_detail", "full"), ("upscaler_mode", "native"), ("upscaler_sharpening", "0.35")]);
         app.gfx.hud_scale = "75%".to_owned();
         assert!(app.save_all());
-        let repaired = ["1 level down", "balanced", "75%"];
-        assert_eq!([app.gfx.texture_detail.as_str(), app.gfx.upscaler_mode.as_str(), app.gfx.hud_scale.as_str()], repaired);
+        let chosen = ["full", "native", "75%"];
+        let cfg = saved_cfg(&app);
+        assert_eq!(cfg.console, ConsoleProfile::SeriesS);
+        assert_eq!(cfg.active_preset, None);
+        assert!(!cfg.preset_waits_for_dlss);
+        assert_eq!([app.gfx.texture_detail.as_str(), app.gfx.upscaler_mode.as_str(), app.gfx.hud_scale.as_str()], chosen);
         let (_, ini) = saved(&app);
-        assert_eq!([ini.texture_detail.as_str(), ini.upscaler_mode.as_str(), ini.hud_scale.as_str()], repaired);
+        assert_eq!([ini.texture_detail.as_str(), ini.upscaler_mode.as_str(), ini.hud_scale.as_str()], chosen);
         let sharpening = |app: &LegendApp| SettingsIniFile::load_or_default(&app.ini_path).unwrap().get("upscaler_sharpening");
         assert_eq!(sharpening(&app).as_deref(), Some("0.35"));
 
@@ -5379,15 +5393,42 @@ mod layout_tests {
         assert!(app.save_all());
         assert_eq!(sharpening(&app).as_deref(), Some("0.35"), "a save after the file was read anew");
         let (_, ini) = saved(&app);
-        assert_eq!([ini.texture_detail.as_str(), ini.upscaler_mode.as_str(), ini.hud_scale.as_str()], ["1 level down", "balanced", "100%"]);
+        assert_eq!([ini.texture_detail.as_str(), ini.upscaler_mode.as_str(), ini.hud_scale.as_str()], ["full", "native", "100%"]);
 
         app.gfx.upscaler_sharpening = "0.5".to_owned();
         assert!(app.save_all());
         assert_eq!(sharpening(&app).as_deref(), Some("0.5"), "picked here");
-        game_menu_sets(&app, &[("texture_detail", "full")]);
-        assert!(app.save_all());
-        assert_eq!(saved(&app).1.texture_detail, "1 level down");
+        app.apply_selected_preset(HardwarePreset::Vram8GbSafeSeriesS);
+        let (cfg, gfx) = (saved_cfg(&app), saved(&app).1);
+        assert_eq!(cfg.active_preset, Some(HardwarePreset::Vram8GbSafeSeriesS));
+        assert_eq!(gfx.texture_detail, "1 level down");
+        assert_eq!(gfx.upscaler_mode, "balanced");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn menu_changes_on_disk_survive_an_old_preset_but_never_unlock_x_or_4k() {
+        for gb in [6, 8] {
+            let (mut app, root) = app_in("saved_menu", nvidia_missing_dlls(gb));
+            app.apply_selected_preset(HardwarePreset::AutoRecommended);
+            game_menu_sets(&app, &[("texture_detail", "full"), ("upscaler_mode", "native")]);
+            app.reload_ini_from_disk();
+            app.cfg.active_preset_revision = 0;
+            app.first_look(Startup { cfg_existed: true, ini_existed: true });
+            let (cfg, gfx) = (saved_cfg(&app), saved(&app).1);
+            assert_eq!(cfg.active_preset, None);
+            assert_eq!(cfg.console, ConsoleProfile::SeriesS);
+            assert_eq!((gfx.texture_detail.as_str(), gfx.upscaler_mode.as_str()), ("full", "native"));
+            app.cfg.console = ConsoleProfile::SeriesX;
+            game_menu_sets(&app, &[("resolution", "3840x2160")]);
+            assert!(app.save_all());
+            let (cfg, gfx) = (saved_cfg(&app), saved(&app).1);
+            assert_eq!(cfg.console, ConsoleProfile::SeriesS);
+            assert_eq!(gfx.resolution, "1920x1080");
+            assert_eq!(gfx.texture_detail, "1 level down");
+            assert_eq!(gfx.upscaler_mode, "balanced");
+            std::fs::remove_dir_all(&root).unwrap();
+        }
     }
 
     /// A preset sets its keys at the save after it also where it sets them to `default` over a value
