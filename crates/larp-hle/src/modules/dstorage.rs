@@ -1598,50 +1598,34 @@ thread_local! {
 struct TlsScratch {
     cell: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>,
     buf: Vec<u8>,
-    len: usize,
 }
 
 impl TlsScratch {
-    /// A decoder can inspect its destination. Keep the existing zero fill
-    /// on that path, including any previously initialized prefix.
     fn take(cell: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>, len: usize) -> Self {
         let mut buf = cell.with(|c| std::mem::take(&mut *c.borrow_mut()));
         buf.clear();
         buf.resize(len, 0);
-        Self { cell, buf, len }
-    }
-
-    /// Only file reads may reuse the initialized prefix without clearing it.
-    /// The caller gets the active slice only after every byte has been written.
-    fn read(request: &Request) -> Result<Self, HRESULT> {
-        let len = request.source_size as usize;
-        let mut buf = SRC_SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
-        if len > buf.len() {
-            buf.resize(len, 0);
-        }
-        let mut data = Self { cell: &SRC_SCRATCH, buf, len };
-        read_into(request, &mut data)?;
-        Ok(data)
+        Self { cell, buf }
     }
 }
 
 impl std::ops::Deref for TlsScratch {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        &self.buf[..self.len]
+        &self.buf
     }
 }
 
 impl std::ops::DerefMut for TlsScratch {
     fn deref_mut(&mut self) -> &mut [u8] {
-        &mut self.buf[..self.len]
+        &mut self.buf
     }
 }
 
 impl Drop for TlsScratch {
     fn drop(&mut self) {
         let mut buf = std::mem::take(&mut self.buf);
-        buf.truncate(TLS_SCRATCH_CAP);
+        buf.clear();
         if buf.capacity() > TLS_SCRATCH_CAP {
             buf.shrink_to(TLS_SCRATCH_CAP);
         }
@@ -1715,7 +1699,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
         let bytes = if options & MEMORY_SOURCE == 0 {
-            Some(TlsScratch::read(request).map_err(|hr| fail(hr, "reading the plain source"))?)
+            let mut data = TlsScratch::take(&SRC_SCRATCH, size);
+            read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
+            Some(data)
         } else { None };
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
@@ -1869,7 +1855,9 @@ fn read_source(request: &Request) -> Result<SourceBytes, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(SourceBytes::Borrowed(bytes));
     }
-    TlsScratch::read(request).map(SourceBytes::Scratch)
+    let mut bytes = TlsScratch::take(&SRC_SCRATCH, size);
+    read_into(request, &mut bytes)?;
+    Ok(SourceBytes::Scratch(bytes))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -2141,39 +2129,6 @@ mod queue_tests {
         assert_eq!(out[..], bytes[40..56]);
         let mut past = [0u8; 32];
         assert_eq!(read_from(&request, &mut past), Err(END_OF_FILE));
-        let mut request = request;
-        let address = {
-            let full = TlsScratch::read(&request).unwrap();
-            assert_eq!(&*full, &bytes[40..56]);
-            full.as_ptr()
-        };
-        request.source_size = 4;
-        request.offset = 0;
-        {
-            let short = TlsScratch::read(&request).unwrap();
-            assert_eq!(&*short, &bytes[..4]);
-            assert_eq!(short.as_ptr(), address);
-            assert!(short.buf.len() >= 16);
-        }
-        request.source_size = 16;
-        {
-            let again = TlsScratch::read(&request).unwrap();
-            assert_eq!(again.as_ptr(), address);
-            assert_eq!(&*again, &bytes[..16]);
-        }
-        request.offset = 40;
-        request.source_size = 32;
-        assert!(matches!(TlsScratch::read(&request), Err(END_OF_FILE)));
-        request.offset = 1;
-        request.source_size = 9;
-        assert_eq!(&*TlsScratch::read(&request).unwrap(), &bytes[1..10]);
-        request.source_size = 0;
-        assert!(TlsScratch::read(&request).unwrap().is_empty());
-        request.source_size = TLS_SCRATCH_CAP as u32 + 64;
-        assert!(matches!(TlsScratch::read(&request), Err(END_OF_FILE)));
-        SRC_SCRATCH.with(|cell| assert!(cell.borrow().capacity() <= TLS_SCRATCH_CAP));
-        request.source_size = 12;
-        assert_eq!(&*TlsScratch::read(&request).unwrap(), &bytes[1..13]);
         // SAFETY: created above and not shared.
         let slot0 = unsafe { &*file.cast::<Instance<File>>() }.state.reader().as_raw_handle();
         READER_SLOT.set((1, 2));
