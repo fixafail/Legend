@@ -9611,13 +9611,18 @@ impl Host {
         mut defer_to: Option<&mut Vec<ID3D12CommandList>>,
     ) -> (bool, bool, Vec<crate::mips::LoadedHandle>) {
         let _zone = larp_tracy::zone!("texture_send");
+        let t_mips = std::time::Instant::now();
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         let (mut needs_sends_at, private_upload, deferred_loaded) =
             self.mips_send(number, flush_all_mips, defer_to.as_deref_mut());
-        if let Some(drained) = crate::texevents::take() {
+        let t_take = std::time::Instant::now();
+        let drained = crate::texevents::take();
+        let t_copies = std::time::Instant::now();
+        if let Some(drained) = drained {
             needs_sends_at |= self.texture_drain(number, drained, defer_to);
         }
+        let t_flips = std::time::Instant::now();
         let due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();
@@ -9627,6 +9632,7 @@ impl Host {
             }
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
         }
+        let t_lingers = std::time::Instant::now();
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
         for (handle, hosted) in crate::texevents::lingered(finished()) {
@@ -9643,6 +9649,16 @@ impl Host {
                 crate::texevents::nulled();
             }
         }
+        let t_end = std::time::Instant::now();
+        let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_micros() as u64;
+        note_tex_split([
+            us(t_mips, t_end),
+            us(t_mips, t_take),
+            us(t_take, t_copies),
+            us(t_copies, t_flips),
+            us(t_flips, t_lingers),
+            us(t_lingers, t_end),
+        ]);
         (needs_sends_at, private_upload, deferred_loaded)
     }
 
@@ -17063,6 +17079,51 @@ const PREP_SUB_PEAKS: usize = 5;
 static PREP_SUB_PEAK_US: [std::sync::atomic::AtomicU64; PREP_SUB_PEAKS] =
     [const { std::sync::atomic::AtomicU64::new(0) }; PREP_SUB_PEAKS];
 
+/// [`Host::texture_send`] of the window's slowest one, by phase, in
+/// microseconds: all of it, the mip sends, the take of the events' textures
+/// (with its wait for the drain and the reads it did itself), the copies
+/// recorded for them, the due flips and the slots of released textures.
+/// What `prep-max: tex` is made of, said after the window's peaks.
+const TEX_PHASES: usize = 6;
+static TEX_SPLIT_MAX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TEX_SPLIT: Mutex<[u64; TEX_PHASES]> = Mutex::new([0; TEX_PHASES]);
+
+fn note_tex_split(split: [u64; TEX_PHASES]) {
+    if split[0] <= TEX_SPLIT_MAX_US.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut worst = TEX_SPLIT.lock().unwrap_or_else(|e| e.into_inner());
+    if split[0] > worst[0] {
+        *worst = split;
+        TEX_SPLIT_MAX_US.store(split[0], Ordering::Relaxed);
+    }
+}
+
+fn take_tex_split() -> [u64; TEX_PHASES] {
+    let mut worst = TEX_SPLIT.lock().unwrap_or_else(|e| e.into_inner());
+    TEX_SPLIT_MAX_US.store(0, Ordering::Relaxed);
+    std::mem::take(&mut *worst)
+}
+
+/// The window's slowest texture send by phase, and the waits for the
+/// descriptor heaps' made locks (with the mode of their mapping).
+fn tex_split_text(split: [u64; TEX_PHASES], stripes: (u8, [u64; 3])) -> String {
+    let ms = |us: u64| us as f64 / 1e3;
+    let (mode, [waits, waited_us, longest_us]) = stripes;
+    format!(
+        "  tex-max split: send {:.1} ms = mips {:.1} + events' take {:.1} + copies {:.1} + flips {:.1} + lingers {:.1} ms; \
+         made locks (stripes mode {mode}): {waits} waited, {:.1} ms, longest {:.2} ms",
+        ms(split[0]),
+        ms(split[1]),
+        ms(split[2]),
+        ms(split[3]),
+        ms(split[4]),
+        ms(split[5]),
+        ms(waited_us),
+        ms(longest_us),
+    )
+}
+
 const EXTRA_PEAKS: usize = 2;
 static EXTRA_PEAK_US: [std::sync::atomic::AtomicU64; EXTRA_PEAKS] =
     [const { std::sync::atomic::AtomicU64::new(0) }; EXTRA_PEAKS];
@@ -17601,6 +17662,7 @@ impl Meter {
             crate::reflex::line();
             crate::cardzones::report();
             window_peaks_line(peaks_us, prep_sub_peaks_us, extra_peaks_us, catchup_pairs);
+            tracing::info!("{}", tex_split_text(take_tex_split(), crate::descriptor::host::stripe_waits()));
             crate::direct::report();
             let (oversize, private, refits) = crate::rt::placement_totals();
             tracing::info!(
@@ -22955,6 +23017,20 @@ mod graphics_queue_lock_tests {
         }
         assert_eq!(overlap.load(Ordering::Relaxed), 0);
         assert_eq!(compute_done.load(Ordering::Relaxed), 2000);
+    }
+
+    #[test]
+    fn the_slowest_texture_send_of_a_window_is_kept_by_phase_and_reset() {
+        let _ = crate::host::take_tex_split();
+        crate::host::note_tex_split([5_000, 1_000, 3_000, 500, 300, 200]);
+        crate::host::note_tex_split([2_000, 2_000, 0, 0, 0, 0]);
+        crate::host::note_tex_split([12_000, 1_000, 9_500, 1_000, 300, 200]);
+        let worst = crate::host::take_tex_split();
+        assert_eq!(worst, [12_000, 1_000, 9_500, 1_000, 300, 200]);
+        assert_eq!(crate::host::take_tex_split(), [0; crate::host::TEX_PHASES]);
+        let text = crate::host::tex_split_text(worst, (2, [3, 4_500, 2_000]));
+        assert!(text.contains("send 12.0 ms = mips 1.0 + events' take 9.5 + copies 1.0 + flips 0.3 + lingers 0.2 ms"), "{text}");
+        assert!(text.contains("made locks (stripes mode 2): 3 waited, 4.5 ms, longest 2.00 ms"), "{text}");
     }
 
     #[test]
