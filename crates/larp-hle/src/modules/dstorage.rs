@@ -1601,6 +1601,16 @@ struct TlsScratch {
     len: usize,
 }
 
+// Temporary R3 comparison. A single executable and identical decoder/checks.
+fn r3_f6() -> bool {
+    static REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REUSE.get_or_init(|| {
+        let reuse = std::env::var("LARP_BENCH_R3_F6").as_deref() != Ok("0");
+        tracing::info!("R3 scratch reuse={reuse}");
+        reuse
+    })
+}
+
 impl TlsScratch {
     /// A decoder can inspect its destination. Keep the existing zero fill
     /// on that path, including any previously initialized prefix.
@@ -1615,6 +1625,11 @@ impl TlsScratch {
     /// The caller gets the active slice only after every byte has been written.
     fn read(request: &Request) -> Result<Self, HRESULT> {
         let len = request.source_size as usize;
+        if !r3_f6() {
+            let mut data = Self::take(&SRC_SCRATCH, len);
+            read_into(request, &mut data)?;
+            return Ok(data);
+        }
         let mut buf = SRC_SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
         if len > buf.len() {
             buf.resize(len, 0);
@@ -1641,7 +1656,11 @@ impl std::ops::DerefMut for TlsScratch {
 impl Drop for TlsScratch {
     fn drop(&mut self) {
         let mut buf = std::mem::take(&mut self.buf);
-        buf.truncate(TLS_SCRATCH_CAP);
+        if r3_f6() {
+            buf.truncate(TLS_SCRATCH_CAP);
+        } else {
+            buf.clear();
+        }
         if buf.capacity() > TLS_SCRATCH_CAP {
             buf.shrink_to(TLS_SCRATCH_CAP);
         }
@@ -2153,7 +2172,11 @@ mod queue_tests {
             let short = TlsScratch::read(&request).unwrap();
             assert_eq!(&*short, &bytes[..4]);
             assert_eq!(short.as_ptr(), address);
-            assert!(short.buf.len() >= 16);
+            if r3_f6() {
+                assert!(short.buf.len() >= 16);
+            } else {
+                assert_eq!(short.buf.len(), 4);
+            }
         }
         request.source_size = 16;
         {
