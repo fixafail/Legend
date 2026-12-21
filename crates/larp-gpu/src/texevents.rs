@@ -2413,6 +2413,7 @@ const LINGER_FRAMES: u64 = 2;
 /// Batched [`linger`] for `Host::texture_drain`: acquires `LINGER` once and
 /// reads `frame::current()` once for all released slots in the drain.
 pub(crate) fn linger_batch(entries: Vec<(u64, Arc<Hosted>)>, number: u64) {
+    let _r4_sample = crate::r4::sample(29);
     if entries.is_empty() {
         return;
     }
@@ -2437,6 +2438,7 @@ pub(crate) fn linger_batch(entries: Vec<(u64, Arc<Hosted>)>, number: u64) {
 /// until `crate::slotfree` gives it back ([`slot_returning`] makes it); one
 /// made from a record since is not among them.
 pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
+    let _r4_sample = crate::r4::sample(28);
     if LINGERING.load(Relaxed) == 0 {
         return Vec::new();
     }
@@ -3968,6 +3970,7 @@ fn needs_read(bytes: &Bytes) -> bool {
 /// the uploads in event order, those that waited without bytes read and
 /// detiled now. None if nothing waits.
 pub(crate) fn take() -> Option<Drained> {
+    let _r4_sample = crate::r4::sample(30);
     let _zone = larp_tracy::zone!("texture events: take for a submission");
     filled::drain();
     #[cfg(feature = "diagnostics")]

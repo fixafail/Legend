@@ -77,6 +77,7 @@ thread_local! {
 /// set would be read in the wrong words by the title's own fill: counted,
 /// and the first said.
 pub fn filled(table: u64, layout: u64) {
+    let _r4_sample = crate::r4::sample(31);
     add(N::Fills, 1);
     if layout != 0 {
         // SAFETY: the layout the title's fill has just read, title data.
@@ -110,6 +111,7 @@ pub(crate) fn noted(table: u64) -> Option<u64> {
 /// What describes `table`, bound with no fill of the calling thread's
 /// before it: the persistent table at that address, else nothing.
 pub(crate) fn unfilled(table: u64) -> Described {
+    let _r4_sample = crate::r4::sample(32);
     persistent().and_then(|p| p.at(table)).map_or(Described::None, Described::Persistent)
 }
 
