@@ -1616,7 +1616,6 @@ pub(crate) fn quick_or_take_decoded(
     live: &Live,
     can_skip: impl FnOnce(Quick) -> bool,
 ) -> QuickOrGot {
-    let _r4_sample = crate::r4::phase(7);
     match lookup_live(r, decoded, None, live, can_skip) {
         QuickOrFound::Quick(q) => QuickOrGot::Quick(q),
         QuickOrFound::Found(taken) => QuickOrGot::Got(Got::Staged(taken)),

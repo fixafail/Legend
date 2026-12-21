@@ -24,7 +24,6 @@
 #[path = "../../larp-shader/tests/rdna2_oracle/agility.rs"]
 mod test_agility;
 
-mod r4;
 mod submitzones;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]

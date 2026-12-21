@@ -2704,7 +2704,6 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
-    let _r4_sample = crate::r4::indirect();
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
