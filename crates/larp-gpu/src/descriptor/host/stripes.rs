@@ -21,6 +21,7 @@ pub(super) fn set_mode(mode: u8) {
 
 /// A wait of `us` microseconds for a made lock another thread held.
 pub(super) fn waited(us: u64) {
+    crate::host::tex_sample::waited(us);
     WAITS[0].fetch_add(1, Relaxed);
     WAITS[1].fetch_add(us, Relaxed);
     WAITS[2].fetch_max(us, Relaxed);

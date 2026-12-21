@@ -1712,7 +1712,7 @@ impl HostHeap {
         use windows::core::Interface;
         let _stripe = stripes::lock_made(&self.made_locks[self.stripes.at(index)].0, || ());
         let shows = self.kept.get(index as usize).is_some_and(|k| {
-            k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| kept.as_raw() == texture.as_raw())
+            crate::host::tex_sample::span(3, || k.lock().unwrap_or_else(|e| e.into_inner())).as_ref().is_some_and(|kept| kept.as_raw() == texture.as_raw())
         });
         if !shows {
             return false;
@@ -1733,7 +1733,7 @@ impl HostHeap {
 
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
-        self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+        self.kept.get(index as usize).is_some_and(|k| crate::host::tex_sample::span(3, || k.lock().unwrap_or_else(|e| e.into_inner())).is_some())
     }
 
     /// Runs `f`, a write of a slot's record, under the lock every making
@@ -1988,7 +1988,7 @@ impl HostHeap {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
         if let Some(slot) = self.kept.get(index as usize) {
-            let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
+            let old = std::mem::replace(&mut *crate::host::tex_sample::span(3, || slot.lock().unwrap_or_else(|e| e.into_inner())), resource);
             // A running submission may still read the old resource through
             // this slot.
             if let Some(old) = old {
