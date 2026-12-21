@@ -121,6 +121,7 @@ struct Sl {
     _library: Library,
     init: abi::SlInit,
     shutdown: Option<abi::SlShutdown>,
+    free_resources: Option<abi::SlFreeResources>,
     is_feature_supported: abi::SlIsFeatureSupported,
     set_tag_for_frame: abi::SlSetTagForFrame,
     get_feature_requirements: abi::SlGetFeatureRequirements,
@@ -563,6 +564,10 @@ fn load(path: &Path) -> Result<Sl, String> {
     Ok(Sl {
         init: get!(c"slInit", abi::SlInit),
         shutdown,
+        free_resources: find(c"slFreeResources")
+            .ok()
+            // SAFETY: sl_core_api.h, slFreeResources(feature, const ViewportHandle&).
+            .map(|f| unsafe { std::mem::transmute::<*const c_void, abi::SlFreeResources>(f) }),
         is_feature_supported: get!(c"slIsFeatureSupported", abi::SlIsFeatureSupported),
         set_tag_for_frame: get!(c"slSetTagForFrame", abi::SlSetTagForFrame),
         get_feature_requirements: get!(c"slGetFeatureRequirements", abi::SlGetFeatureRequirements),
@@ -842,6 +847,8 @@ struct State {
     /// Frame generation on, and the frames generated to each it was asked.
     on: bool,
     generated: u32,
+    /// Off can retain resources. Cleared only when the drained viewport is retired.
+    fg_resources: bool,
     /// The most the card generates natively, as DLSS-G reported (0 not asked yet).
     native_most: u32,
     /// The most the card generates, within DLSS-G and MFG unlocker limits (0 not asked yet).
@@ -1040,6 +1047,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
             crate::mfg::try_unlock_loaded_providers();
         }
         state.on = on;
+        state.fg_resources |= on;
         state.generated = generated;
         if on && !crate::mfg::gate_patched() {
             crate::mfg::try_unlock_loaded_providers();
@@ -1075,6 +1083,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
             );
             if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
                 state.on = true;
+                state.fg_resources = true;
                 state.generated = fallback;
                 state.most = state.most.min(fallback);
                 state.stepped_down = true;
@@ -1096,14 +1105,16 @@ pub(crate) fn after_present() {
         return;
     }
     let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else { return };
-    let on = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
-    if !on {
+    // Keep the viewport live until GetState returns, including during shutdown.
+    let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.as_ref().is_some_and(|s| s.on) || SHUTDOWN.load(Acquire) {
         return;
     }
     let mut state = abi::DlssgState::default();
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
+    drop(guard);
     if code != 0 {
         return;
     }
@@ -1158,7 +1169,11 @@ pub(crate) fn begin_shutdown() -> bool {
             let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
             let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
             // SAFETY: valid viewport handle and options while Streamline is still initialized.
-            unsafe { set_options(&viewport, &options) };
+            let code = unsafe { set_options(&viewport, &options) };
+            if code != abi::RESULT_OK && code != abi::RESULT_WARN_OUT_OF_VRAM {
+                tracing::warn!(code, result = abi::result_name(code), "Streamline: DLSS-G off failed at shutdown");
+                return true;
+            }
             s.on = false;
             s.generated = 0;
         }
@@ -1166,7 +1181,44 @@ pub(crate) fn begin_shutdown() -> bool {
     true
 }
 
-/// Phase 2 of Streamline shutdown: releases retained tagged resources and
+// NVIDIA ProgrammingGuideDLSS_G.md, "Disabling DLSS-G": Off, then
+// slFreeResources. An Off present is not guaranteed on the exit path.
+fn release_viewport(
+    state: &mut State,
+    free: impl FnOnce(u32, &abi::ViewportHandle) -> i32,
+) -> Option<i32> {
+    if state.on || !std::mem::take(&mut state.fg_resources) {
+        return None;
+    }
+    Some(free(abi::FEATURE_DLSS_G, &abi::ViewportHandle::new(VIEWPORT_FG)))
+}
+
+/// After GPU idle, retire DLSS-G while the device's NGX instance is still live.
+/// Keep the tagged copies until Streamline shutdown, including on failure.
+pub(crate) fn release_fg_resources() {
+    let Some(sl) = SL.get() else { return };
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = guard.as_mut() else { return };
+    let Some(free) = sl.free_resources else {
+        if state.fg_resources {
+            tracing::warn!("Streamline: missing slFreeResources at shutdown");
+        }
+        return;
+    };
+    if let Some(code) = release_viewport(state, |feature, viewport| {
+        // SAFETY: slInit succeeded, viewport is off, the GPU is drained, and
+        // STATE excludes concurrent DLSS-G calls for this viewport.
+        unsafe { free(feature, viewport) }
+    }) {
+        if code == abi::RESULT_OK {
+            tracing::info!("Streamline: released DLSS-G viewport before NGX shutdown");
+        } else {
+            tracing::warn!(code, result = abi::result_name(code), "Streamline: slFreeResources(DLSS-G) failed");
+        }
+    }
+}
+
+/// Final phase of Streamline shutdown: releases retained tagged resources and
 /// invokes `slShutdown()` after all in-flight GPU work has drained.
 pub(crate) fn finish_shutdown() {
     let Some(sl) = SL.get() else { return };
@@ -1242,6 +1294,31 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_only_a_retained_off_viewport_once() {
+        let mut state = State::default();
+        assert_eq!(release_viewport(&mut state, |_, _| unreachable!()), None);
+        state.on = true;
+        state.fg_resources = true;
+        assert_eq!(release_viewport(&mut state, |_, _| unreachable!()), None);
+        state.on = false;
+        let mut seen = None;
+        let code = release_viewport(&mut state, |f, v| {
+            seen = Some((f, v.value));
+            abi::RESULT_OK
+        });
+        assert_eq!(seen, Some((1000, 0)));
+        assert_eq!(code, Some(abi::RESULT_OK));
+        assert_eq!(release_viewport(&mut state, |_, _| unreachable!()), None);
+    }
+
+    #[test]
+    fn report_failed_release_without_double_free() {
+        let mut state = State { fg_resources: true, ..State::default() };
+        assert_eq!(release_viewport(&mut state, |_, _| 17), Some(17));
+        assert_eq!(release_viewport(&mut state, |_, _| unreachable!()), None);
+    }
 
     #[test]
     fn backend_variable_asks_streamline_only_by_its_names() {

@@ -275,6 +275,7 @@ pub fn shutdown_nvidia() {
         && host::wait_graphics_idle_for_shutdown(remaining.max(std::time::Duration::from_millis(250)));
     if gpu_idle {
         copyback::exposure::report();
+        slfg::release_fg_resources();
         dlss::finish_shutdown();
         slfg::finish_shutdown();
     } else {
