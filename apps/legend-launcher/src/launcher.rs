@@ -176,9 +176,7 @@ impl LaunchPlan {
     pub fn spawn_prewarm(&self) -> Result<(Child, PathBuf)> {
         fs::create_dir_all(&self.logs_dir)
             .with_context(|| format!("creating logs dir {}", self.logs_dir.display()))?;
-        let prewarm_log = rotate_log(&self.logs_dir.join("prewarm.log"));
-        let err_file = File::create(&prewarm_log)
-            .with_context(|| format!("creating {}", prewarm_log.display()))?;
+        let (err_file, prewarm_log) = rotate_log(&self.logs_dir.join("prewarm.log"))?;
 
         let mut cmd = Command::new(&self.runtime_exe);
         cmd.arg("prewarm")
@@ -209,9 +207,7 @@ impl LaunchPlan {
     pub fn spawn(&self) -> Result<(Child, PathBuf)> {
         fs::create_dir_all(&self.logs_dir)
             .with_context(|| format!("creating logs dir {}", self.logs_dir.display()))?;
-        let log_path = rotate_log(&self.logs_dir.join("play.log"));
-        let log_stdout = File::create(&log_path)
-            .with_context(|| format!("creating {}", log_path.display()))?;
+        let (log_stdout, log_path) = rotate_log(&self.logs_dir.join("play.log"))?;
         let log_stderr = log_stdout
             .try_clone()
             .context("cloning play.log handle for stderr")?;
@@ -240,49 +236,91 @@ impl LaunchPlan {
 
 /// Keeps the log of the run before this one as `<stem>.prev.log` (in place of an older one), so
 /// that starting again after a crash does not take its log away. An empty log is not kept: it would
-/// only push out one that says something. Returns where this run's log goes: `path`, or, where the
-/// one before could not be kept, a name of this run's own beside it (`<stem>.<ms>-<n>.log`), so
-/// that the only copy of the log before is not written over. Whether this run's log can be made
-/// there is up to the caller, which starts nothing where it cannot. Of the logs with a name of
-/// their own only the newest [`OWN_LOGS_KEPT`] are kept.
-fn rotate_log(path: &Path) -> PathBuf {
+/// only push out one that says something. Returns this run's log, made and open for writing, and
+/// where it lies: `path`, or, where the one before could not be kept, a name of this run's own
+/// beside it (`<stem>.<ms>-<n>.log`), so that the only copy of the log before is not written over.
+/// That one is made only where no file has its name yet: another start's log of that name is not
+/// written over either. Where this run's log cannot be made, the error says why, and the caller
+/// starts nothing. Of the logs with a name of their own only the newest [`OWN_LOGS_KEPT`] are kept.
+fn rotate_log(path: &Path) -> Result<(File, PathBuf)> {
     rotate_log_with(path, |from, to| fs::rename(from, to), |from, to| fs::copy(from, to).map(drop))
 }
 
 /// How many of the logs [`rotate_log`] gave a run's own name are kept beside one: the newest.
 const OWN_LOGS_KEPT: usize = 3;
 
+/// How many names [`create_first_free`] tries for one file before it gives up.
+const FREE_NAMES_TRIED: u32 = 1000;
+
 fn rotate_log_with(
     path: &Path,
-    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
-    mut copy: impl FnMut(&Path, &Path) -> std::io::Result<()>,
-) -> PathBuf {
+    rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+    copy: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(File, PathBuf)> {
     prune_own_logs(path, OWN_LOGS_KEPT);
-    if !fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0) {
-        return path.to_owned();
+    if keep_previous_log(path, rename, copy) {
+        let file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
+        return Ok((file, path.to_owned()));
     }
-    let previous = path.with_extension("prev.log");
-    if rename(path, &previous).is_ok() {
-        return path.to_owned();
-    }
-    // A log still open elsewhere cannot be renamed, but copied. The copy only takes the place of
-    // the older one once it is whole.
-    let part = path.with_extension("prev.log.part");
-    if copy(path, &part).and_then(|()| rename(&part, &previous)).is_ok() {
-        return path.to_owned();
-    }
-    let _ = fs::remove_file(&part);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    let mut n = 0u32;
-    loop {
-        let own = path.with_extension(format!("{stamp}-{n}.log"));
-        if !own.exists() {
-            return own;
-        }
-        n += 1;
+    own_log(path, stamp)
+}
+
+/// Whether this run may write its log at `path`: nothing is there to keep, or the log there is
+/// kept as `<stem>.prev.log` now.
+fn keep_previous_log(
+    path: &Path,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+    mut copy: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> bool {
+    if !fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return true;
     }
+    let previous = path.with_extension("prev.log");
+    if rename(path, &previous).is_ok() {
+        return true;
+    }
+    // A log still open elsewhere cannot be renamed, but copied: into a file this start makes for
+    // itself, so that a file with such a name there before (another launcher's copy, say) is
+    // neither written over nor removed. The copy only takes the place of the older one once it is
+    // whole; where it does not, only this start's own file is removed.
+    let pid = std::process::id();
+    let Ok((file, part)) = create_first_free(|n| path.with_extension(format!("prev.log.{pid}-{n}.part"))) else {
+        return false;
+    };
+    drop(file);
+    if copy(path, &part).and_then(|()| rename(&part, &previous)).is_ok() {
+        return true;
+    }
+    let _ = fs::remove_file(&part);
+    false
+}
+
+/// This run's log under a name of its own beside `path`, `<stem>.<stamp>-<n>.log` with the first
+/// `n` no file has yet.
+fn own_log(path: &Path, stamp: u128) -> Result<(File, PathBuf)> {
+    create_first_free(|n| path.with_extension(format!("{stamp}-{n}.log")))
+        .with_context(|| format!("creating a log of its own beside {}", path.display()))
+}
+
+/// Makes the first file `name(0)`, `name(1)`, … that is not there yet, open for writing: a file
+/// that is there already is neither opened nor written over, also where another process makes it
+/// at the same time. Ends with the first error other than the name being taken.
+fn create_first_free(name: impl Fn(u32) -> PathBuf) -> std::io::Result<(File, PathBuf)> {
+    for n in 0..FREE_NAMES_TRIED {
+        let path = name(n);
+        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((file, path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("{FREE_NAMES_TRIED} names taken, up to {}", name(FREE_NAMES_TRIED - 1).display()),
+    ))
 }
 
 /// Removes all but the newest `keep` of the logs [`rotate_log_with`] gave a run's own name beside
@@ -711,6 +749,7 @@ pub fn validate_game_exe_readonly(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::config::{CardBudget, ConsoleProfile};
+    use std::io::Write;
 
     #[test]
     fn the_log_of_the_run_before_is_kept() {
@@ -719,8 +758,8 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let (log, previous) = (dir.join("play.log"), dir.join("play.prev.log"));
         let start = |text: &str| {
-            let to = rotate_log(&log);
-            fs::write(&to, text).unwrap();
+            let (mut file, to) = rotate_log(&log).unwrap();
+            file.write_all(text.as_bytes()).unwrap();
             to
         };
         start("first run: crashed");
@@ -742,7 +781,7 @@ mod tests {
         assert_ne!(own, log);
         assert_eq!(fs::read_to_string(&own).unwrap(), "fifth run");
         assert_eq!(fs::read_to_string(&log).unwrap(), "fourth run");
-        assert_ne!(rotate_log(&log), own, "the next one gets another");
+        assert_ne!(rotate_log(&log).unwrap().1, own, "the next one gets another");
         fs::remove_dir(&previous).unwrap();
 
         // The log is still open elsewhere, so it is copied; a copy that breaks off neither takes
@@ -753,21 +792,98 @@ mod tests {
             fs::write(to, &fs::read(from)?[..3])?;
             Err(std::io::Error::other("disk full"))
         };
-        let to = rotate_log_with(&log, locked, broken_copy);
+        let (_, to) = rotate_log_with(&log, locked, broken_copy).unwrap();
         assert_ne!(to, log);
         assert_eq!(fs::read_to_string(&previous).unwrap(), "kept before");
         assert_eq!(fs::read_to_string(&log).unwrap(), "fourth run");
-        assert!(!dir.join("play.prev.log.part").exists());
+        assert_eq!(parts(&dir), Vec::<String>::new());
         // A copy that works takes its place.
         let mut renames = 0;
         let locked_once = |from: &Path, to: &Path| {
             renames += 1;
             if renames == 1 { Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)) } else { fs::rename(from, to) }
         };
-        let to = rotate_log_with(&log, locked_once, |from, to| fs::copy(from, to).map(drop));
+        let (_, to) = rotate_log_with(&log, locked_once, |from, to| fs::copy(from, to).map(drop)).unwrap();
         assert_eq!(to, log);
         assert_eq!(fs::read_to_string(&previous).unwrap(), "fourth run");
-        assert!(!dir.join("play.prev.log.part").exists());
+        assert_eq!(parts(&dir), Vec::<String>::new());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The names of the `.part` files in `dir`.
+    fn parts(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".part"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A start writes over and removes no file it did not make: the copy of a log still open
+    /// elsewhere goes to a file of its own, so a file with such a name there before (another
+    /// launcher's copy, say, or one under the name all starts used before) stays as it is, whether
+    /// the copy works or not; and a log of the run's own name is made under the next name no file
+    /// has yet, so another start's log of that name stays too.
+    #[test]
+    fn a_start_writes_over_and_removes_no_file_it_did_not_make() {
+        let dir = std::env::temp_dir().join(format!("legend-rotate-others-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (log, previous) = (dir.join("play.log"), dir.join("play.prev.log"));
+        fs::write(&log, "run before").unwrap();
+        fs::write(&previous, "kept before").unwrap();
+        let theirs = [
+            dir.join("play.prev.log.part"),
+            dir.join(format!("play.prev.log.{}-0.part", std::process::id())),
+        ];
+        for path in &theirs {
+            fs::write(path, "another launcher's copy").unwrap();
+        }
+        let left_alone = |what: &str| {
+            for path in &theirs {
+                assert_eq!(fs::read_to_string(path).unwrap(), "another launcher's copy", "{what}: {}", path.display());
+            }
+        };
+        let locked = |_: &Path, _: &Path| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+
+        let mut copied_to = Vec::new();
+        let broken_copy = |from: &Path, to: &Path| {
+            copied_to.push(to.to_owned());
+            fs::write(to, &fs::read(from)?[..3])?;
+            Err(std::io::Error::other("disk full"))
+        };
+        let (_, own) = rotate_log_with(&log, locked, broken_copy).unwrap();
+        assert_ne!(own, log);
+        assert_eq!(copied_to.len(), 1);
+        assert!(!theirs.contains(&copied_to[0]), "{}", copied_to[0].display());
+        assert!(!copied_to[0].exists(), "its own copy is removed");
+        left_alone("a copy that breaks off");
+        assert_eq!(fs::read_to_string(&previous).unwrap(), "kept before");
+
+        let mut renames = 0;
+        let locked_once = |from: &Path, to: &Path| {
+            renames += 1;
+            if renames == 1 { Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)) } else { fs::rename(from, to) }
+        };
+        let (_, to) = rotate_log_with(&log, locked_once, |from, to| fs::copy(from, to).map(drop)).unwrap();
+        assert_eq!(to, log);
+        assert_eq!(fs::read_to_string(&previous).unwrap(), "run before");
+        left_alone("a copy that works");
+        assert_eq!(parts(&dir).len(), theirs.len());
+
+        // Another start took the name this run's own log would have had.
+        let stamp = 170_000_000_000;
+        let taken = log.with_extension(format!("{stamp}-0.log"));
+        fs::write(&taken, "another start's log").unwrap();
+        let (_, own) = own_log(&log, stamp).unwrap();
+        assert_eq!(own, log.with_extension(format!("{stamp}-1.log")));
+        assert_eq!(own_log(&log, stamp).unwrap().1, log.with_extension(format!("{stamp}-2.log")));
+        assert_eq!(fs::read_to_string(&taken).unwrap(), "another start's log");
+        // Where none can be made, it says why.
+        let nowhere = dir.join("missing").join("play.log");
+        assert!(own_log(&nowhere, stamp).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -787,7 +903,7 @@ mod tests {
             fs::write(path, "").unwrap();
         }
         let locked = |_: &Path, _: &Path| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-        let to = rotate_log_with(&log, locked, locked);
+        let (_, to) = rotate_log_with(&log, locked, locked).unwrap();
         assert!(own_log_order("play", &to.file_name().unwrap().to_string_lossy()).is_some(), "{}", to.display());
         let kept: Vec<bool> = own.iter().map(|path| path.exists()).collect();
         assert_eq!(kept, [false, false, true, true, true]);
