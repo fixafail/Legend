@@ -133,6 +133,14 @@ To keep upstream fixes from `larpcity/larp` cleanly cherry-pickable with minimal
 | **Upscaling & Display** | DLSS, FSR, DittoSR, Frame Generation (Streamline / MVFG / FSR), Reflex, HDR10, Ultrawide |
 | **Input & Audio** | Raw Input Mouse & Keyboard, native DualSense / DualShock 4 HID (USB & BT) + haptics, XMA2 & Opus audio |
 
+### `v0.4.2` — A Steadier Launcher & Leaner Frames
+`Cache: NONE` — no shader or pipeline is rebuilt: all 25,765 shader programs are the same as in v0.4.1. Keep your cache folder.
+- **Launcher (`apps/legend-launcher`):** the hardware check runs on a thread of its own, so the window no longer freezes at the start, and the game only starts once a check has passed. What the game's own menu wrote, and values you set by hand that the launcher cannot show, stay at every save. A preset waiting for DLSS no longer overrides an imported settings file. OptiScaler's proxy files are parked all together or not at all. The log of the run before is never written over, and two launchers never share a temporary file.
+- **Stability (`crates/larp-gpu`, `apps/larp`):** the report of a lost graphics device never waits, a ray-reconstruction guide is never rewritten while the card may still read it, NVIDIA driver settings are opened one session at a time, and a mod's library path that cannot be made absolute is refused.
+- **Settings (`crates/larp-game`):** ray-traced sun shadows switched in the menu take effect at the next start, as the menu says.
+- **Leaner frames (`crates/larp-gpu`):** the card-clock helper threads only run when their log line is asked for, and diagnostics-only bookkeeping is left out of release builds.
+- **Logs:** each 5-second window now says which phase of the slowest texture upload took the time, how long threads waited for descriptor locks, and how ended views were let go — for the next round of tuning.
+
 ### `v0.4.1` — Ray Reconstruction (Experimental) & Safer Endings
 `Cache: PARTIAL` — 15 of 25,765 shaders are new, the rest of the cache stays. Figures: RTX 4080, 2560x1440, GI High, DLSS Quality, unless another card is named.
 - **DLSS Ray Reconstruction (`crates/larp-gpu`, experimental, off by default):** a switch in the launcher under Graphics, for NVIDIA RTX cards. Mirrors, metal, wet pavement and water reflect more sharply, with the brightness the game gives its reflections. It cost 10 % FPS over a 32-minute flight (58.0 → 52.4) and up to 500 MB of video memory. On an RTX 3060 Ti with 8 GB and 16 GB of RAM it ran without a crash, but left as little as 568 MB of RAM free. In shallow water reflections can show hard outlines.
