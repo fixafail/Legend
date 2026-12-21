@@ -769,16 +769,55 @@ fn plan_drain_count(ops: &[(OpKind, u64, bool)], budget: u64) -> usize {
 
 static OPS: Mutex<VecDeque<QueuedOp>> = Mutex::new(VecDeque::new());
 
+// R3 bench observation only. Record the end under OPS, then release
+// before logging. All producers and consumers use the same timeline.
+struct ObservedOps {
+    code: u32,
+    start: u64,
+    got: u64,
+    cycles: u64,
+    guard: Option<std::sync::MutexGuard<'static, VecDeque<QueuedOp>>>,
+}
+fn clock_ns() -> u64 {
+    static T: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+}
+fn observed_ops(code: u32) -> ObservedOps {
+    let start = clock_ns();
+    let guard = crate::host::tex_sample::span(8, || OPS.lock().unwrap_or_else(|e| e.into_inner()));
+    let got = clock_ns();
+    let cycles = crate::host::thread_cycles();
+    ObservedOps { code, start, got, cycles, guard: Some(guard) }
+}
+impl std::ops::Deref for ObservedOps {
+    type Target = VecDeque<QueuedOp>;
+    fn deref(&self) -> &Self::Target { self.guard.as_deref().unwrap() }
+}
+impl std::ops::DerefMut for ObservedOps {
+    fn deref_mut(&mut self) -> &mut Self::Target { self.guard.as_deref_mut().unwrap() }
+}
+impl Drop for ObservedOps {
+    fn drop(&mut self) {
+        let end = clock_ns();
+        let cycles = crate::host::thread_cycles().saturating_sub(self.cycles);
+        drop(self.guard.take());
+        if self.got-self.start >= 500_000 || end-self.got >= 100_000 {
+            tracing::info!("R3H at={} start={} got={} end={} hold_cycles={cycles}",self.code,self.start,self.got,end);
+        }
+    }
+}
+
+
 fn queue(ops: impl IntoIterator<Item = QueuedOp>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    observed_ops(773).extend(ops);
 }
 
 /// What waits for the submission about to start, paced to [`DRAIN_BUDGET_BYTES`]
 /// on clean `Op::Shows` boundaries while letting urgent handles (plus their
 /// per-resource/per-handle dependencies) through immediately without dragging
 /// unrelated non-urgent mip upgrades past the budget (F5).
-pub(crate) fn take() -> Vec<Op> {
-    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+pub(crate) fn take(estimated: Option<&mut u64>) -> Vec<Op> {
+    let mut queued = observed_ops(781);
     if queued.is_empty() {
         return Vec::new();
     }
@@ -790,6 +829,9 @@ pub(crate) fn take() -> Vec<Op> {
         })
         .collect();
     let indices = select_drain_indices(&meta, DRAIN_BUDGET_BYTES);
+    if let Some(bytes) = estimated {
+        *bytes = indices.iter().map(|&i| meta[i].1).fold(0, u64::saturating_add);
+    }
     if indices.len() == queued.len() && indices.iter().enumerate().all(|(a, &b)| a == b) {
         return queued.drain(..).map(|q| q.op).collect();
     }
@@ -908,13 +950,16 @@ pub(crate) fn take_all_window() -> (u64, u64) {
 
 /// Drains every queued op unconditionally (used on synchronous/settled
 /// submissions so nothing remains deferred across a settle).
-pub(crate) fn take_all() -> Vec<Op> {
+pub(crate) fn take_all(estimated: Option<&mut u64>) -> Vec<Op> {
     use std::sync::atomic::Ordering::Relaxed;
-    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut queued = observed_ops(916);
     if queued.is_empty() {
         return Vec::new();
     }
     let bytes: u64 = queued.iter().map(|q| q.bytes).sum();
+    if let Some(out) = estimated {
+        *out = bytes;
+    }
     TAKE_ALL_WINDOW[0].fetch_add(1, Relaxed);
     TAKE_ALL_WINDOW[1].fetch_add(bytes, Relaxed);
     queued.drain(..).map(|q| q.op).collect()
@@ -2098,7 +2143,7 @@ fn exchange(
 ) -> bool {
     ops.push(QueuedOp::new(Op::Shows { handle, hosted: hosted.clone(), loaded: None }, 0, urgent));
     add(EXCHANGED, 1);
-    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut queued = observed_ops(2107);
     let replaced = crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
     queued.extend(ops);
     replaced
@@ -2785,7 +2830,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             && let Some(QueuedOp { op: Op::Shows { handle: h, .. }, .. }) = ops.last_mut()
         {
             *h = handle;
-            let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut queued = observed_ops(2794);
             replaced = crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
             queued.extend(ops);
         }
