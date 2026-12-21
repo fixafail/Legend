@@ -6234,17 +6234,7 @@ impl State {
         words.clear();
         starts.clear();
         let lists = (&mut words, &mut starts, &mut selected, &mut viewed, &mut kinds);
-        static R4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let enabled = *R4.get_or_init(|| {
-            let b = std::env::var("LARP_BENCH_R4_CPU").is_ok_and(|s| s == "1");
-            tracing::info!("R4 option={b}");
-            b
-        });
-        let handle = if enabled {
-            self.stage_lists::<true>(list, t, plan, compute, made, lists)
-        } else {
-            self.stage_lists::<false>(list, t, plan, compute, made, lists)
-        };
+        let handle = self.stage_lists(list, t, plan, compute, made, lists);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
@@ -6273,7 +6263,7 @@ impl State {
     /// The stage reads its lists through one raw view of a scratch chunk: a
     /// list that lies in another chunk than the bind's is copied into it,
     /// its words only, and lies there from then on.
-    fn stage_lists<const LOCAL: bool>(
+    fn stage_lists(
         &mut self,
         list: &HostList,
         t: &crate::pipeline::Translated,
@@ -6391,39 +6381,29 @@ impl State {
                 &selected[..]
             };
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
-            if LOCAL {
-                // Check the list in place before lending its slot to the walk.
-                // Sample persistent writes once, after finding the slot as before.
-                let lent = self.lent.take().unwrap_or_default();
-                let identity = (self.part, list.id(), self.live.serial(), heap_key);
-                let resident = self.built_mut(compute, at);
-                let writes = match described {
-                    Described::Persistent(i) => crate::tablefill::writes(i),
-                    _ => 0,
-                };
-                let stands = resident.stands(identity, writes);
-                if stands && resident.ready_for(now, reads) {
-                    use crate::tablefill::{self, N};
-                    static HIT: std::sync::Once = std::sync::Once::new();
-                    HIT.call_once(|| tracing::info!("R4 table in-place first hit"));
-                    tablefill::add(N::Found, 1);
-                    if resident.owed == 0 {
-                        tablefill::add(N::Skipped, 1);
-                    }
-                    self.lent = Some(lent);
-                } else {
-                    let mut built = std::mem::replace(resident, lent);
-                    let stood = self.stand::<true>(
-                        list, host, heap, heap_key, heap_view_range, staged_here,
-                        (table, first, described), (writes, stands), now, reads, &mut built,
-                    );
-                    self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
-                    stood?;
+            // Check the list in place before lending its slot to the walk.
+            // Sample persistent writes once, after finding the slot as before.
+            let lent = self.lent.take().unwrap_or_default();
+            let identity = (self.part, list.id(), self.live.serial(), heap_key);
+            let resident = self.built_mut(compute, at);
+            let writes = match described {
+                Described::Persistent(i) => crate::tablefill::writes(i),
+                _ => 0,
+            };
+            let stands = resident.stands(identity, writes);
+            if stands && resident.ready_for(now, reads) {
+                use crate::tablefill::{self, N};
+                tablefill::add(N::Found, 1);
+                if resident.owed == 0 {
+                    tablefill::add(N::Skipped, 1);
                 }
+                self.lent = Some(lent);
             } else {
-                let lent = self.lent.take().unwrap_or_default();
-                let mut built = std::mem::replace(self.built_mut(compute, at), lent);
-                let stood = self.stand::<false>(list, host, heap, heap_key, heap_view_range, staged_here, (table, first, described), (0, false), now, reads, &mut built);
+                let mut built = std::mem::replace(resident, lent);
+                let stood = self.stand(
+                    list, host, heap, heap_key, heap_view_range, staged_here,
+                    (table, first, described), (writes, stands), now, reads, &mut built,
+                );
                 self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
                 stood?;
             }
@@ -6720,7 +6700,7 @@ impl State {
     /// layout, an entry needs a single slot and none is free, or there is no
     /// scratch memory.
     #[allow(clippy::too_many_arguments)]
-    fn stand<const LOCAL: bool>(
+    fn stand(
         &mut self,
         list: &HostList,
         host: &crate::descriptor::host::HostHeap,
@@ -6735,21 +6715,6 @@ impl State {
         built: &mut Built,
     ) -> Option<()> {
         use crate::tablefill::{self, N};
-        let (writes, stands) = if LOCAL {
-            (writes, stands)
-        } else {
-            let writes = match described {
-                Described::Persistent(i) => tablefill::writes(i),
-                _ => 0,
-            };
-            let stands = built.made
-                && built.part == self.part
-                && built.list == list.id()
-                && built.live == self.live.serial()
-                && built.heap == heap_key
-                && built.writes == writes;
-            (writes, stands)
-        };
         // The entries with a record: those in the heap ([`entries_in`]).
         let in_heap = entries_in(heap, table);
         let title = |k: u32| (k < in_heap).then_some(first + k);
