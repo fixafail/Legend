@@ -3148,6 +3148,7 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
+        if debug { crate::r3queue::enable(&device); }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -11601,11 +11602,13 @@ impl Host {
         if value <= waited[queue] || unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() } >= value {
             return false;
         }
+        let tag = crate::r3queue::enter(5 + queue as u64);
         // SAFETY: our queue and the other queue's fence, at a value whose
         // signal is on that queue.
         if let Err(e) = self.with_queue(queue, |q| unsafe { q.Wait(&self.fences[crate::queues::other(queue)], value) }) {
             fail(format_args!("a host queue could not be told to wait for the other ({e})"));
         }
+        crate::r3queue::leave(tag, queue, value, 0);
         waited[queue] = value;
         crate::queues::waited(queue, why);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_OTHER);
@@ -11718,8 +11721,10 @@ impl Host {
     fn signal(&self, submitted: &mut [u64; 2], queue: usize) -> windows::core::Result<u64> {
         submitted[queue] += 1;
         let value = submitted[queue];
+        let tag = crate::r3queue::enter(1 + queue as u64);
         // SAFETY: our queue and its fence.
         self.with_queue(queue, |q| unsafe { q.Signal(&self.fences[queue], value) })?;
+        crate::r3queue::leave(tag, queue, value, 0);
         self.signalled[queue].store(value, Ordering::Release);
         Ok(value)
     }
@@ -11739,7 +11744,9 @@ impl Host {
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
+            let tag = crate::r3queue::enter(3 + queue as u64);
             self.with_queue(queue, |q| unsafe { q.ExecuteCommandLists(lists) });
+            crate::r3queue::leave(tag, queue, submitted[queue]+1, 0);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -11802,7 +11809,9 @@ impl Host {
         for &end in ends {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
+            let tag = crate::r3queue::enter(3 + queue as u64);
             self.with_queue(queue, |q| unsafe { q.ExecuteCommandLists(&lists[start..end]) });
+            crate::r3queue::leave(tag, queue, submitted[queue]+1, 0);
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
@@ -11943,7 +11952,14 @@ impl Host {
             || self.behind_copies(crate::queues::GRAPHICS),
             || self.graphics_send(crate::queues::SEND_TILES, |_| false),
             || self.sends_made.store(true, Ordering::Relaxed),
-            || crate::submitzones::host(|| self.with_queue(crate::queues::GRAPHICS, send)),
+            || {
+                let sent = self.signalled.each_ref().map(|s| s.load(Ordering::Acquire));
+                let waited = *self.waited.lock().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: queries on our live queue fences.
+                let done = self.fences.each_ref().map(|f| unsafe {f.GetCompletedValue()});
+                tracing::info!("R3M unmap={unmaps} sent={sent:?} waited={waited:?} done={done:?}");
+                crate::submitzones::host(|| self.with_queue(crate::queues::GRAPHICS, send))
+            },
         );
     }
 
@@ -13603,6 +13619,7 @@ impl Host {
                 let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
                 if queue.GetMessage(i, Some(message), &mut size).is_ok() {
                     let m = &*message;
+                    if m.ID.0 == 1047 {crate::r3queue::at_log();}
                     let text = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength);
                     let text = String::from_utf8_lossy(text);
                     let text = text.trim_end_matches('\0');
@@ -14267,6 +14284,9 @@ impl HostList {
                 && !entries[..i].iter().any(|e| std::sync::Arc::ptr_eq(&e.0, copy))
                 && let Some(bridge) = crate::barriers::depth_read_bridge(copy)
             {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let idx = N.fetch_add(1, Ordering::Relaxed)+1;
+                if idx < 6 || idx % 100 == 0 { tracing::info!("R3D bridge {idx} in={i} to={layout}"); }
                 before.push(bridge);
             }
             copy.stated(*sub, *layout);

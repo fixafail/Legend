@@ -129,6 +129,7 @@ pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod rt;
+mod r3queue;
 mod sampler;
 pub mod shader_cache;
 pub mod prewarm;
