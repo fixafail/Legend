@@ -1967,7 +1967,7 @@ static HOLDING: AtomicU64 = AtomicU64::new(0);
 static HELD_MOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 fn held() -> std::sync::MutexGuard<'static, BTreeMap<u64, Held>> {
-    crate::host::tex_sample::span(0, || HELD.lock().unwrap_or_else(|e| e.into_inner()))
+    HELD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// What [`hold`] decided for a making of a registry record.
@@ -2420,7 +2420,7 @@ pub(crate) fn linger_batch(entries: Vec<(u64, Arc<Hosted>)>, number: u64) {
     add(LINGER_BEGUN, count);
     let frame = crate::frame::current();
     {
-        let mut all = crate::host::tex_sample::span(1, || LINGER.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut all = LINGER.lock().unwrap_or_else(|e| e.into_inner());
         all.reserve(entries.len());
         for (handle, hosted) in entries {
             all.push((number, frame, handle, hosted));
@@ -2444,7 +2444,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
     let holding = (HOLDING.load(Relaxed) > 0).then(held);
     let mut over = Vec::new();
     {
-        let mut all = crate::host::tex_sample::span(1, || LINGER.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut all = LINGER.lock().unwrap_or_else(|e| e.into_inner());
         // A freed slot held on it stays until its hold ends ([`freed_held`]).
         let freed_holding = (FREED_COUNT.load(Relaxed) > 0).then(freed);
         let freed_held = |handle: &u64| freed_holding.as_ref().is_some_and(|f| f.contains_key(handle));
@@ -2660,7 +2660,7 @@ static FREED_COUNT: AtomicU64 = AtomicU64::new(0);
 static FREED_MOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 fn freed() -> std::sync::MutexGuard<'static, BTreeMap<u64, Freed>> {
-    crate::host::tex_sample::span(2, || FREED.lock().unwrap_or_else(|e| e.into_inner()))
+    FREED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Whether the host slot of the title slot at `handle` keeps showing what
