@@ -86,13 +86,10 @@ pub(crate) struct Host {
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [ID3D12CommandQueue; 2],
     /// Leaf lock serializing host `ExecuteCommandLists`, `Signal`, `Wait`,
-    /// `UpdateTileMappings`, and native FG pacer presents on `queues[GRAPHICS]`
+    /// `UpdateTileMappings`, and swap-chain `Present` calls on `queues[GRAPHICS]`
     /// across the title submission thread and the frame-generation pacer thread
     /// (`dlssfg::Presenting::show`). Never held across CPU preparation.
     graphics_queue_lock: Mutex<()>,
-    /// Independent presentation lock from larp-more-better b72e757 (#100, GPL-3.0-or-later),
-    /// scoped here to the Streamline proxy. Native NGX retains its queue gate.
-    present_lock: Mutex<()>,
     /// Each queue's fence, signalled behind what goes to it.
     fences: [ID3D12Fence; 2],
     /// The last value signalled on each queue's fence, behind the
@@ -3226,7 +3223,6 @@ fn create() -> windows::core::Result<Host> {
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
             graphics_queue_lock: Mutex::new(()),
-            present_lock: Mutex::new(()),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             waited: Mutex::new([0; 2]),
             ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
@@ -12286,10 +12282,11 @@ impl Host {
         with_graphics_lock_for(&self.graphics_queue_lock, queue, || f(&self.queues[queue]))
     }
 
-    /// The native FG pacer still shares the graphics submission lock (#4785,
-    /// #2568). Only the proxy presenter, already holding `self.presenter` and
-    /// past the back-buffer copy, can take the independent presentation path.
-    pub(crate) fn present_swap_chain(&self, swap_chain: &IDXGISwapChain3, proxy: bool) -> windows::core::HRESULT {
+    /// Presents `swap_chain` while holding `graphics_queue_lock` so the
+    /// frame-generation pacer thread cannot race DXGI fullscreen recovery or
+    /// `IDXGISwapChain::Present` against concurrent `ExecuteCommandLists`/`Signal`
+    /// on `queues[GRAPHICS]`.
+    pub(crate) fn present_swap_chain(&self, swap_chain: &IDXGISwapChain3) -> windows::core::HRESULT {
         let do_present = || {
             #[cfg(windows)]
             let still_exclusive = leave_dxgi_fullscreen(swap_chain);
@@ -12299,9 +12296,16 @@ impl Host {
             // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
             unsafe { swap_chain.Present(0, flags) }
         };
-        // Keep the existing fallback during creation and recovery as well.
+        // Only serialize Present against `graphics_queue_lock` when an active
+        // frame-generation pacer thread (`slfg` / `dlssfg`) can concurrently
+        // submit on `queues[GRAPHICS]`; with FG off, the presenting thread is
+        // already the sole graphics-queue caller (F6).
         let fg_active = crate::slfg::ready() || crate::dlssfg::asked_count() > 0;
-        with_present(&self.present_lock, &self.graphics_queue_lock, proxy, fg_active, do_present)
+        if fg_active {
+            with_graphics_lock_for(&self.graphics_queue_lock, crate::queues::GRAPHICS, do_present)
+        } else {
+            do_present()
+        }
     }
 
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
@@ -16821,10 +16825,6 @@ pub(crate) fn wait_graphics_idle_for_shutdown(timeout: std::time::Duration) -> b
     let Ok(fence) = (unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }) else {
         return false;
     };
-    // Join any in-progress proxy Present before queuing the last fence.
-    // As with the existing queue drain, the caller stops new work. Do not
-    // nest the presentation and submission locks.
-    drop(host.present_lock.lock().unwrap_or_else(|e| e.into_inner()));
     let signalled = host.with_queue(crate::queues::GRAPHICS, |q| {
         // SAFETY: `fence` is alive until after completion or timeout.
         unsafe { q.Signal(&fence, 1) }.is_ok()
@@ -20189,7 +20189,7 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height], sl_hudless);
                 }
-                presented(self.present_swap_chain(&p.swap_chain, streamline));
+                presented(self.present_swap_chain(&p.swap_chain));
                 if streamline {
                     crate::slfg::after_present();
                 }
@@ -23055,25 +23055,6 @@ fn card_before_can_skip(declared_empty: bool, dirty_hint: bool, copies_empty: bo
 }
 
 #[inline]
-fn with_present<R>(
-    present: &Mutex<()>,
-    graphics: &Mutex<()>,
-    proxy: bool,
-    fg_active: bool,
-    f: impl FnOnce() -> R,
-) -> R {
-    let lock = if proxy {
-        present
-    } else if fg_active {
-        graphics
-    } else {
-        return f();
-    };
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    f()
-}
-
-#[inline]
 fn with_graphics_lock_for<R>(lock: &Mutex<()>, queue: usize, f: impl FnOnce() -> R) -> R {
     if queue == crate::queues::GRAPHICS {
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -23085,50 +23066,6 @@ fn with_graphics_lock_for<R>(lock: &Mutex<()>, queue: usize, f: impl FnOnce() ->
 
 #[cfg(test)]
 mod graphics_queue_lock_tests {
-    #[test]
-    fn proxy_present_leaves_graphics_free_and_serializes_other_presents() {
-        let graphics = std::sync::Mutex::new(());
-        let present = std::sync::Mutex::new(());
-        let result = super::with_present(&present, &graphics, true, true, || {
-            assert!(matches!(present.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
-            assert!(graphics.try_lock().is_ok());
-            17
-        });
-        assert_eq!(result, 17);
-        assert!(present.try_lock().is_ok());
-    }
-
-    #[test]
-    fn native_pacer_and_plain_present_keep_their_lock_policy() {
-        let graphics = std::sync::Mutex::new(());
-        let present = std::sync::Mutex::new(());
-        for active in [true, false] {
-            super::with_present(&present, &graphics, false, active, || {
-                assert!(present.try_lock().is_ok());
-                assert_eq!(graphics.try_lock().is_ok(), !active);
-            });
-        }
-    }
-
-    #[test]
-    fn shutdown_join_waits_for_back_buffer_present() {
-        let graphics = &std::sync::Mutex::new(());
-        let present = std::sync::Mutex::new(());
-        let (entered, started) = std::sync::mpsc::channel();
-        let (leave, release) = std::sync::mpsc::channel();
-        std::thread::scope(|s| {
-            let p = &present;
-            s.spawn(move || super::with_present(p, graphics, true, true, || {
-                entered.send(()).unwrap();
-                release.recv().unwrap();
-            }));
-            started.recv().unwrap();
-            assert!(matches!(present.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
-            leave.send(()).unwrap();
-            drop(p.lock().unwrap());
-        });
-    }
-
     use super::{ClockCore, MipSyncPlan, PlaneSlotRing, SweepGuard, card_before_can_skip, copy_read_back_rows, dispatch_sweep_request, mip_copy_source_target, mip_sync_plan, with_graphics_lock_for};
     use std::sync::{
         Arc, Barrier, Mutex,
