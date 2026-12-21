@@ -156,7 +156,7 @@ impl HardwareProbe {
         self.ram_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
     }
 
-    /// True on <= 8 GB VRAM GPUs where Series S + 1080p + 1-level-down textures prevent OOM/device-lost.
+    /// Launcher profile class for detected adapters below 10 GiB of dedicated VRAM.
     pub fn is_low_vram_gpu(&self) -> bool {
         self.vram_bytes > 0 && self.vram_gib() < 10.0
     }

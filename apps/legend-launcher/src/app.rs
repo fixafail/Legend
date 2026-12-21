@@ -424,10 +424,9 @@ impl LegendApp {
         if self.hw.gpu_warning.is_some() {
             self.startup = Some(startup);
             self.set_status("D3D12 hardware check failed — see System for details.", false);
-        } else if !startup.cfg_existed && !ini_existed {
+        } else if !startup.cfg_existed && !ini_existed && self.hw.vram_bytes != 0 {
             let initial_preset = default_preset_for_hardware(&self.hw);
             apply_preset(initial_preset, &self.hw, &mut self.cfg, &mut self.gfx);
-            self.cfg.active_preset = Some(initial_preset);
             self.cfg.active_preset_revision = CURRENT_PRESET_REVISION;
             self.preset_unsaved = Some(initial_preset);
             let _ = self.cfg.save(&self.cfg_path);
@@ -444,11 +443,11 @@ impl LegendApp {
                 let said = match (migrated, fixes.len()) {
                     (Some(preset), 0) => format!(
                         "Updated preset \"{}\" to v{LEGEND_VERSION} defaults.",
-                        preset.title()
+                        preset.title_for(&self.hw)
                     ),
                     (Some(preset), n) => format!(
                         "Updated preset \"{}\" and auto-repaired {n} setting(s).",
-                        preset.title()
+                        preset.title_for(&self.hw)
                     ),
                     (None, 0) => String::new(),
                     (None, n) => format!("Stability Guard auto-repaired {n} setting(s)."),
@@ -754,15 +753,14 @@ impl LegendApp {
     }
 
     fn apply_selected_preset(&mut self, preset: HardwarePreset) {
-        if self.probe_pending() {
+        if self.probe_pending() || !preset.available(&self.hw) {
             return;
         }
         apply_preset(preset, &self.hw, &mut self.cfg, &mut self.gfx);
-        self.cfg.active_preset = Some(preset);
         self.cfg.active_preset_revision = CURRENT_PRESET_REVISION;
         self.preset_unsaved = Some(preset);
         if self.save_all() {
-            self.set_status(format!("Preset: {}", preset.title()), false);
+            self.set_status(format!("Preset: {}", preset.title_for(&self.hw)), false);
         }
     }
 
@@ -1307,7 +1305,8 @@ impl LegendApp {
                 let preset_txt = self
                     .cfg
                     .active_preset
-                    .map_or("Custom", HardwarePreset::title);
+                    .filter(|p| p.available(&self.hw) && p.console(&self.hw) == self.cfg.console)
+                    .map_or_else(|| format!("Custom ({})", self.cfg.console.label()), |p| p.title_for(&self.hw).to_owned());
                 (
                     LED_OK,
                     format!(
@@ -1985,7 +1984,17 @@ impl LegendApp {
 
             ui.spacing_mut().item_spacing.y = 4.0;
             for preset in HardwarePreset::ALL {
-                let is_active = self.cfg.active_preset == Some(preset);
+                if !preset.available(&self.hw) {
+                    if preset == HardwarePreset::HighQualitySeriesX1440p && self.guard_may_judge()
+                        && self.hw.vram_bytes != 0
+                    {
+                        let label = crate::i18n::series_limit(self.lang, self.hw.is_low_vram_gpu());
+                        ui.add_enabled(false, egui::Label::new(label).wrap());
+                    }
+                    continue;
+                }
+                let is_active = self.cfg.active_preset == Some(preset)
+                    && preset.console(&self.hw) == self.cfg.console;
                 let help_open = self.preset_help == Some(preset);
                 let (fill, stroke_col) = if is_active {
                     (LEGEND_ORANGE_SOFT, AMIGA_AMBER)
@@ -2002,7 +2011,7 @@ impl LegendApp {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.horizontal(|ui| {
                             let color = if is_active { AMIGA_AMBER_HOVER } else { TEXT_PRIMARY };
-                            ui.label(egui::RichText::new(preset.title()).size(12.5).strong().color(color));
+                            ui.label(egui::RichText::new(preset.title_for(&self.hw)).size(12.5).strong().color(color));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
                                 if help_icon_button(ui, help_open, s.help_tooltip).clicked() {
@@ -2104,10 +2113,10 @@ impl LegendApp {
                                     .strong()
                                     .color(TEXT_PRIMARY),
                             )
-                            .on_hover_text("Passed via --console (locked to Series S on <= 8 GB VRAM GPUs for stability)");
+                            .on_hover_text("Passed via --console (Series S below 10 GiB VRAM)");
                             if self.hw.is_low_vram_gpu() {
                                 ui.label(
-                                    egui::RichText::new("Series S (Auto <= 8 GB VRAM)")
+                                    egui::RichText::new("Series S (VRAM < 10 GiB)")
                                         .size(11.5)
                                         .strong()
                                         .color(AMIGA_AMBER),
@@ -3748,6 +3757,10 @@ impl LegendApp {
             return;
         };
         let s = strings(self.lang);
+        if !preset.available(&self.hw) {
+            self.preset_help = None;
+            return;
+        }
         let benefits = preset_benefits(preset, self.lang);
         let mut close = false;
         let mut apply_now = false;
@@ -3756,7 +3769,7 @@ impl LegendApp {
             close = true;
         }
 
-        egui::Window::new(preset.title())
+        egui::Window::new(preset.title_for(&self.hw))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -5454,6 +5467,73 @@ mod layout_tests {
         app.cfg_path = root.join("legend-launcher.json");
         app.ini_path = ini_path;
         (app, root)
+    }
+
+    #[test]
+    fn the_play_page_never_offers_x_on_a_series_s_card() {
+        for lang in UiLang::ALL {
+            for gb in [6, 8] {
+                let hw = nvidia_missing_dlls(gb);
+                let mut cfg = LauncherConfig::default();
+                let mut gfx = GraphicsSettings::default();
+                apply_preset(default_preset_for_hardware(&hw), &hw, &mut cfg, &mut gfx);
+                let mut app = LegendApp::for_layout_test(cfg, gfx, hw, lang);
+                let (_, out) = render_for_test(&mut app, Tab::Play, false, Vec2::new(DESIGN_WIDTH, DESIGN_HEIGHT), 1.0);
+                let texts = collect_text_rects(&out.shapes);
+                assert!(texts.iter().any(|(t, _, _)| t == "Legend Series S Auto"));
+                assert!(!texts.iter().any(|(t, _, _)| t.starts_with("Legend Series X")));
+                let labels = strings(lang);
+                let buttons = texts.iter().filter(|(t, _, _)| t == labels.btn_apply || t == labels.badge_active);
+                assert_eq!(buttons.count(), if gb == 6 { 3 } else { 4 });
+                assert_eq!(texts.iter().filter(|(t, _, _)| t == labels.badge_active).count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn small_adapters_offer_only_series_s_and_ignore_unavailable_presets() {
+        for (gb, mode, limit) in [(6, "performance", 512), (8, "balanced", 1024)] {
+            let (mut app, root) = app_in("series_s_only", nvidia_missing_dlls(gb));
+            app.first_look(Startup { cfg_existed: false, ini_existed: false });
+            assert_eq!(app.cfg.console, ConsoleProfile::SeriesS);
+            assert_eq!(app.gfx.upscaler_mode, mode);
+            assert_eq!(app.cfg.max_texture_dim.effective_dim(app.hw.vram_gib()), limit);
+            assert_eq!(app.cfg.active_preset.unwrap().title_for(&app.hw), "Legend Series S Auto");
+            for preset in HardwarePreset::ALL {
+                if preset.available(&app.hw) {
+                    app.apply_selected_preset(preset);
+                    assert_eq!(app.cfg.console, ConsoleProfile::SeriesS);
+                    assert_eq!(app.cfg.active_preset, Some(preset));
+                    assert!(!preset.title_for(&app.hw).contains("Series X"));
+                    assert!(app.cfg.max_texture_dim.effective_dim(app.hw.vram_gib()) <= limit);
+                } else {
+                    let before = (app.cfg.clone(), std::fs::read(&app.ini_path).unwrap());
+                    app.apply_selected_preset(preset);
+                    assert_eq!(before, (app.cfg.clone(), std::fs::read(&app.ini_path).unwrap()));
+                }
+            }
+            assert!(!HardwarePreset::HighQualitySeriesX1440p.available(&app.hw));
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn saved_pro_does_not_replace_personal_settings_after_an_adapter_change() {
+        let (mut app, root) = app_in("series_s_migrate", nvidia_missing_dlls(8));
+        app.cfg.active_preset = Some(HardwarePreset::HighQualitySeriesX1440p);
+        app.cfg.active_preset_revision = 0;
+        app.cfg.console = ConsoleProfile::SeriesX;
+        app.cfg.preset_waits_for_dlss = true;
+        app.gfx.upscaler_mode = "quality".to_owned();
+        app.gfx.hud_scale = "75%".to_owned();
+        app.first_look(Startup { cfg_existed: true, ini_existed: true });
+        let saved: LauncherConfig = serde_json::from_slice(&std::fs::read(&app.cfg_path).unwrap()).unwrap();
+        assert_eq!(saved.active_preset, None);
+        assert_eq!(saved.console, ConsoleProfile::SeriesS);
+        assert!(!saved.preset_waits_for_dlss);
+        assert_eq!(app.gfx.upscaler_mode, "quality");
+        assert_eq!(app.gfx.hud_scale, "75%");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// A hardware check that finds `hw`.

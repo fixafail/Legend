@@ -814,6 +814,39 @@ impl HardwarePreset {
         Self::MaxFps,
     ];
 
+    // Auto and Boost adapt their console to the card. Keep their saved IDs stable.
+    pub fn console(self, hw: &HardwareProbe) -> ConsoleProfile {
+        match self {
+            Self::Vram8GbSafeSeriesS | Self::MaxFps => ConsoleProfile::SeriesS,
+            Self::HighQualitySeriesX1440p => ConsoleProfile::SeriesX,
+            _ if hw.is_low_vram_gpu() => ConsoleProfile::SeriesS,
+            _ => ConsoleProfile::SeriesX,
+        }
+    }
+
+    pub fn available(self, hw: &HardwareProbe) -> bool {
+        if hw.vram_bytes == 0 || hw.gpu_warning.is_some() {
+            return false;
+        }
+        match self {
+            // Pro includes high local shadows on the validated 16 GB class.
+            Self::HighQualitySeriesX1440p => hw.vram_gib() >= 15.0,
+            // The fixed 1080p preset asks for 1024 px and Balanced. Keep the
+            // smaller card's 512 px and Performance by offering Auto instead.
+            Self::Vram8GbSafeSeriesS => hw.vram_gib() >= LOW_VRAM_1440P_LEAST_GIB,
+            _ => true,
+        }
+    }
+
+    pub fn title_for(self, hw: &HardwareProbe) -> &'static str {
+        match self {
+            Self::AutoRecommended if hw.is_low_vram_gpu() => "Legend Series S Auto",
+            Self::LowLatency if hw.is_low_vram_gpu() => "Series S Boost",
+            Self::MaxFps if hw.is_low_vram_gpu() => "Series S Max FPS",
+            _ => self.title(),
+        }
+    }
+
     pub const fn title(self) -> &'static str {
         match self {
             Self::AutoRecommended => "Legend Series X",
@@ -963,7 +996,7 @@ pub fn ultrawide_switch_resolution(hw: &HardwareProbe, on: bool) -> &'static str
     }
 }
 
-/// The output pixel ceiling on <= 8 GB VRAM: 1080p, or 1440p with the
+/// The output pixel ceiling below 10 GiB VRAM: 1080p, or 1440p with the
 /// experimental override.
 fn low_vram_max_pixels(unlock_1440p_low_vram: bool) -> u64 {
     if unlock_1440p_low_vram {
@@ -1033,7 +1066,7 @@ pub fn safe_upscaler_choices(hw: &HardwareProbe) -> Vec<(&'static str, &'static 
     out
 }
 
-/// Returns upscaler scale modes safe for the detected GPU (`Native` hidden on <= 8 GB VRAM).
+/// Returns upscaler scale modes safe for the detected GPU (`Native` hidden below 10 GiB VRAM).
 pub fn safe_upscaler_mode_choices(hw: &HardwareProbe) -> Vec<(&'static str, &'static str)> {
     UPSCALER_MODE_CHOICES
         .iter()
@@ -1065,6 +1098,12 @@ pub fn sanitize_for_stability(
 ) -> Vec<String> {
     let mut fixes = Vec::new();
 
+    if incompatible_preset(hw, cfg) {
+        cfg.active_preset = None;
+        cfg.preset_waits_for_dlss = false;
+        fixes.push("Incompatible preset cleared, individual settings kept".to_owned());
+    }
+
     // 1. Always keep VRAM budget automatic and FPS-hurting GPU timestamp diagnostics off.
     if cfg.card_budget != CardBudget::Auto {
         cfg.card_budget = CardBudget::Auto;
@@ -1095,23 +1134,23 @@ pub fn sanitize_for_stability(
     if hw.is_low_vram_gpu() {
         if cfg.console != ConsoleProfile::SeriesS {
             cfg.console = ConsoleProfile::SeriesS;
-            fixes.push("Console profile locked to Series S for <= 8 GB VRAM".to_owned());
+            fixes.push("Console profile locked to Series S below 10 GiB VRAM".to_owned());
         }
         if resolution_pixels(&gfx.resolution)
             .is_some_and(|px| px > low_vram_max_pixels(cfg.unlock_1440p_low_vram && low_vram_1440p_class(hw)))
         {
             gfx.resolution = "1920x1080".to_owned();
-            fixes.push("Resolution clamped to 1920x1080 for <= 8 GB VRAM".to_owned());
+            fixes.push("Resolution clamped to 1920x1080 below 10 GiB VRAM".to_owned());
         }
         if gfx.upscaler_mode.eq_ignore_ascii_case("native") {
             gfx.upscaler_mode = "balanced".to_owned();
-            fixes.push("Upscaler mode changed from Native to Balanced for <= 8 GB VRAM".to_owned());
+            fixes.push("Upscaler mode changed from Native to Balanced below 10 GiB VRAM".to_owned());
         }
         if gfx.texture_detail.eq_ignore_ascii_case("full")
             || gfx.texture_detail.eq_ignore_ascii_case("default")
         {
             gfx.texture_detail = "1 level down".to_owned();
-            fixes.push("Texture detail set to High (1 level down) for <= 8 GB VRAM".to_owned());
+            fixes.push("Texture detail set to High (1 level down) below 10 GiB VRAM".to_owned());
         }
     } else if resolution_pixels(&gfx.resolution).is_some_and(|px| px > 3840 * 2160) {
         gfx.resolution = recommended_resolution_for_hardware(hw).to_owned();
@@ -1136,26 +1175,26 @@ pub fn sanitize_for_stability(
         fixes.push(format!("Upscaler auto-selected: {}", gfx.upscaler));
     }
 
-    // 5b. Experimental 1440p on <= 8 GB VRAM: only while DLSS / FSR renders at
+    // 5b. Experimental 1440p below 10 GiB VRAM: only while DLSS / FSR renders at
     //     Performance or below, and without frame generation's extra buffers.
     if hw.is_low_vram_gpu() && resolution_pixels(&gfx.resolution).is_some_and(|px| px > 1920 * 1080) {
         if !low_vram_1440p_possible(hw) {
             gfx.resolution = "1920x1080".to_owned();
-            fixes.push("1440p on <= 8 GB VRAM needs DLSS or FSR: resolution kept at 1920x1080".to_owned());
+            fixes.push("1440p below 10 GiB VRAM needs DLSS or FSR: resolution kept at 1920x1080".to_owned());
         } else {
             // Step 5 left a valid backend; "default" picks DLSS, else FSR.
             if gfx.upscaler.eq_ignore_ascii_case("off") {
                 gfx.upscaler = preferred_upscaler.to_owned();
-                fixes.push(format!("Upscaler {} enabled for 1440p on <= 8 GB VRAM", gfx.upscaler));
+                fixes.push(format!("Upscaler {} enabled for 1440p below 10 GiB VRAM", gfx.upscaler));
             }
             let mode = gfx.upscaler_mode.to_ascii_lowercase();
             if !matches!(mode.as_str(), "default" | "performance" | "ultra performance") {
                 gfx.upscaler_mode = "performance".to_owned();
-                fixes.push("Upscaler mode set to Performance for 1440p on <= 8 GB VRAM".to_owned());
+                fixes.push("Upscaler mode set to Performance for 1440p below 10 GiB VRAM".to_owned());
             }
             if crate::launcher::frame_generation_active(&gfx.frame_generation) {
                 gfx.frame_generation = "off".to_owned();
-                fixes.push("Frame Generation off for 1440p on <= 8 GB VRAM".to_owned());
+                fixes.push("Frame Generation off for 1440p below 10 GiB VRAM".to_owned());
             }
         }
     }
@@ -1200,15 +1239,22 @@ pub fn sanitize_for_stability(
         && !gfx.rt_local_shadows.eq_ignore_ascii_case("low")
     {
         gfx.rt_local_shadows = "default".to_owned();
-        fixes.push("RT local shadows reset to default on <= 8 GB VRAM".to_owned());
+        fixes.push("RT local shadows reset to default below 10 GiB VRAM".to_owned());
     }
 
     fixes
 }
 
+/// A saved preset may belong to a different adapter. Preserve individual settings
+/// as a custom profile instead of applying an incompatible preset on migration.
+fn incompatible_preset(hw: &HardwareProbe, cfg: &LauncherConfig) -> bool {
+    hw.gpu_warning.is_none() && hw.vram_bytes != 0
+        && cfg.active_preset.is_some_and(|p| !p.available(hw) || p.console(hw) != cfg.console)
+}
+
 /// Picks the initial first-run preset for a fresh installation on `hw`:
 /// `>= 20 GB` GPUs (`is_ultra_vram_gpu`) start on `Legend Series X Pro`
-/// (`HighQualitySeriesX1440p`); all other GPUs start on `Legend Series X`
+/// (`HighQualitySeriesX1440p`); smaller GPUs start on their hardware-specific Auto preset
 /// (`AutoRecommended`).
 pub fn default_preset_for_hardware(hw: &HardwareProbe) -> HardwarePreset {
     if hw.is_ultra_vram_gpu() {
@@ -1228,6 +1274,9 @@ pub fn migrate_active_preset_if_needed(
     gfx: &mut GraphicsSettings,
 ) -> Option<HardwarePreset> {
     let preset = cfg.active_preset?;
+    if !preset.available(hw) || incompatible_preset(hw, cfg) {
+        return None;
+    }
     if cfg.active_preset_revision >= crate::config::CURRENT_PRESET_REVISION {
         return None;
     }
@@ -1244,7 +1293,7 @@ pub fn migrate_active_preset_if_needed(
 /// Without the files it notes that the preset waits for them. Their arrival does not end the wait
 /// here: the caller ends it once what this changed is saved ([`preset_dlss_wait_over`]).
 pub fn give_preset_dlss(hw: &HardwareProbe, cfg: &mut LauncherConfig, gfx: &mut GraphicsSettings) -> bool {
-    let Some(preset) = cfg.active_preset.filter(|_| hw.gpu_vendor == GpuVendor::Nvidia) else {
+    let Some(preset) = cfg.active_preset.filter(|p| p.available(hw) && hw.gpu_vendor == GpuVendor::Nvidia) else {
         return false;
     };
     if !hw.dlss_present {
@@ -1344,6 +1393,9 @@ pub fn apply_preset(
     cfg: &mut LauncherConfig,
     gfx: &mut GraphicsSettings,
 ) {
+    if !preset.available(hw) {
+        return;
+    }
     let preferred_upscaler = match hw.gpu_vendor {
         GpuVendor::Nvidia if hw.dlss_present => "dlss",
         GpuVendor::Amd | GpuVendor::Intel if hw.fsr_present => "fsr",
@@ -1368,6 +1420,8 @@ pub fn apply_preset(
     cfg.engine_lowest = preset == HardwarePreset::MaxFps;
     cfg.preset_waits_for_dlss = hw.gpu_vendor == GpuVendor::Nvidia && !hw.dlss_present;
 
+    cfg.active_preset = Some(preset);
+    cfg.console = preset.console(hw);
     match preset {
         HardwarePreset::AutoRecommended => {
             let vram_gib = hw.vram_gib();
@@ -1383,7 +1437,6 @@ pub fn apply_preset(
             };
 
             if hw.is_low_vram_gpu() {
-                cfg.console = ConsoleProfile::SeriesS;
                 gfx.resolution = recommended_resolution_for_hardware(hw).to_owned();
                 gfx.upscaler_mode = if vram_gib <= 6.5 {
                     "performance".to_owned()
@@ -1398,7 +1451,6 @@ pub fn apply_preset(
                 };
                 cfg.max_texture_dim = MaxTextureDim::Auto;
             } else {
-                cfg.console = ConsoleProfile::SeriesX;
                 gfx.resolution = recommended_resolution_for_hardware(hw).to_owned();
                 gfx.upscaler_mode = "quality".to_owned();
                 gfx.texture_detail = "full".to_owned();
@@ -1411,38 +1463,18 @@ pub fn apply_preset(
             }
         }
         HardwarePreset::HighQualitySeriesX1440p => {
-            cfg.console = if hw.is_low_vram_gpu() {
-                ConsoleProfile::SeriesS
-            } else {
-                ConsoleProfile::SeriesX
-            };
             cfg.frame_rate_cap = recommended_fps_cap_for_monitor(hw.monitor_hz).to_owned();
             gfx.resolution = recommended_resolution_for_hardware(hw).to_owned();
             gfx.upscaler = preferred_upscaler.to_owned();
-            gfx.upscaler_mode = if hw.is_low_vram_gpu() {
-                "quality".to_owned()
-            } else if hw.vram_gib() >= 15.0 {
-                "ultra quality".to_owned()
-            } else {
-                "quality".to_owned()
-            };
+            gfx.upscaler_mode = "ultra quality".to_owned();
             gfx.upscaler_sharpening = if preferred_upscaler == "dlss" {
                 "off".to_owned()
             } else {
                 "0.2".to_owned()
             };
-            gfx.texture_detail = if hw.is_low_vram_gpu() {
-                "1 level down".to_owned()
-            } else {
-                "full".to_owned()
-            };
-            // Verified by G20 (0 missing shadow mappings across 1.18M checks):
-            // enable High ray-traced local shadows on >= 16 GB cards (~15+ GiB reported).
-            gfx.rt_local_shadows = if !hw.is_low_vram_gpu() && hw.vram_gib() >= 15.0 {
-                "high".to_owned()
-            } else {
-                "default".to_owned()
-            };
+            gfx.texture_detail = "full".to_owned();
+            // The Pro preset is gated on the 16 GB class checked in G20.
+            gfx.rt_local_shadows = "high".to_owned();
             cfg.max_texture_dim = MaxTextureDim::Auto;
             gfx.motion_blur = "off".to_owned();
             gfx.frame_generation = "off".to_owned();
@@ -1454,7 +1486,6 @@ pub fn apply_preset(
             };
         }
         HardwarePreset::Vram8GbSafeSeriesS => {
-            cfg.console = ConsoleProfile::SeriesS;
             cfg.frame_rate_cap = "60".to_owned();
             gfx.resolution = "1920x1080".to_owned();
             gfx.upscaler = preferred_upscaler.to_owned();
@@ -1478,11 +1509,6 @@ pub fn apply_preset(
         }
         HardwarePreset::LowLatency | HardwarePreset::MaxFps => {
             let max_fps = preset == HardwarePreset::MaxFps;
-            cfg.console = if max_fps || hw.is_low_vram_gpu() {
-                ConsoleProfile::SeriesS
-            } else {
-                ConsoleProfile::SeriesX
-            };
             gfx.texture_detail = if hw.is_low_vram_gpu() {
                 "1 level down".to_owned()
             } else {
@@ -2158,7 +2184,7 @@ mod tests {
         };
         let fixes = sanitize_for_stability(&rtx4080, &mut cfg, &mut gfx);
         assert_eq!(gfx.resolution, "5120x1440", "{fixes:?}");
-        // ...and clamps it on <= 8 GB VRAM.
+        // ...and clamps it below 10 GiB VRAM.
         let mut gfx = GraphicsSettings { resolution: "3440x1440".to_owned(), ..GraphicsSettings::default() };
         let _ = sanitize_for_stability(&rtx4060, &mut cfg, &mut gfx);
         assert_eq!(gfx.resolution, "1920x1080");
@@ -2424,6 +2450,22 @@ mod tests {
     }
 
     #[test]
+    fn only_qualified_cards_offer_x_pro_and_an_unknown_card_offers_no_presets() {
+        for gb in [0, 6, 8, 9, 10, 12, 14, 15, 16, 24] {
+            let hw = nvidia("test adapter", gb, true);
+            let auto = default_preset_for_hardware(&hw);
+            assert_eq!(HardwarePreset::HighQualitySeriesX1440p.available(&hw), gb >= 15);
+            assert_eq!(HardwarePreset::Vram8GbSafeSeriesS.available(&hw), gb >= 8);
+            if gb == 0 {
+                assert!(HardwarePreset::ALL.iter().all(|p| !p.available(&hw)));
+            } else {
+                assert!(auto.available(&hw));
+                assert_eq!(auto.console(&hw) == ConsoleProfile::SeriesS, gb < 10);
+            }
+        }
+    }
+
+    #[test]
     fn u07_first_run_preset_and_legend_reference_rt_local_shadows() {
         let gpu_8gb = nvidia("NVIDIA GeForce RTX 4060", 8, true);
         let gpu_16gb = nvidia("NVIDIA GeForce RTX 4080", 16, true);
@@ -2605,6 +2647,14 @@ mod tests {
         };
         for hw in [nvidia("NVIDIA GeForce RTX 4080", 16, true), nvidia("NVIDIA GeForce RTX 3060 Ti", 8, false), radeon_without_fsr] {
             for preset in HardwarePreset::ALL {
+                if !preset.available(&hw) {
+                    let mut cfg = LauncherConfig::default();
+                    let mut untouched = picked.clone();
+                    apply_preset(preset, &hw, &mut cfg, &mut untouched);
+                    assert_eq!(cfg, LauncherConfig::default());
+                    assert_eq!(written(&untouched), written(&picked));
+                    continue;
+                }
                 let after = |gfx: &GraphicsSettings| {
                     let (mut cfg, mut gfx) = (LauncherConfig::default(), gfx.clone());
                     apply_preset(preset, &hw, &mut cfg, &mut gfx);

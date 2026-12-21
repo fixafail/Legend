@@ -240,15 +240,33 @@ pub const fn strings(lang: UiLang) -> &'static Strings {
     }
 }
 
-/// Honest 1-line subtitle directly under each preset title.
+/// Explanation in the space of the unavailable Pro preset.
+pub const fn series_limit(lang: UiLang, series_s_only: bool) -> &'static str {
+    match (lang, series_s_only) {
+        (UiLang::En, true) => "Series X and X Pro unavailable below 10 GiB of VRAM.",
+        (UiLang::De, true) => "Unter 10 GiB VRAM sind Series X und X Pro gesperrt.",
+        (UiLang::Fr, true) => "Sous 10 Gio de VRAM, Series X et X Pro sont indisponibles.",
+        (UiLang::Es, true) => "Con menos de 10 GiB de VRAM, Series X y X Pro no están disponibles.",
+        (UiLang::Pt, true) => "Com menos de 10 GiB de VRAM, Series X e X Pro ficam indisponíveis.",
+        (UiLang::Pl, true) => "Poniżej 10 GiB VRAM profile Series X i X Pro są niedostępne.",
+        (UiLang::En, false) => "X Pro requires a 16 GB class graphics card.",
+        (UiLang::De, false) => "X Pro erfordert eine Grafikkarte der 16-GB-Klasse.",
+        (UiLang::Fr, false) => "X Pro nécessite une carte graphique de classe 16 Go.",
+        (UiLang::Es, false) => "X Pro requiere una tarjeta gráfica de la clase de 16 GB.",
+        (UiLang::Pt, false) => "X Pro exige uma placa de vídeo da classe de 16 GB.",
+        (UiLang::Pl, false) => "X Pro wymaga karty graficznej klasy 16 GB.",
+    }
+}
+
+/// One-line subtitle directly under each preset title.
 pub const fn preset_subtitle(preset: HardwarePreset, lang: UiLang) -> &'static str {
     match (preset, lang) {
-        (HardwarePreset::AutoRecommended, UiLang::En) => "Optimal balance for your GPU & monitor (Series S on <= 8 GB)",
-        (HardwarePreset::AutoRecommended, UiLang::De) => "Optimale Balance für deine GPU & Monitor (Series S ab <= 8 GB)",
-        (HardwarePreset::AutoRecommended, UiLang::Es) => "Equilibrio óptimo para tu GPU y monitor (Series S en <= 8 GB)",
-        (HardwarePreset::AutoRecommended, UiLang::Fr) => "Équilibre optimal pour votre GPU et écran (Series S <= 8 Go)",
-        (HardwarePreset::AutoRecommended, UiLang::Pt) => "Equilíbrio ideal para sua GPU e monitor (Series S em <= 8 GB)",
-        (HardwarePreset::AutoRecommended, UiLang::Pl) => "Optymalny balans dla GPU i monitora (Series S dla <= 8 GB)",
+        (HardwarePreset::AutoRecommended, UiLang::En) => "Optimal balance for your GPU & monitor",
+        (HardwarePreset::AutoRecommended, UiLang::De) => "Auf Grafikkarte und Monitor abgestimmt",
+        (HardwarePreset::AutoRecommended, UiLang::Es) => "Equilibrio óptimo para tu GPU y monitor",
+        (HardwarePreset::AutoRecommended, UiLang::Fr) => "Équilibre optimal pour votre GPU et écran",
+        (HardwarePreset::AutoRecommended, UiLang::Pt) => "Equilíbrio ideal para sua GPU e monitor",
+        (HardwarePreset::AutoRecommended, UiLang::Pl) => "Optymalny balans dla GPU i monitora",
 
         (HardwarePreset::HighQualitySeriesX1440p, UiLang::En) => "Highest safe visual quality within your VRAM limit",
         (HardwarePreset::HighQualitySeriesX1440p, UiLang::De) => "Höchste sichere Bildqualität innerhalb deines VRAM-Limits",
@@ -569,7 +587,7 @@ const EN: Strings = Strings {
     setup_step3_desc: "Optional — safely copy saves from another Legend or larp installation.",
     setup_step3_btn: "Import...",
     setup_step4_title: "Pick a preset & prepare shaders",
-    setup_step4_desc: "Recommended Legend Series X is already tuned for your PC.",
+    setup_step4_desc: "The recommended preset is tuned for your PC.",
     setup_nv_note: "NVIDIA Shader Heap profile — check under \"System\" to prevent long-session crashes.",
     setup_check_btn: "Check",
 
@@ -593,7 +611,7 @@ const EN: Strings = Strings {
     gfx_sec_pacing: "Frame Pacing, Reflex & Frame Generation",
     gfx_sec_quality: "Quality, Camera, HUD & Audio",
     gfx_sec_libs: "Detected Upscaler & Frame-Gen Libraries",
-    gfx_reset_auto: "Reset to Legend Series X",
+    gfx_reset_auto: "Reset to Auto",
     gfx_reload: "Reload Disk",
     gfx_save_ini: "Save settings.ini",
 
@@ -676,7 +694,7 @@ const DE: Strings = Strings {
     setup_step3_desc: "Optional — kopiere Spielstände sicher aus einer anderen Legend- oder larp-Installation.",
     setup_step3_btn: "Importieren...",
     setup_step4_title: "Preset wählen & Shader vorbereiten",
-    setup_step4_desc: "Legend Series X ist bereits optimal auf deinen PC abgestimmt.",
+    setup_step4_desc: "Das empfohlene Profil ist auf deinen PC abgestimmt.",
     setup_nv_note: "NVIDIA-Profil für den Shader-Cache — unter „System“ prüfen, um Abstürze zu vermeiden.",
     setup_check_btn: "Prüfen",
 
@@ -700,7 +718,7 @@ const DE: Strings = Strings {
     gfx_sec_pacing: "Bildrate, Reflex & Frame Generation",
     gfx_sec_quality: "Qualität, Kamera, HUD & Audio",
     gfx_sec_libs: "Erkannte Upscaler- & Frame-Gen-Bibliotheken",
-    gfx_reset_auto: "Auf Legend Series X zurücksetzen",
+    gfx_reset_auto: "Auf Automatik zurücksetzen",
     gfx_reload: "Neu laden",
     gfx_save_ini: "settings.ini speichern",
 
@@ -783,7 +801,7 @@ const ES: Strings = Strings {
     setup_step3_desc: "Opcional — copia tus partidas de otra instalación de Legend o larp de forma segura.",
     setup_step3_btn: "Importar...",
     setup_step4_title: "Elige preset y prepara shaders",
-    setup_step4_desc: "Legend Series X ya está ajustado para tu PC.",
+    setup_step4_desc: "El perfil recomendado se ajusta a tu PC.",
     setup_nv_note: "Perfil de memoria de shaders NVIDIA — revísalo en \"Sistema\" para evitar cierres.",
     setup_check_btn: "Revisar",
 
@@ -807,7 +825,7 @@ const ES: Strings = Strings {
     gfx_sec_pacing: "Fotogramas, Reflex y Generación de Cuadros",
     gfx_sec_quality: "Calidad, Cámara, HUD y Audio",
     gfx_sec_libs: "Bibliotecas de Reescalado detectadas",
-    gfx_reset_auto: "Restablecer a Legend Series X",
+    gfx_reset_auto: "Restablecer modo automático",
     gfx_reload: "Recargar",
     gfx_save_ini: "Guardar settings.ini",
 
@@ -890,7 +908,7 @@ const FR: Strings = Strings {
     setup_step3_desc: "Optionnel — copiez vos sauvegardes depuis une autre installation Legend ou larp.",
     setup_step3_btn: "Importer...",
     setup_step4_title: "Choisir un profil & préparer shaders",
-    setup_step4_desc: "Legend Series X est déjà réglé pour votre PC.",
+    setup_step4_desc: "Le profil recommandé est adapté à votre PC.",
     setup_nv_note: "Profil shader NVIDIA — à vérifier dans « Système » pour éviter tout crash.",
     setup_check_btn: "Vérifier",
 
@@ -914,7 +932,7 @@ const FR: Strings = Strings {
     gfx_sec_pacing: "Fluidité, Reflex & Frame Generation",
     gfx_sec_quality: "Qualité, Caméra, ATH & Audio",
     gfx_sec_libs: "Bibliothèques Upscaler détectées",
-    gfx_reset_auto: "Réinitialiser sur Legend Series X",
+    gfx_reset_auto: "Rétablir le mode auto",
     gfx_reload: "Recharger",
     gfx_save_ini: "Enregistrer settings.ini",
 
@@ -997,7 +1015,7 @@ const PT: Strings = Strings {
     setup_step3_desc: "Opcional — copie seus saves com segurança de outra instalação Legend ou larp.",
     setup_step3_btn: "Importar...",
     setup_step4_title: "Escolha um preset e prepare shaders",
-    setup_step4_desc: "Legend Series X já está calibrado para o seu PC.",
+    setup_step4_desc: "O perfil recomendado é ajustado ao seu PC.",
     setup_nv_note: "Perfil de shader NVIDIA — verifique em \"Sistema\" para evitar travamentos.",
     setup_check_btn: "Verificar",
 
@@ -1021,7 +1039,7 @@ const PT: Strings = Strings {
     gfx_sec_pacing: "Ritmo de Quadros, Reflex e Frame Generation",
     gfx_sec_quality: "Qualidade, Câmera, HUD e Áudio",
     gfx_sec_libs: "Bibliotecas de Upscaler detectadas",
-    gfx_reset_auto: "Restaurar Legend Series X",
+    gfx_reset_auto: "Restaurar modo automático",
     gfx_reload: "Recarregar",
     gfx_save_ini: "Salvar settings.ini",
 
@@ -1104,7 +1122,7 @@ const PL: Strings = Strings {
     setup_step3_desc: "Opcjonalnie — bezpiecznie skopiuj zapisy z innej instalacji Legend lub larp.",
     setup_step3_btn: "Importuj...",
     setup_step4_title: "Wybierz profil i przygotuj shadery",
-    setup_step4_desc: "Legend Series X jest już dopasowany do Twojego komputera.",
+    setup_step4_desc: "Zalecany profil jest dopasowany do Twojego komputera.",
     setup_nv_note: "Profil shaderów NVIDIA — sprawdź w „System”, aby zapobiec awariom.",
     setup_check_btn: "Sprawdź",
 
@@ -1128,7 +1146,7 @@ const PL: Strings = Strings {
     gfx_sec_pacing: "Płynność, Reflex i Frame Generation",
     gfx_sec_quality: "Jakość, Kamera, HUD i Dźwięk",
     gfx_sec_libs: "Wykryte biblioteki Upscaler / FG",
-    gfx_reset_auto: "Przywróć Legend Series X",
+    gfx_reset_auto: "Przywróć tryb automatyczny",
     gfx_reload: "Wczytaj z dysku",
     gfx_save_ini: "Zapisz settings.ini",
 
