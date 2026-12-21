@@ -785,9 +785,13 @@ const C_SCRATCH_UNALIGNED: usize = 51;
 /// Updates of a structure whose update before left another compacted size than its full
 /// build's ([`Structure::resized`]).
 const C_UPDATE_RESIZED: usize = 52;
+/// Builds not recorded because the layer's scratch they need could not be made, and the later
+/// builds of a call on the same structures, not recorded with them ([`unbuilt`]).
+const C_SCRATCH_LOST: usize = 53;
+const C_SCRATCH_LOST_WITH: usize = 54;
 /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
 /// from [`C_PREBUILD_ZERO`].
-const C_REFUSED: usize = 53;
+const C_REFUSED: usize = 55;
 /// Structure buffers made before streamed memory's range was reserved that meet it
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
@@ -1099,8 +1103,9 @@ fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)>
     })
 }
 
-/// Updates the mapping and publishes the change for cached bottom-level readers.
-fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
+/// Updates the mapping and publishes the change for cached bottom-level readers. Gives the
+/// entry it replaced back, for a caller that may have to restore it ([`roll_back`]).
+fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) -> Option<Structure> {
     let new = bottom(&s);
     #[cfg(feature = "diagnostics")]
     with(&ENDED, |e| e.remove(&at));
@@ -1108,6 +1113,7 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
     if new != old.as_ref().and_then(bottom) {
         BOTTOMS.fetch_add(1, Ordering::Release);
     }
+    old
 }
 
 /// Takes the structure mapped at `at` out.
@@ -3638,10 +3644,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         (compactable > 0).then(|| post_build(compactable)).flatten()
     };
     let mut slots = 0u32;
-    // The top levels built (dest, buffer, address, span, holds): the heap slots that show them
-    // ([`shown_built`]), once the builds are recorded.
+    // The top levels built (job, dest, buffer, address, span, holds): the heap slots that show
+    // them ([`shown_built`]), once the builds are recorded.
     #[allow(clippy::type_complexity)]
-    let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
+    let mut tops: Vec<(usize, u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
+    // Each build's entry put in the map (job, name, what it put, what it replaced): the undo
+    // log of [`roll_back`], should the layer's scratch not be made.
+    let mut undo = Vec::new();
     // Distinct destination AS buffers written by `descs` for scoped post-build UAV barriers.
     let mut dest_resources: Vec<ID3D12Resource> = Vec::new();
     {
@@ -3813,7 +3822,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             let at = slot.as_ref().map(|s| s.1);
             if job.top {
-                tops.push((job.dest, resource.clone(), gpu, span.clone(), holds.clone()));
+                tops.push((k, job.dest, resource.clone(), gpu, span.clone(), holds.clone()));
             }
             // (an update keeps the full build's qword of the structure it updates, and its own
             // is its newest update's, [`Structure::compacted_size`])
@@ -3822,28 +3831,25 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
             let (compacted, updated) =
                 if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
-            put(
-                m,
-                job.dest,
-                Structure {
-                    resource,
-                    gpu,
-                    size,
-                    lease,
-                    span,
-                    top: job.top,
-                    updatable: flags & 0x1 != 0,
-                    build_flags: flags & !0x20,
-                    geom_sig,
-                    holds,
-                    range,
-                    ranges,
-                    compactable,
-                    compacted,
-                    refitted: updating,
-                    updated,
-                },
-            );
+            let entry = Structure {
+                resource,
+                gpu,
+                size,
+                lease,
+                span,
+                top: job.top,
+                updatable: flags & 0x1 != 0,
+                build_flags: flags & !0x20,
+                geom_sig,
+                holds,
+                range,
+                ranges,
+                compactable,
+                compacted,
+                refitted: updating,
+                updated,
+            };
+            undo.push((k, job.dest, mark(&entry), put(m, job.dest, entry)));
             descs.push((
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: gpu,
@@ -3854,13 +3860,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 k,
                 at,
             ));
-            let counter = match (rehydrate, job.top, updating) {
-                (true, ..) => C_REHYDRATES,
-                (_, true, _) => C_TOPS,
-                (_, _, true) => C_UPDATES,
-                _ => C_BUILDS,
-            };
-            C[counter].fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             if job.top {
                 let described = Arc::new(std::mem::take(&mut job.described));
@@ -3911,24 +3910,60 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     } else {
         let made = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch");
         if made.is_none() {
-            // The structures that need it stay mapped but unbuilt this time: they are taken
-            // out. Those on the title's scratch are built.
+            // The builds that need it are not recorded, nor any later build of the call on a
+            // structure one of them builds ([`unbuilt`]). Their entries in the map go back to
+            // what each replaced, newest first ([`roll_back`]): a structure built before them
+            // in this call stays mapped, and none is mapped as built that is not. A top level
+            // among them goes instead (its instance array was written for this build).
+            let builds: Vec<(usize, u64, bool)> =
+                descs.iter().map(|(_, k, _)| (*k, jobs[*k].dest, jobs[*k].top)).collect();
             let lost = on_layer_scratch(descs.iter().map(|(_, k, _)| *k).zip(scratch_at.iter().map(|s| s.0)));
-            let mut m = map();
-            for &k in &lost {
-                m.as_mut().and_then(|m| gone(m, jobs[k].dest));
-            }
-            drop(m);
-            descs.retain(|(_, k, _)| !lost.contains(k));
-            scratch_at.retain(|(at, ..)| at.is_ok());
-            writes.retain(|(k, _)| !lost.contains(k));
-            tops.retain(|(dest, ..)| lost.iter().all(|&k| jobs[k].dest != *dest));
+            let (dropped, tops_gone) = unbuilt(&builds, &lost);
+            let restored = {
+                let mut m = map();
+                let m = m.get_or_insert_with(BTreeMap::new);
+                let restored = roll_back(m, std::mem::take(&mut undo), &dropped, mark);
+                for &name in &tops_gone {
+                    gone(m, name);
+                }
+                BOTTOMS.fetch_add(1, Ordering::Release);
+                restored
+            };
+            C[C_SCRATCH_LOST].fetch_add(lost.len() as u64, Ordering::Relaxed);
+            C[C_SCRATCH_LOST_WITH].fetch_add((dropped.len() - lost.len()) as u64, Ordering::Relaxed);
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    needed = lost.len(),
+                    later_on_the_same = dropped.len() - lost.len(),
+                    built = descs.len() - dropped.len(),
+                    restored,
+                    "ray tracing: the layer's scratch could not be made; the builds that need it are not recorded \
+                     this time (said once)"
+                );
+            });
+            let kept = |k: &usize| !dropped.contains(k);
+            let mut keep = descs.iter().map(|(_, k, _)| kept(k)).collect::<Vec<_>>().into_iter();
+            scratch_at.retain(|_| keep.next().unwrap_or(false));
+            descs.retain(|(_, k, _)| kept(k));
+            writes.retain(|(k, _)| kept(k));
+            tops.retain(|(k, dest, ..)| kept(k) && !tops_gone.contains(dest));
             if descs.is_empty() {
                 return passes;
             }
         }
         made
     };
+    // The builds recorded, by kind.
+    for (desc, k, _) in &descs {
+        let counter = match (rehydrate, jobs[*k].top, desc.Inputs.Flags.0 & 0x20 != 0) {
+            (true, ..) => C_REHYDRATES,
+            (_, true, _) => C_TOPS,
+            (_, _, true) => C_UPDATES,
+            _ => C_BUILDS,
+        };
+        C[counter].fetch_add(1, Ordering::Relaxed);
+    }
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
     // One barrier for the builds and the copies of the positions: both read what shaders
@@ -4018,7 +4053,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             passes |= crate::rr::objects::built(l, desc.DestAccelerationStructureData, instances, desc.Inputs.NumDescs);
         }
     }
-    for (dest, resource, gpu, span, holds) in &tops {
+    for (_, dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
     }
     give_sizes(l, post.as_ref(), &jobs, &descs);
@@ -4326,6 +4361,66 @@ fn scratch_for(title: Option<(u64, u64)>, need: u64, len: &mut u64) -> Result<u6
 /// Of a call's builds (job, scratch), the jobs whose scratch is in the layer's buffer.
 fn on_layer_scratch(builds: impl Iterator<Item = (usize, Result<u64, u64>)>) -> Vec<usize> {
     builds.filter(|(_, at)| at.is_err()).map(|(k, _)| k).collect()
+}
+
+/// Of a call's builds in their order (job, name, a top level), those not recorded where the
+/// layer's scratch cannot be made: the jobs on it (`lost`), and every later one on a name one of
+/// them builds (an update of it would read a source never built). Then the names of the top
+/// levels among them, which go rather than being restored ([`roll_back`]).
+fn unbuilt(builds: &[(usize, u64, bool)], lost: &[usize]) -> (Vec<usize>, Vec<u64>) {
+    let (mut dropped, mut names, mut tops) = (Vec::new(), Vec::new(), Vec::new());
+    for &(k, name, top) in builds {
+        if !lost.contains(&k) && !names.contains(&name) {
+            continue;
+        }
+        dropped.push(k);
+        if !names.contains(&name) {
+            names.push(name);
+        }
+        if top && !tops.contains(&name) {
+            tops.push(name);
+        }
+    }
+    (dropped, tops)
+}
+
+/// Undoes what the jobs `dropped` put in `m`, newest first: each name gets back the entry it had
+/// before (none: it goes), so a structure a job kept before them built is mapped again. `undo`
+/// holds (job, name, the mark of what it put, what that replaced) in the order put; an entry
+/// whose mark is no longer the one put (another thread changed it since) is left as it is. The
+/// entries restored, counted.
+fn roll_back<V, M: PartialEq>(
+    m: &mut BTreeMap<u64, V>,
+    undo: Vec<(usize, u64, M, Option<V>)>,
+    dropped: &[usize],
+    mark: impl Fn(&V) -> M,
+) -> usize {
+    let mut restored = 0;
+    for (k, name, put, before) in undo.into_iter().rev() {
+        if !dropped.contains(&k) || m.get(&name).map(&mark) != Some(put) {
+            continue;
+        }
+        match before {
+            Some(before) => m.insert(name, before),
+            None => m.remove(&name),
+        };
+        restored += 1;
+    }
+    restored
+}
+
+/// What tells the entry a build put from one put since ([`roll_back`]): its buffer, card
+/// address, range of a slab, span, copy, and whether it is an update's.
+fn mark(s: &Structure) -> (usize, u64, usize, usize, usize, bool) {
+    use windows::core::Interface;
+    (
+        s.resource.as_raw() as usize,
+        s.gpu,
+        s.lease.as_ref().map_or(0, |l| Arc::as_ptr(l) as usize),
+        s.span.as_ref().map_or(0, |p| Arc::as_ptr(p) as usize),
+        s.range.as_ref().map_or(0, |r| Arc::as_ptr(r) as usize),
+        s.refitted,
+    )
 }
 
 /// Returns `true` when the next acceleration-structure build in a batch overlaps any scratch or
@@ -5716,7 +5811,8 @@ pub(crate) fn report(frames: f64) {
              a block {:.2}; structure buffers kept aside for meeting streamed memory's range {:.2}, met it when it \
              was reserved {} (must be 0); the title's failed allocations {}; builds refused for their scratch in \
              the title's buffer: none named {:.2}, not memory the card owns {:.2}, a host address not on 256 bytes \
-             {:.2} (all must be 0); built with the layer's scratch, the title's smaller than the host's need {:.2}",
+             {:.2} (all must be 0); built with the layer's scratch, the title's smaller than the host's need {:.2}; \
+             not built, the layer's scratch not made {:.2}, and later builds of the same structures with them {:.2}",
             mb(arena_bytes),
             mb(other_bytes),
             per(C_BLOCKS_MADE),
@@ -5735,6 +5831,8 @@ pub(crate) fn report(frames: f64) {
             per(C_SCRATCH_NOT_OWNED),
             per(C_SCRATCH_UNALIGNED),
             per(C_SCRATCH_SHORT),
+            per(C_SCRATCH_LOST),
+            per(C_SCRATCH_LOST_WITH),
         );
     }
     for (class, what) in [(Class::Positions, "the positions' pool"), (Class::Structures, "blocks of the title's structure memory")] {
@@ -6012,6 +6110,79 @@ mod live_parts_tests {
         let builds = [(0, Ok(0x1000)), (2, Err(0)), (3, Ok(0x2000)), (5, Err(768))];
         assert_eq!(on_layer_scratch(builds.into_iter()), [2, 5]);
         assert!(on_layer_scratch([(0, Ok(0x1000))].into_iter()).is_empty());
+    }
+
+    /// Without the layer's scratch, a build on it and every later build of the call on the same
+    /// structure are not recorded; a top level among them is named to go.
+    #[test]
+    fn without_the_layers_scratch_later_builds_of_a_lost_structure_go_with_it() {
+        use super::unbuilt;
+
+        let (a, b, top) = (0xa000_u64, 0xb000_u64, 0x7000_u64);
+        // Separate structures: the lost one alone.
+        assert_eq!(unbuilt(&[(0, a, false), (1, b, false)], &[0]), (vec![0], vec![]));
+        // Lost, then kept on the same structure (an update of a source never built): both.
+        assert_eq!(unbuilt(&[(0, a, false), (1, a, false)], &[0]), (vec![0, 1], vec![]));
+        // Kept, then lost: the lost one alone (the kept one is built).
+        assert_eq!(unbuilt(&[(0, a, false), (1, a, false)], &[1]), (vec![1], vec![]));
+        // A top level lost and a later one on its name: both, and the name goes; the bottom
+        // levels between them are built.
+        let builds = [(0, a, false), (1, top, true), (2, b, false), (3, top, true)];
+        assert_eq!(unbuilt(&builds, &[1]), (vec![1, 3], vec![top]));
+        // A top level kept before a lost one on its name is built, but the name goes.
+        assert_eq!(unbuilt(&[(0, top, true), (1, top, true)], &[1]), (vec![1], vec![top]));
+        assert_eq!(unbuilt(&builds, &[]), (vec![], vec![]));
+    }
+
+    /// The undo log puts back, newest first, what each dropped build replaced: a structure built
+    /// before them is mapped again, one never mapped goes, and an entry another thread changed
+    /// since is left as it is.
+    #[test]
+    fn rolling_back_restores_what_each_dropped_build_replaced() {
+        use super::roll_back;
+        use std::collections::BTreeMap;
+
+        type Map = BTreeMap<u64, &'static str>;
+        type Undo = Vec<(usize, u64, &'static str, Option<&'static str>)>;
+        fn put(m: &mut Map, undo: &mut Undo, k: usize, name: u64, entry: &'static str) {
+            undo.push((k, name, entry, m.insert(name, entry)));
+        }
+        let mark = |v: &&'static str| *v;
+
+        // Lost, then an update of it kept: both dropped, the structure of before is back.
+        let (mut m, mut undo): (Map, Undo) = (BTreeMap::from([(1, "x")]), Vec::new());
+        put(&mut m, &mut undo, 0, 1, "a");
+        put(&mut m, &mut undo, 1, 1, "b");
+        assert_eq!(roll_back(&mut m, undo, &[0, 1], mark), 2);
+        assert_eq!(m, BTreeMap::from([(1, "x")]));
+
+        // Kept and built, then lost: the one built is mapped again, not taken out.
+        let (mut m, mut undo): (Map, Undo) = (BTreeMap::from([(1, "x")]), Vec::new());
+        put(&mut m, &mut undo, 0, 1, "a");
+        put(&mut m, &mut undo, 1, 1, "b");
+        assert_eq!(roll_back(&mut m, undo, &[1], mark), 1);
+        assert_eq!(m, BTreeMap::from([(1, "a")]));
+
+        // Separate structures: the dropped one's name alone; one never mapped before goes.
+        let (mut m, mut undo): (Map, Undo) = (BTreeMap::new(), Vec::new());
+        put(&mut m, &mut undo, 0, 1, "a");
+        put(&mut m, &mut undo, 1, 2, "b");
+        assert_eq!(roll_back(&mut m, undo, &[1], mark), 1);
+        assert_eq!(m, BTreeMap::from([(1, "a")]));
+
+        // Changed by another thread since (the title gave the memory back, and it was mapped
+        // anew): left as it is, and so is what an earlier dropped build on it replaced.
+        let (mut m, mut undo): (Map, Undo) = (BTreeMap::from([(1, "x")]), Vec::new());
+        put(&mut m, &mut undo, 0, 1, "a");
+        put(&mut m, &mut undo, 1, 1, "b");
+        m.insert(1, "other");
+        assert_eq!(roll_back(&mut m, undo, &[0, 1], mark), 0);
+        assert_eq!(m, BTreeMap::from([(1, "other")]));
+        let (mut m, mut undo): (Map, Undo) = (BTreeMap::from([(1, "x")]), Vec::new());
+        put(&mut m, &mut undo, 0, 1, "a");
+        m.remove(&1);
+        assert_eq!(roll_back(&mut m, undo, &[0], mark), 0);
+        assert!(m.is_empty());
     }
 
     #[test]

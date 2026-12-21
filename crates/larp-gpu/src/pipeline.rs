@@ -1151,6 +1151,9 @@ pub(crate) fn removal_note() -> String {
     blobs::removal_note()
 }
 
+#[cfg(test)]
+pub(crate) use blobs::hold_calls;
+
 /// `dump` prints every thread's stack (`larp_loader::dump_stacks`); the
 /// stall observer calls it once a run, at its second report of a stall
 /// (`crate::stall`).

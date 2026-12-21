@@ -606,13 +606,25 @@ impl Drop for Call {
     }
 }
 
+/// The list of creations running ([`CALLS`]) held, for a test of a report that must not wait
+/// for it.
+#[cfg(test)]
+pub(crate) fn hold_calls() -> std::sync::MutexGuard<'static, Vec<(u32, &'static str, String, u64)>> {
+    CALLS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// For the report when the host device is removed: the pipeline creations
 /// running at that moment.
 pub(crate) fn removal_note() -> String {
     use std::fmt::Write;
     let now = crate::host::now_us();
     let mut text = String::from("pipelines: ");
-    let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    // Copied out under the lock and said after it went; a thread that hangs holding the list
+    // leaves a word of it (`crate::host::lock_briefly`).
+    let Some(calls) = crate::host::lock_briefly(&CALLS).map(|c| c.clone()) else {
+        text.push_str("the list of creations running was held by another thread, not said");
+        return text;
+    };
     if calls.is_empty() {
         text.push_str("no creation running");
     }

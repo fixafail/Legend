@@ -1909,12 +1909,36 @@ pub(crate) fn removal_context() -> String {
         FINISHED.load(Ordering::Relaxed),
         crate::cardmem::failure_note(),
     );
-    let trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = write!(text, "; the last {} things done, newest last:", trail.len());
-    for (at, thread, what) in trail.iter() {
-        let _ = write!(text, "\n  {:.1} ms before, thread {thread}: {what}", ms(*at));
+    // Copied out under the lock and said after it went: a thread that hangs holding the trail
+    // leaves a word of it, not a report that never comes.
+    let trail: Option<Vec<(u64, u32, String)>> = lock_briefly(&TRAIL).map(|t| t.iter().cloned().collect());
+    match trail {
+        Some(trail) => {
+            let _ = write!(text, "; the last {} things done, newest last:", trail.len());
+            for (at, thread, what) in &trail {
+                let _ = write!(text, "\n  {:.1} ms before, thread {thread}: {what}", ms(*at));
+            }
+        }
+        None => text.push_str("; the trail of things done was held by another thread, not said"),
     }
     text
+}
+
+/// `lock` for a report that must not wait on its holder: tried for a little while, then `None`
+/// (a thread that hangs holding it keeps nothing else from the log). A lock a thread died
+/// holding is taken as it is.
+pub(crate) fn lock_briefly<T>(lock: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(50);
+    loop {
+        match lock.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        }
+    }
 }
 
 /// Says [`removal_context`] in the log, once: called by whoever finds the
@@ -1927,6 +1951,9 @@ pub(crate) fn log_removal_context() {
     if SAID.swap(true, Ordering::Relaxed) {
         return;
     }
+    // Said first, before anything that takes a lock: whoever finds the removal later returns
+    // above, so this line is the one that must not wait.
+    tracing::error!("device removal: the host device is gone; what was going on follows");
     tracing::error!("device removal: {}", removal_context());
     let line = match LINE.try_lock() {
         Ok(line) => line,
@@ -18773,6 +18800,28 @@ mod execute_own_retirement_tests {
             std::thread::yield_now();
         }
         true
+    }
+
+    /// A thread that hangs holding the trail or the list of pipeline creations does not keep the
+    /// device removal's report from the log: each is marked as not said.
+    #[test]
+    fn removal_context_does_not_wait_for_a_held_trail_or_creation_list() {
+        let trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
+        let calls = crate::pipeline::hold_calls();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reporter = std::thread::spawn(move || {
+            let _ = tx.send(removal_context());
+        });
+        let text = rx.recv_timeout(Duration::from_secs(2));
+        drop(calls);
+        drop(trail);
+        let text = text.expect("the report waited for a lock its holder never let go");
+        reporter.join().expect("the reporting thread");
+        assert!(text.contains("pipelines: the list of creations running was held by another thread, not said"), "{text}");
+        assert!(text.contains("; the trail of things done was held by another thread, not said"), "{text}");
+        // Let go, both are said again.
+        let text = removal_context();
+        assert!(text.contains("; the last ") && !text.contains("held by another thread"), "{text}");
     }
 
     #[test]
