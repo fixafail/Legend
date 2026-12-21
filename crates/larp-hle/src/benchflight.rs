@@ -2200,10 +2200,9 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         return;
     }
 
-    FORCE_DOF_OFF.store(disable_dof, Ordering::Relaxed);
     if !bench {
         BASE.store(base, Ordering::Release);
-        unsafe { install_frame_hook(base) };
+        unsafe { install_frame_hook(base, disable_dof) };
         return;
     }
 
@@ -2422,7 +2421,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     }
 
     // SAFETY: prologue verified above and no title threads run yet.
-    unsafe { install_frame_hook(base) };
+    unsafe { install_frame_hook(base, disable_dof) };
 }
 
 /// Whether the hook of [`install`] is in place.
@@ -2441,9 +2440,24 @@ pub(crate) unsafe fn hook_camera_frame(base: usize, before: callhook::Before) ->
     unsafe { callhook::hook_entry(base + COMMIT_RENDERED_FRAME, &COMMIT_PROLOGUE, before) }.map_err(|e| e.to_string())
 }
 
-unsafe fn install_frame_hook(base: usize) {
+/// Whether depth of field is off for the run: asked for (`LARP_DISABLE_DOF`) and the frame hook
+/// that turns it off in place. Without the hook nothing turns it off, and the settings menu's
+/// own switch must not be said to do nothing ([`depth_of_field_is_off`]).
+fn dof_off(requested: bool, hooked: bool) -> bool {
+    requested && hooked
+}
+
+/// Installs [`on_commit_frame`]; `disable_dof` is `LARP_DISABLE_DOF` as asked for, which holds
+/// only once the hook is in place ([`dof_off`]).
+///
+/// # Safety
+/// As [`hook_camera_frame`]'s: no title thread runs yet, so the flag is set before any reader.
+unsafe fn install_frame_hook(base: usize, disable_dof: bool) {
+    FORCE_DOF_OFF.store(disable_dof, Ordering::Relaxed);
     // SAFETY: the caller's promise.
-    match unsafe { hook_camera_frame(base, on_commit_frame) } {
+    let hooked = unsafe { hook_camera_frame(base, on_commit_frame) };
+    FORCE_DOF_OFF.store(dof_off(disable_dof, hooked.is_ok()), Ordering::Relaxed);
+    match hooked {
         Ok(()) => {
             FRAME_HOOKED.store(true, Ordering::Relaxed);
             tracing::info!(
@@ -2457,6 +2471,12 @@ unsafe fn install_frame_hook(base: usize) {
             BASE.store(0, Ordering::Release);
             WAITING_FOR_WORLD.store(false, Ordering::Release);
             tracing::error!(error = %e, "camera: failed to install CommitRenderedFrame hook");
+            if disable_dof {
+                tracing::warn!(
+                    "camera: LARP_DISABLE_DOF is not in effect (no frame hook); the settings menu's depth of field \
+                     switch works as usual"
+                );
+            }
         }
     }
 }
@@ -2754,6 +2774,17 @@ mod tests {
         assert_eq!(clock.step(t0, at(170), &both), stop(70, Some(100)));
         // Stopping counts no pause as waited out.
         assert_eq!((clock.holds, clock.held), (0, Duration::ZERO));
+    }
+
+    /// Asked for, depth of field is off only where the frame hook went in: a hook that failed
+    /// leaves the menu's own switch live (no "elsewhere" note).
+    #[test]
+    fn dof_is_off_only_with_the_hook_in_place() {
+        let settled = |requested: bool, hooked: Result<(), String>| dof_off(requested, hooked.is_ok());
+        assert!(settled(true, Ok(())));
+        assert!(!settled(true, Err("prologue changed".to_owned())));
+        assert!(!settled(false, Ok(())));
+        assert!(!settled(false, Err("prologue changed".to_owned())));
     }
 
     #[test]
