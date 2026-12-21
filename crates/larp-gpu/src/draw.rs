@@ -3814,6 +3814,7 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Option<bool> {
+        let _r4_sample = crate::r4::phase(2);
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return None;
         }
@@ -4058,6 +4059,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        let _r4_sample = crate::r4::phase(3);
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
@@ -6207,6 +6209,7 @@ impl State {
         compute: bool,
         made: &mut Vec<(u8, u32)>,
     ) -> Option<(Arg, u64)> {
+        let _r4_sample = crate::r4::phase(11);
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(feature = "diagnostics")]
@@ -6263,6 +6266,7 @@ impl State {
             &mut Vec<Option<ResourceType>>,
         ),
     ) -> Option<(Arg, u64)> {
+        let _r4_sample = crate::r4::phase(4);
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         let Some(heap) = (match self.heaps[0] {
@@ -6677,6 +6681,7 @@ impl State {
         reads: Reads<'_>,
         built: &mut Built,
     ) -> Option<()> {
+        let _r4_sample = crate::r4::phase(5);
         use crate::tablefill::{self, N};
         let writes = match described {
             Described::Persistent(i) => tablefill::writes(i),
@@ -7152,6 +7157,7 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         n: usize,
     ) -> Option<(usize, u64, *mut u32)> {
+        let _r4_sample = crate::r4::phase(10);
         // (The chunk's buffer is lent for this call, not counted: the list
         // holds the chunk until its reset, `HostList::scratch_view_packed`.)
         // Table lists are read through a raw SRV (`t<SLOT_TABLES>`) and may be
@@ -7193,6 +7199,7 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         words: &[u32],
     ) -> Option<(usize, u64)> {
+        let _r4_sample = crate::r4::phase(9);
         let (chunk, offset, to) = self.place(list, heap_key, host, words.len())?;
         // SAFETY: room for these words of the list's scratch memory, which
         // nothing else writes.
@@ -7265,6 +7272,7 @@ impl State {
         read: bool,
         kept: Option<(Own, u32)>,
     ) -> Option<Entry> {
+        let _r4_sample = crate::r4::phase(6);
         use crate::descriptor::DecodedRecord;
         use crate::descriptor::stage::{self, Found, Got, QuickOrGot};
         #[cfg(feature = "diagnostics")]
@@ -8146,6 +8154,7 @@ impl State {
         (buffer_start, arguments): (u64, u64),
         count: Option<u64>,
     ) -> bool {
+        let _r4_sample = crate::r4::phase(1);
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
@@ -8751,6 +8760,7 @@ fn readable(
     view: &View,
     staged: Option<&crate::descriptor::stage::Taken>,
 ) -> Option<Steady> {
+    let _r4_sample = crate::r4::phase(8);
     #[cfg(feature = "diagnostics")]
     use crate::descriptor::host::drawstat;
     #[cfg(feature = "diagnostics")]

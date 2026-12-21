@@ -98,6 +98,7 @@ pub(crate) fn happened(what: Then) {
         return;
     }
     let ms = now().saturating_sub(PRESENT_AT.load(Relaxed)) / 1_000_000;
+    if matches!(what, Then::Draw) { crate::r4::draw(); }
     AFTER_PRESENT[what as usize][(ms as usize).min(SLICES - 1)].fetch_add(1, Relaxed);
 }
 
@@ -138,6 +139,7 @@ impl Drop for Timed {
     fn drop(&mut self) {
         let Some((what, since)) = self.0 else { return };
         INSIDE.set(false);
+        crate::r4::call(what as usize, since);
         let us = since.elapsed().as_micros() as u64;
         let sum = &IN[what as usize];
         sum[0].fetch_add(1, Relaxed);
