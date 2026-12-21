@@ -52,7 +52,7 @@ use crate::settings_ini::{
     GraphicsSettings, HUD_PLACEMENT_CHOICES, HUD_SCALE_CHOICES, HardwarePreset, LANGUAGE_CHOICES,
     REFLEX_CHOICES, SHARPENING_CHOICES, SWITCH_CHOICES, SettingsIniAudit, SettingsIniFile,
     TEXTURE_DETAIL_CHOICES, IniSection, apply_preset, audit_settings_ini, default_preset_for_hardware,
-    give_preset_dlss, preset_dlss_wait_over,
+    give_preset_dlss, preset_dlss_wait_over, preset_keys,
     is_ultrawide_resolution, low_vram_1440p_class, low_vram_1440p_possible,
     migrate_active_preset_if_needed, monitor_aspect_label, monitor_is_ultrawide,
     native_4k_ultra_pool_warning, safe_frame_generation_choices, safe_frame_generator_choices,
@@ -210,6 +210,10 @@ pub struct LegendApp {
     ini_read: SettingsIniFile,
     ini_path: PathBuf,
     gfx: GraphicsSettings,
+    /// The preset set since `settings.ini` was last saved: the next save writes its keys
+    /// ([`preset_keys`]) as it set them, also where that is `default` over a value the launcher
+    /// does not offer.
+    preset_unsaved: Option<HardwarePreset>,
     hw: HardwareProbe,
     opti: OptiScan,
     probe: ProbeState,
@@ -284,6 +288,7 @@ impl LegendApp {
             ini,
             ini_path,
             gfx,
+            preset_unsaved: None,
             // A stand-in until the check below is back.
             hw: HardwareProbe::default(),
             opti: OptiScan::default(),
@@ -420,11 +425,15 @@ impl LegendApp {
             apply_preset(initial_preset, &self.hw, &mut self.cfg, &mut self.gfx);
             self.cfg.active_preset = Some(initial_preset);
             self.cfg.active_preset_revision = CURRENT_PRESET_REVISION;
+            self.preset_unsaved = Some(initial_preset);
             let _ = self.cfg.save(&self.cfg_path);
             let _ = self.save_ini(self.ini_path.clone());
         } else {
             let migrated = migrate_active_preset_if_needed(&self.hw, &mut self.cfg, &mut self.gfx);
             let fixes = sanitize_for_stability(&self.hw, &mut self.cfg, &mut self.gfx);
+            if migrated.is_some() {
+                self.preset_unsaved = migrated;
+            }
             if migrated.is_some() || !fixes.is_empty() {
                 let _ = self.cfg.save(&self.cfg_path);
                 let _ = self.save_ini(self.ini_path.clone());
@@ -616,6 +625,8 @@ impl LegendApp {
                 self.gfx = GraphicsSettings::from_ini(&ini);
                 self.ini_read = ini.clone();
                 self.ini = ini;
+                // What a preset set and was not saved is read over.
+                self.preset_unsaved = None;
                 self.dirty_settings = false;
                 self.settings_audit_dismissed = false;
                 self.refresh_probe();
@@ -659,9 +670,12 @@ impl LegendApp {
         true
     }
 
-    /// Writes the settings into `settings.ini` at `ini_path`. Where the game's own menu changed
-    /// the file since the launcher read it, what it wrote stays for every key not changed here
-    /// ([`SettingsIniFile::merged_into`]) as far as the Stability Guard allows it
+    /// Writes the settings into `settings.ini` at `ini_path`: only the keys changed here, and those
+    /// of a preset set since the last save ([`Self::preset_unsaved`]); every other key stays as the
+    /// file has it ([`SettingsIniFile::merged_into`]). So a value the launcher does not offer and
+    /// shows as `default` (a sharpening of 0.35 set by hand, say) stays at every save that does not
+    /// change it, not only at the first. Where the game's own menu changed the file since the
+    /// launcher read it, what it wrote stays as far as the Stability Guard allows it
     /// ([`Self::guard_merged`]), and the settings shown are read from the result.
     fn save_ini(&mut self, ini_path: PathBuf) -> anyhow::Result<()> {
         let mut mine = self.ini.clone();
@@ -675,20 +689,23 @@ impl LegendApp {
         } else {
             None
         };
-        let merged = on_disk.filter(|disk| *disk != self.ini_read).map(|disk| {
-            let mut untouched = self.ini_read.clone();
-            GraphicsSettings::from_ini(&self.ini_read).apply_to_ini(&mut untouched);
-            mine.merged_into(&untouched, disk)
-        });
-        let merged = merged.map(|ini| self.guard_merged(ini));
-        let ini = merged.clone().unwrap_or(mine);
+        let menu_wrote = on_disk.as_ref().is_some_and(|disk| *disk != self.ini_read);
+        // What a save writes where nothing was changed here: the file as read, with the settings
+        // shown of it. A preset's keys count as changed, whatever they read as.
+        let mut untouched = self.ini_read.clone();
+        GraphicsSettings::from_ini(&self.ini_read).apply_to_ini(&mut untouched);
+        let untouched = untouched.without_keys(&self.preset_unsaved.map(preset_keys).unwrap_or_default());
+        // With no file there (or at a new place) what the launcher holds of it takes its place.
+        let merged = mine.merged_into(&untouched, on_disk.unwrap_or_else(|| self.ini.clone()));
+        let ini = if menu_wrote { self.guard_merged(merged) } else { merged };
         ini.save(&ini_path)?;
-        if merged.is_some() {
+        if menu_wrote {
             self.gfx = GraphicsSettings::from_ini(&ini);
         }
         self.ini_read = ini.clone();
         self.ini = ini;
         self.ini_path = ini_path;
+        self.preset_unsaved = None;
         Ok(())
     }
 
@@ -739,6 +756,7 @@ impl LegendApp {
         apply_preset(preset, &self.hw, &mut self.cfg, &mut self.gfx);
         self.cfg.active_preset = Some(preset);
         self.cfg.active_preset_revision = CURRENT_PRESET_REVISION;
+        self.preset_unsaved = Some(preset);
         if self.save_all() {
             self.set_status(format!("Preset: {}", preset.title()), false);
         }
@@ -4243,6 +4261,7 @@ impl LegendApp {
                     self.gfx = GraphicsSettings::from_ini(&cleaned);
                     self.ini_read = cleaned.clone();
                     self.ini = cleaned;
+                    self.preset_unsaved = None;
                     self.dirty_settings = false;
                     self.settings_audit_dismissed = false;
                     self.refresh_probe();
@@ -4527,6 +4546,7 @@ mod layout_tests {
                 ini_read: SettingsIniFile::default(),
                 ini_path: PathBuf::from(r"C:\Legend\data\7952987A\settings.ini"),
                 gfx,
+                preset_unsaved: None,
                 adapter: Some(AdapterProbe::of(&hw)),
                 hw,
                 opti: OptiScan::default(),
@@ -5312,7 +5332,9 @@ mod layout_tests {
     /// What a save takes in from the game's own menu is held to the Stability Guard like the
     /// launcher's own settings, so the game is started with what the guard allows: on an 8 GB card
     /// no full textures and no native resolution. Only what it repairs is written; a sharpening the
-    /// launcher does not offer stays as the menu wrote it.
+    /// launcher does not offer stays as the menu wrote it, also at every later save that does not
+    /// change it (the next, as Play makes one, and one after the file was read anew, as at a
+    /// start). What is picked here is written, and the guard still repairs what the menu writes.
     #[test]
     fn what_a_save_takes_from_the_game_menu_is_held_to_the_stability_guard() {
         let (mut app, root) = app_in("guard_merge", nvidia_missing_dlls(8));
@@ -5324,8 +5346,45 @@ mod layout_tests {
         assert_eq!([app.gfx.texture_detail.as_str(), app.gfx.upscaler_mode.as_str(), app.gfx.hud_scale.as_str()], repaired);
         let (_, ini) = saved(&app);
         assert_eq!([ini.texture_detail.as_str(), ini.upscaler_mode.as_str(), ini.hud_scale.as_str()], repaired);
+        let sharpening = |app: &LegendApp| SettingsIniFile::load_or_default(&app.ini_path).unwrap().get("upscaler_sharpening");
+        assert_eq!(sharpening(&app).as_deref(), Some("0.35"));
+
+        assert!(app.save_all());
+        assert_eq!(sharpening(&app).as_deref(), Some("0.35"), "the save after it");
+        app.reload_ini_from_disk();
+        assert_eq!(app.gfx.upscaler_sharpening, "default", "shown as the launcher offers it");
+        app.gfx.hud_scale = "100%".to_owned();
+        assert!(app.save_all());
+        assert_eq!(sharpening(&app).as_deref(), Some("0.35"), "a save after the file was read anew");
+        let (_, ini) = saved(&app);
+        assert_eq!([ini.texture_detail.as_str(), ini.upscaler_mode.as_str(), ini.hud_scale.as_str()], ["1 level down", "balanced", "100%"]);
+
+        app.gfx.upscaler_sharpening = "0.5".to_owned();
+        assert!(app.save_all());
+        assert_eq!(sharpening(&app).as_deref(), Some("0.5"), "picked here");
+        game_menu_sets(&app, &[("texture_detail", "full")]);
+        assert!(app.save_all());
+        assert_eq!(saved(&app).1.texture_detail, "1 level down");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A preset sets its keys at the save after it also where it sets them to `default` over a value
+    /// the launcher does not offer (which reads as `default` too); a key it does not set stays as
+    /// the file has it, also such a value.
+    #[test]
+    fn a_preset_sets_its_keys_over_values_the_launcher_does_not_offer() {
+        let (mut app, root) = app_in("preset_by_hand", nvidia_missing_dlls(16));
+        assert!(app.save_all());
+        game_menu_sets(&app, &[("frame_generator", "xefg"), ("upscaler_sharpening", "0.35"), ("hud_scale", "110%")]);
+        app.reload_ini_from_disk();
+        assert_eq!((app.gfx.frame_generator.as_str(), app.gfx.hud_scale.as_str()), ("default", "default"));
+        app.apply_selected_preset(HardwarePreset::LowLatency);
+        assert!(!app.status_is_error, "{}", app.status_line);
         let raw = SettingsIniFile::load_or_default(&app.ini_path).unwrap();
-        assert_eq!(raw.get("upscaler_sharpening").as_deref(), Some("0.35"));
+        let got = |key: &str| raw.get(key).unwrap_or_default();
+        assert_eq!(got("frame_generator"), "default");
+        assert_eq!(got("upscaler_sharpening"), app.gfx.upscaler_sharpening);
+        assert_eq!(got("hud_scale"), "110%");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

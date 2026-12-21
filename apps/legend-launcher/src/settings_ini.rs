@@ -451,6 +451,14 @@ impl SettingsIniFile {
         disk
     }
 
+    /// The file without its entries for `keys` (case-insensitive).
+    pub fn without_keys(mut self, keys: &[&str]) -> Self {
+        self.lines.retain(|line| {
+            parse_entry(line).is_none_or(|(key, _)| !keys.iter().any(|k| k.eq_ignore_ascii_case(key)))
+        });
+        self
+    }
+
     /// Every `key = value` entry, once per key (case-insensitive), in the order
     /// keys first appear, each with its last value (matching `larp-hle`).
     pub fn entries(&self) -> Vec<(String, String)> {
@@ -1515,6 +1523,31 @@ pub fn apply_preset(
     let _ = sanitize_for_stability(hw, cfg, gfx);
 }
 
+/// The keys of `settings.ini` that [`apply_preset`] sets for `preset`, whatever they were before.
+/// A save after it writes them as it set them, also over a value the launcher does not offer and
+/// reads as `default`, which a preset may set too; every other key stays as the file has it.
+/// ([`ENGINE_LOWEST_KEYS`] are not among them: what a preset does with them is written as `low` or
+/// `default` where it changes them, see [`EngineLowest`].)
+pub fn preset_keys(preset: HardwarePreset) -> Vec<&'static str> {
+    let mut keys = vec![
+        "resolution",
+        "upscaler",
+        "upscaler_mode",
+        "upscaler_sharpening",
+        "texture_detail",
+        "reflex",
+        "frame_generation",
+        "frame_generator",
+        "motion_blur",
+        "keep_graphics_pipelines",
+        "rt_local_shadows",
+    ];
+    if preset == HardwarePreset::Vram8GbSafeSeriesS {
+        keys.push("audio_buffer");
+    }
+    keys
+}
+
 /// Layer-owned `[layer]` keys recognized in `settings.ini` (mirroring
 /// `larp_hle::settings::LAYER_KEYS`).
 pub const LAYER_KEYS: &[&str] = &[
@@ -2531,6 +2564,64 @@ mod tests {
         // Nothing changed in the launcher: the file stays as the game left it.
         let disk = SettingsIniFile::parse("[picture]\nmotion_blur = on\n");
         assert_eq!(read.merged_into(&read, disk.clone()), disk);
+    }
+
+    /// [`preset_keys`] are what a preset sets, whatever was there before, and a preset sets no
+    /// other key: those stay the player's.
+    #[test]
+    fn preset_keys_are_what_a_preset_sets_and_nothing_else() {
+        let picked = GraphicsSettings {
+            language: "de".to_owned(),
+            resolution: "2560x1440".to_owned(),
+            upscaler: "off".to_owned(),
+            upscaler_mode: "native".to_owned(),
+            upscaler_sharpening: "0.9".to_owned(),
+            hud_placement: "screen edges".to_owned(),
+            hud_scale: "75%".to_owned(),
+            exposure: "+1.0".to_owned(),
+            frame_generation: "2x".to_owned(),
+            frame_generator: "mvfg".to_owned(),
+            reflex: "off".to_owned(),
+            texture_detail: "2 levels down".to_owned(),
+            first_person: "on".to_owned(),
+            motion_blur: "on".to_owned(),
+            pipeline_cache_dir: "pipelines".to_owned(),
+            keep_graphics_pipelines: "on".to_owned(),
+            audio_buffer: "high".to_owned(),
+            audio_reverb: "off".to_owned(),
+            rt_local_shadows: "ultra".to_owned(),
+            ..GraphicsSettings::default()
+        };
+        let radeon_without_fsr = HardwareProbe {
+            gpu_vendor: GpuVendor::Amd,
+            dlss_present: false,
+            fsr_present: false,
+            ..nvidia("AMD Radeon RX 7900 XTX", 24, false)
+        };
+        let written = |gfx: &GraphicsSettings| {
+            let mut ini = SettingsIniFile::parse("");
+            gfx.apply_to_ini(&mut ini);
+            ini
+        };
+        for hw in [nvidia("NVIDIA GeForce RTX 4080", 16, true), nvidia("NVIDIA GeForce RTX 3060 Ti", 8, false), radeon_without_fsr] {
+            for preset in HardwarePreset::ALL {
+                let after = |gfx: &GraphicsSettings| {
+                    let (mut cfg, mut gfx) = (LauncherConfig::default(), gfx.clone());
+                    apply_preset(preset, &hw, &mut cfg, &mut gfx);
+                    written(&gfx)
+                };
+                let (from_default, from_picked) = (after(&GraphicsSettings::default()), after(&picked));
+                let keys = preset_keys(preset);
+                for (key, value) in from_picked.entries() {
+                    let place = format!("{} {preset:?} {key}", hw.gpu_name);
+                    if keys.contains(&key.as_str()) {
+                        assert_eq!(from_default.get(&key), Some(value), "{place}: set whatever was there");
+                    } else if !ENGINE_LOWEST_KEYS.contains(&key.as_str()) {
+                        assert_eq!(written(&picked).get(&key), Some(value), "{place}: left as it was");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
