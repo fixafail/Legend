@@ -777,7 +777,7 @@ fn queue(ops: impl IntoIterator<Item = QueuedOp>) {
 /// on clean `Op::Shows` boundaries while letting urgent handles (plus their
 /// per-resource/per-handle dependencies) through immediately without dragging
 /// unrelated non-urgent mip upgrades past the budget (F5).
-pub(crate) fn take() -> Vec<Op> {
+pub(crate) fn take(estimated: Option<&mut u64>) -> Vec<Op> {
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     if queued.is_empty() {
         return Vec::new();
@@ -790,6 +790,9 @@ pub(crate) fn take() -> Vec<Op> {
         })
         .collect();
     let indices = select_drain_indices(&meta, DRAIN_BUDGET_BYTES);
+    if let Some(bytes) = estimated {
+        *bytes = indices.iter().map(|&i| meta[i].1).fold(0, u64::saturating_add);
+    }
     if indices.len() == queued.len() && indices.iter().enumerate().all(|(a, &b)| a == b) {
         return queued.drain(..).map(|q| q.op).collect();
     }
@@ -908,13 +911,16 @@ pub(crate) fn take_all_window() -> (u64, u64) {
 
 /// Drains every queued op unconditionally (used on synchronous/settled
 /// submissions so nothing remains deferred across a settle).
-pub(crate) fn take_all() -> Vec<Op> {
+pub(crate) fn take_all(estimated: Option<&mut u64>) -> Vec<Op> {
     use std::sync::atomic::Ordering::Relaxed;
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     if queued.is_empty() {
         return Vec::new();
     }
     let bytes: u64 = queued.iter().map(|q| q.bytes).sum();
+    if let Some(out) = estimated {
+        *out = bytes;
+    }
     TAKE_ALL_WINDOW[0].fetch_add(1, Relaxed);
     TAKE_ALL_WINDOW[1].fetch_add(bytes, Relaxed);
     queued.drain(..).map(|q| q.op).collect()
