@@ -138,21 +138,63 @@ pub(crate) fn buffer(size: u64, make: impl FnOnce(&ID3D12Heap, u64) -> Option<ID
 // a resource retired from GPU use. At most 4 MiB including the producer.
 const FRESH_PAGES: usize = 64;
 
+enum NewPage<T> {
+    Ready(T),
+    BudgetPause,
+    Fatal,
+}
+
+struct Pages<T> {
+    ready: Mutex<std::sync::mpsc::Receiver<T>>,
+    // The producer can also notice a disconnect when it has no page to send.
+    _live: std::sync::Arc<()>,
+}
+
+fn has_page_budget(last: Option<crate::cardmem::Figures>, paused: bool) -> bool {
+    match last {
+        // Keep initial allocation behaviour. After an observed shortage,
+        // contention on the figures lock is not evidence that room returned.
+        None => !paused,
+        Some(f) => f.budget.saturating_sub(f.used) >= FRESH_PAGES as u64 * STEP,
+    }
+}
+
+static BUDGET_PAUSES: AtomicU64 = AtomicU64::new(0);
+
 fn fresh_pages<T: Send + 'static>(
-    mut make: impl FnMut() -> Option<T> + Send + 'static,
-) -> Option<Mutex<std::sync::mpsc::Receiver<T>>> {
+    mut make: impl FnMut(bool) -> NewPage<T> + Send + 'static,
+) -> Option<Pages<T>> {
     let (tx, rx) = std::sync::mpsc::sync_channel(FRESH_PAGES - 1);
+    let live = std::sync::Arc::new(());
+    let owner = std::sync::Arc::downgrade(&live);
     std::thread::Builder::new()
         .name("larp-copy-pages".into())
         .spawn(move || {
-            while let Some(page) = make() {
-                if tx.send(page).is_err() {
-                    break;
+            let mut paused = false;
+            loop {
+                match make(paused) {
+                    NewPage::Ready(page) => {
+                        paused = false;
+                        if tx.send(page).is_err() {
+                            break;
+                        }
+                    }
+                    NewPage::BudgetPause => {
+                        if !paused && BUDGET_PAUSES.fetch_add(1, Relaxed) == 0 {
+                            tracing::info!("host copies: pausing fresh pages at the card budget, will retry");
+                        }
+                        paused = true;
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        if owner.strong_count() == 0 {
+                            break;
+                        }
+                    }
+                    NewPage::Fatal => break,
                 }
             }
         })
         .ok()?;
-    Some(Mutex::new(rx))
+    Some(Pages { ready: Mutex::new(rx), _live: live })
 }
 
 /// A ready page for an uploaded copy. The ordinary committed allocation
@@ -161,28 +203,27 @@ pub(crate) fn fresh_upload(size: u64) -> Option<ID3D12Resource> {
     if size != STEP {
         return None;
     }
-    static PAGES: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Receiver<ID3D12Resource>>>> =
-        std::sync::OnceLock::new();
+    static PAGES: std::sync::OnceLock<Option<Pages<ID3D12Resource>>> = std::sync::OnceLock::new();
     let pages = PAGES.get_or_init(|| {
         let host = crate::host::host_if_initialized()?;
         if !host.is_discrete_nvidia() || crate::host::on_wine() || crate::cardmem::pack_copies() {
             return None;
         }
-        fresh_pages(move || {
-            if crate::cardmem::last_figures().is_some_and(|f| f.used.saturating_add(FRESH_PAGES as u64 * STEP) > f.budget) {
-                return None;
+        fresh_pages(move |paused| {
+            if !has_page_budget(crate::cardmem::last_figures(), paused) {
+                return NewPage::BudgetPause;
             }
-            host.uav_buffer(Pool::Copies, STEP)
+            host.uav_buffer(Pool::Copies, STEP).map_or(NewPage::Fatal, NewPage::Ready)
         })
     });
-    pages.as_ref()?.try_lock().ok()?.try_recv().ok()
+    pages.as_ref()?.ready.try_lock().ok()?.try_recv().ok()
 }
 
-/// Copies placed, heaps made and places refused, since the start (for the
+/// Copies placed, heaps made, places refused and budget pauses (for the
 /// copies' lines).
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-pub(crate) fn counts() -> [u64; 3] {
-    [PLACED.load(Relaxed), HEAPS.load(Relaxed), REFUSED.load(Relaxed)]
+pub(crate) fn counts() -> [u64; 4] {
+    [PLACED.load(Relaxed), HEAPS.load(Relaxed), REFUSED.load(Relaxed), BUDGET_PAUSES.load(Relaxed)]
 }
 
 /// `buffer`, placed in `heap`, holds it until the host destroys it.
@@ -212,15 +253,63 @@ mod tests {
     const K64: u64 = 64 << 10;
 
     #[test]
+    fn paused_pages_require_confirmed_room_for_the_entire_queue() {
+        use super::{FRESH_PAGES, STEP, has_page_budget};
+        let room = FRESH_PAGES as u64 * STEP;
+        let figures = |used| Some(crate::cardmem::Figures { used, budget: room + 1, system: 2 * room });
+        assert!(has_page_budget(None, false));
+        assert!(!has_page_budget(None, true));
+        assert!(!has_page_budget(figures(2), false));
+        assert!(!has_page_budget(figures(u64::MAX), true));
+        assert!(has_page_budget(figures(1), true));
+    }
+
+    #[test]
+    fn budget_pause_resumes_without_replacing_the_receiver() {
+        use super::NewPage::*;
+        use std::time::Duration;
+        let mut steps = [(false, Ready(1)), (false, BudgetPause), (true, Ready(2)), (false, Fatal)].into_iter();
+        let pages = super::fresh_pages(move |paused| {
+            let (expected, step) = steps.next().unwrap();
+            assert_eq!(paused, expected);
+            step
+        }).unwrap();
+        let rx = pages.ready.lock().unwrap();
+        for n in [1, 2] {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(n));
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+    }
+
+    #[test]
+    fn budget_pause_exits_when_receiver_is_gone() {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        use std::time::Duration;
+        let (entered, observed) = channel();
+        let (release, proceed) = channel();
+        let pages = super::fresh_pages(move |_| {
+            let _ = entered.send(());
+            let _ = proceed.recv();
+            super::NewPage::<()>::BudgetPause
+        }).unwrap();
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(pages);
+        release.send(()).unwrap();
+        assert_eq!(observed.recv_timeout(Duration::from_secs(5)), Err(RecvTimeoutError::Disconnected));
+    }
+
+    #[test]
     fn fresh_pages_are_single_use_and_a_failed_factory_stops() {
         let (go, begin) = std::sync::mpsc::channel();
         let mut ids = 0..3;
-        let pages = super::fresh_pages(move || {
-            begin.recv().ok()?;
-            ids.next()
+        let pages = super::fresh_pages(move |_| {
+            if begin.recv().is_err() {
+                return super::NewPage::Fatal;
+            }
+            ids.next().map_or(super::NewPage::Fatal, super::NewPage::Ready)
         })
         .unwrap();
-        let rx = pages.lock().unwrap();
+        let rx = pages.ready.lock().unwrap();
         assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
         for _ in 0..4 {
             go.send(()).unwrap();
