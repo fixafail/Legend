@@ -105,9 +105,10 @@ pub(crate) fn happened(what: Then) {
 /// longest one's.
 static IN: [[AtomicU64; 3]; CALLS] = [const { [const { AtomicU64::new(0) }; 3] }; CALLS];
 
-/// Since the last report: waits for a frame event that slept, and their
-/// microseconds asleep.
-static SLEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Since the last report: waits for a frame event that slept, their
+/// microseconds asked for, their microseconds taken (where measured) and
+/// the longest overshoot of one past what it asked for.
+static SLEPT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 thread_local! {
     /// Whether this thread is inside a call counted here: a call of the
@@ -145,12 +146,25 @@ impl Drop for Timed {
     }
 }
 
-/// A wait for a frame event slept `us` microseconds.
-pub(crate) fn slept(us: u64) {
-    if us > 0 && crate::cardzones::times() {
-        SLEPT[0].fetch_add(1, Relaxed);
-        SLEPT[1].fetch_add(us, Relaxed);
+/// A wait for a frame event asked to sleep `asked` microseconds and took
+/// `taken` (measured only while the card's times are summed).
+pub(crate) fn slept(asked: u64, taken: Option<u64>) {
+    if crate::cardzones::times() {
+        add_sleep(&SLEPT, asked, taken);
     }
+}
+
+/// Adds one sleep to `sums` (count, asked, taken, longest overshoot); a
+/// sleep of nothing asked is not counted.
+fn add_sleep(sums: &[AtomicU64; 4], asked: u64, taken: Option<u64>) {
+    if asked == 0 {
+        return;
+    }
+    let taken = taken.unwrap_or(asked);
+    sums[0].fetch_add(1, Relaxed);
+    sums[1].fetch_add(asked, Relaxed);
+    sums[2].fetch_add(taken, Relaxed);
+    sums[3].fetch_max(taken.saturating_sub(asked), Relaxed);
 }
 
 /// The title's signals of fences that have not reached their value, and
@@ -338,7 +352,7 @@ pub(crate) fn report(frames: f64) {
             })
         })
         .collect();
-    let [slept, slept_us] = SLEPT.each_ref().map(|c| c.swap(0, Relaxed));
+    let [slept, asked_us, slept_us, overshoot_us] = SLEPT.each_ref().map(|c| c.swap(0, Relaxed));
     let mut sums = std::mem::take(&mut FENCES.lock().unwrap_or_else(|e| e.into_inner()).sums);
     sums.sort_by_key(|s| std::cmp::Reverse(s.1[0]));
     let fences: Vec<String> = sums
@@ -357,11 +371,37 @@ pub(crate) fn report(frames: f64) {
     }
     tracing::info!(
         "the title's frame in the layer (LARP_CARD_TIMES), per frame over {frames:.0} frames: its calls as ms inside (calls a \
-         frame, the longest in ms): {}; of the waits for a frame event {:.1} a frame slept, {:.2} ms; from the title's signal \
-         of a fence to the fence's value: {}",
+         frame, the longest in ms): {}; of the waits for a frame event {:.1} a frame slept, {:.2} ms (asked for {:.2} ms, \
+         the longest overshoot {:.2} ms); from the title's signal of a fence to the fence's value: {}",
         calls.join("; "),
         slept as f64 / frames,
         slept_us as f64 / 1e3 / frames,
+        asked_us as f64 / 1e3 / frames,
+        overshoot_us as f64 / 1e3,
         if fences.is_empty() { "none signalled".to_owned() } else { fences.join("; ") },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sleep_counts_what_it_asked_and_took_and_its_overshoot() {
+        let sums = [const { AtomicU64::new(0) }; 4];
+        add_sleep(&sums, 0, Some(900));
+        add_sleep(&sums, 1_000, Some(1_600));
+        add_sleep(&sums, 2_000, Some(2_100));
+        add_sleep(&sums, 500, None);
+        let [n, asked, taken, over] = sums.each_ref().map(|c| c.load(Relaxed));
+        assert_eq!((n, asked, taken, over), (3, 3_500, 4_200, 600));
+    }
+
+    #[test]
+    fn a_sleep_cut_short_has_no_overshoot() {
+        let sums = [const { AtomicU64::new(0) }; 4];
+        add_sleep(&sums, 1_000, Some(800));
+        assert_eq!(sums[3].load(Relaxed), 0);
+        assert_eq!(sums[2].load(Relaxed), 800);
+    }
 }

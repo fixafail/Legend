@@ -133,6 +133,13 @@ fn last(kind: u32) -> &'static AtomicU64 {
     &LAST[(kind as usize).min(LAST.len() - 1)]
 }
 
+/// Sleeps `d`; with `timed`, the microseconds the sleep really took.
+fn sleep_timed(d: Duration, timed: bool) -> Option<u64> {
+    let since = timed.then(Instant::now);
+    std::thread::sleep(d);
+    since.map(|since| since.elapsed().as_micros() as u64)
+}
+
 /// The next tick after now and after the last one a wait for `kind` ended
 /// on (an event happens once per tick: a wait woken a little early must not
 /// let the next one end on the same tick), and how long until it.
@@ -187,20 +194,24 @@ pub(crate) extern "system" fn wait(
         tick -= 1;
         wait = Duration::ZERO;
     }
-    crate::framewaits::slept(wait.min(limit).as_micros() as u64);
-    let hr = if wait > limit {
-        std::thread::sleep(limit);
-        TIMEOUT
+    // The sleep asked for, and (when the card's times are summed or in a
+    // diagnostics build) the one taken: Windows sleeps overshoot, and the
+    // sum of what was asked for read short of the frame's real wait.
+    let asked = wait.min(limit).as_micros() as u64;
+    let timed = crate::cardzones::times() || cfg!(feature = "diagnostics");
+    let (hr, taken) = if wait > limit {
+        (TIMEOUT, sleep_timed(limit, timed))
     } else {
-        std::thread::sleep(wait);
+        let taken = sleep_timed(wait, timed);
         last(kind).fetch_max(tick, Ordering::Relaxed);
-        S_OK
+        (S_OK, taken)
     };
+    crate::framewaits::slept(asked, taken);
     #[cfg(feature = "diagnostics")]
     {
         use crate::copystat::{C, add};
         add(C::PaceWaits, 1);
-        add(C::PaceUs, wait.min(limit).as_micros() as u64);
+        add(C::PaceUs, taken.unwrap_or(asked));
     }
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
