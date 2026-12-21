@@ -3433,10 +3433,10 @@ pub(crate) struct HostList {
     /// releases the resource first.
     named: Mutex<FastMap<usize, Named>>,
     /// The layouts the list's title barriers leave their textures in, in
-    /// recorded order: host copy, subresource range, host layout. Applied
+    /// recorded order: copy, range, final layout, depth entry check. Applied
     /// to the textures when the list is submitted
     /// ([`HostList::layouts_submitted`]).
-    entries: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>>,
+    entries: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32, bool)>>,
     /// The textures of the layer's own that the list has out of their
     /// resting state now, each with the state it is in
     /// ([`HostList::own_use`]): back there before the list closes.
@@ -12794,7 +12794,7 @@ impl Host {
                 // in exact order and coalesce its barriers into `open_tail` or
                 // `submission_prelude`, avoiding an extra ID3D12CommandList boundary.
                 list.finish_close();
-                list.layouts_submitted();
+                list.layouts_submitted(&mut coalesced_textures);
                 crate::cardzones::discard(list);
                 crate::hudless::submitted(list.take_hudless());
                 list.copy_pending_barriers(&mut coalesced_globals, &mut coalesced_textures);
@@ -12831,6 +12831,9 @@ impl Host {
                 crate::cardzones::discard(list);
                 crate::hudless::submitted(list.take_hudless());
             } else {
+                // Record the entry transition after any previous pending barriers
+                // but before this list, even if it is the first in the group.
+                list.layouts_submitted(&mut coalesced_textures);
                 // Emit any pending coalesced barriers immediately ahead of this list.
                 if !coalesced_globals.is_empty() || !coalesced_textures.is_empty() {
                     if let Some(tail) = open_tail.take() {
@@ -12853,9 +12856,6 @@ impl Host {
                 if let Some(tail) = open_tail.take() {
                     tail.finish_close();
                 }
-                // Its title barriers run, in this order: the layouts they
-                // leave are the textures' from here.
-                list.layouts_submitted();
                 let ends_batch = split_after.binary_search(&i).is_ok();
                 let can_be_tail = late
                     && !own
@@ -14238,14 +14238,16 @@ impl HostList {
     /// submission ([`HostList::layouts_submitted`]); the list names the
     /// texture for the order between the host queues ([`Touch`]), as
     /// written where the entry says so.
-    pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
+    pub(crate) fn stated(
+        &self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool, depth: bool,
+    ) {
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
             self.mark_dirty(DIRTY_NAMED);
         }
         {
-            self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
+            self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout, depth));
             self.mark_dirty(DIRTY_ENTRIES);
         }
     }
@@ -14253,11 +14255,20 @@ impl HostList {
     /// The list is submitted, in the title's order: its textures are in
     /// the layouts its barriers leave them in
     /// (`crate::resource::HostTexture::stated`).
-    fn layouts_submitted(&self) {
+    fn layouts_submitted(&self, before: &mut Vec<crate::barriers::Texture>) {
         if !self.is_dirty(DIRTY_ENTRIES) {
             return;
         }
-        for (copy, sub, layout) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        for (i, (copy, sub, layout, depth)) in entries.iter().enumerate() {
+            // A prelude can repair only the first transition of this resource.
+            // A list-local transition must stay at its recorded position.
+            if *depth
+                && !entries[..i].iter().any(|e| std::sync::Arc::ptr_eq(&e.0, copy))
+                && let Some(bridge) = crate::barriers::depth_read_bridge(copy)
+            {
+                before.push(bridge);
+            }
             copy.stated(*sub, *layout);
         }
     }
@@ -14273,7 +14284,7 @@ impl HostList {
         }
         let mut layout = copy.layouts().first()?.1;
         if self.is_dirty(DIRTY_ENTRIES) {
-            for (held, _sub, stated) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            for (held, _sub, stated, _) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 if std::sync::Arc::ptr_eq(held, copy) {
                     layout = *stated;
                 }
@@ -14291,7 +14302,7 @@ impl HostList {
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         crate::resource::recorded_layouts(
             copy.shape(),
-            entries.iter().filter_map(|(held, sub, stated)| {
+            entries.iter().filter_map(|(held, sub, stated, _)| {
                 std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))
             }),
         )

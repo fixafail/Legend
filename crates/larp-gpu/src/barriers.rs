@@ -247,6 +247,43 @@ pub(crate) struct Texture {
 /// Every subresource of a texture, as a barrier's range.
 pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 
+// Some title lists leave both planes in the direct read layout for depth
+// testing, then the next list starts a new depth pass from plain generic
+// read. The two read layouts are distinct in enhanced barriers. Preserve the
+// title's depth access and repair only the boundary in actual submit order.
+fn depth_entry(b: &Texture, shape: [u32; 3], flags: u32) -> bool {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    b.layout[0] == LAYOUT_GENERIC_READ
+        && matches!(b.layout[1], LAYOUT_DEPTH_STENCIL_WRITE | LAYOUT_DIRECT_GENERIC_READ)
+        && b.sub == WHOLE
+        && shape == [1, 1, 2]
+        && flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32 != 0
+        && b.flags == 0
+        && b.sync[0] == SYNC_ALL_SHADING | SYNC_COPY
+        && b.access[0] == ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE
+}
+
+pub(crate) fn depth_read_bridge(copy: &crate::resource::HostTexture) -> Option<Texture> {
+    let current = copy.layouts();
+    if !both_direct(&current) {
+        return None;
+    }
+    Some(Texture {
+        sync: [SYNC_ALL_SHADING | SYNC_COPY | SYNC_DEPTH_STENCIL, SYNC_ALL_SHADING | SYNC_COPY],
+        access: [ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE | ACCESS_DEPTH_STENCIL_READ,
+                 ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE],
+        layout: [LAYOUT_DIRECT_GENERIC_READ, LAYOUT_GENERIC_READ],
+        resource: copy.texture.as_raw(),
+        sub: WHOLE,
+        flags: 0,
+    })
+}
+
+fn both_direct(ranges: &[([u32; 6], u32)]) -> bool {
+    // HostTexture::layouts returns either WHOLE or exactly one entry per plane.
+    matches!(ranges, [(WHOLE, LAYOUT_DIRECT_GENERIC_READ)] | [(_, LAYOUT_DIRECT_GENERIC_READ), (_, LAYOUT_DIRECT_GENERIC_READ)])
+}
+
 /// The title layouts in which the title writes a texture (target,
 /// unordered access, depth write, copy and resolve destination, the direct
 /// and the compute queue's of these): a list whose entry takes a texture to
@@ -1970,7 +2007,9 @@ pub(crate) fn title_groups(this: crate::object::This, count: u32, groups: *const
         };
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
             let after = if is_compute { compute_layout(texture.layout[1]) } else { texture.layout[1] };
-            list.stated(&read.copies[at], texture.sub, after, says);
+            let copy = &read.copies[at];
+            let depth = !is_compute && depth_entry(texture, copy.shape(), copy.flags());
+            list.stated(copy, texture.sub, after, says, depth);
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             if !read.kept.is_empty() {
@@ -2577,6 +2616,51 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn depth_entry_only_accepts_a_whole_two_plane_depth_pass() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        let depth = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32;
+        let shape = [1, 1, 2];
+        let mut b = Texture {
+            sync: [0x1200, 0x20],
+            access: [0x880, 0x20],
+            layout: [1, 4],
+            resource: std::ptr::null_mut(),
+            sub: WHOLE,
+            flags: 0,
+        };
+        assert!(depth_entry(&b, shape, depth));
+        assert!(!depth_entry(&b, shape, 0));
+        assert!(!depth_entry(&b, [1, 1, 1], depth));
+        assert!(!depth_entry(&b, [2, 1, 2], depth));
+        b.layout[1] = 19;
+        assert!(depth_entry(&b, shape, depth));
+        b.layout[0] = 19;
+        assert!(!depth_entry(&b, shape, depth));
+        b.layout[0] = 1;
+        b.sub = [0, 1, 0, 1, 0, 1];
+        assert!(!depth_entry(&b, shape, depth));
+        b.sub = WHOLE;
+        b.flags = 1;
+        assert!(!depth_entry(&b, shape, depth));
+        b.flags = 0;
+        b.access[0] = ACCESS_COMMON;
+        assert!(!depth_entry(&b, shape, depth));
+    }
+
+    #[test]
+    fn depth_entry_needs_both_planes_in_direct_read() {
+        let stencil = [1, 0, 0, 0, 0, 0];
+        let depth = [0; 6];
+        assert!(both_direct(&[(WHOLE, 19)]));
+        assert!(both_direct(&[(depth, 19), (stencil, 19)]));
+        assert!(!both_direct(&[(WHOLE, 1)]));
+        assert!(!both_direct(&[(depth, 19), (stencil, 1)]));
+        assert!(!both_direct(&[(depth, 4), (stencil, 19)]));
+        assert!(!both_direct(&[(depth, 19)]));
+        assert!(!both_direct(&[]));
+    }
 
     /// Every layout whose own access is a write counts as written, and no other: the two tables
     /// must not drift apart (the compute queue's two were missing).
