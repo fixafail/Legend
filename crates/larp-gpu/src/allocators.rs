@@ -367,7 +367,10 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
 pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<Lease> {
     // SAFETY: a closed list of ours, onto an allocator of its type no other
     // list is recording on.
-    open_with(kind, |allocator| unsafe { list.Reset(allocator, None) }).map(|(lease, ())| lease)
+    open_with(kind, |allocator| unsafe { list.Reset(allocator, None) }).map(|(lease, ())| {
+        crate::r3diag::clear(list);
+        lease
+    })
 }
 
 /// A new list of `kind`, open for recording on one of this thread's

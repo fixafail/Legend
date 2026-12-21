@@ -2733,6 +2733,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             copy_positions.then_some(&ready.copies._pool),
         );
         let pre_barriers = pre_targets.map(uav_barrier_for);
+        crate::r3diag::write(l.raw_list(), &resource, gpu, size, true);
         l.note_rt_write();
         l.noted_barrier();
         // SAFETY: an open list; both structures (and the process-lifetime positions pool)
@@ -2744,6 +2745,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         if let (Some(f), Some(r)) = (&from_range, &range) {
             let copies = &ready.copies;
             copies.copy.bind(l);
+            crate::r3diag::write(l.raw_list(), &copies._pool, r.at, r.len, true);
             let quads = (f.len / 16) as u32;
             let groups = quads.div_ceil(64).clamp(1, MOST_GROUPS);
             // SAFETY: an open list; the pool lives as long as the process, both ranges while
@@ -3768,6 +3770,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 static FIRST: std::sync::Once = std::sync::Once::new();
                 FIRST.call_once(|| tracing::info!(dest = job.dest, gpu, size, "ray tracing: refitting a private BLAS"));
             }
+            crate::r3diag::write(l.raw_list(), &resource, gpu, size, false);
             scratch_at.push((scratch_pos, need.max(1), size.max(1)));
             l.keep(&resource);
             if !dest_resources.iter().any(|r| r.as_raw() == resource.as_raw()) {
@@ -3972,6 +3975,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut before = vec![uav_barrier()];
     if let Some(p) = &post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+    }
+    for (_, range) in &writes {
+        crate::r3diag::write(l.raw_list(), &ready.copies._pool, range.at, range.len, false);
     }
     // SAFETY: an open list; the post-build buffer is new, in the common state.
     unsafe { l4.ResourceBarrier(&before) };

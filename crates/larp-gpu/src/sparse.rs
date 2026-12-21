@@ -651,7 +651,8 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
 
 /// A mapping to send: tiles of `resource` from `tile`, `tiles` of them, to a heap's tiles from
 /// the second of `heap`, or to NULL.
-struct Op {
+pub(crate) struct Op {
+    class: Class,
     resource: ID3D12Resource,
     tile: u32,
     tiles: u32,
@@ -692,6 +693,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             k.mapped = true;
             let tiles = (e.chunk / TILE) as u32;
             let op = Op {
+                class: e.class,
                 resource: e.resource.clone(),
                 tile: c * tiles,
                 tiles,
@@ -721,7 +723,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             geometry_unmap |= e.class == Class::Geometry;
             geometry_gfx_any |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
-            unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
+            unmaps.push(Op { class: e.class, resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
             let class = e.class as usize;
             MAPPED[class].fetch_sub(1, Ordering::Relaxed);
@@ -736,7 +738,7 @@ pub(crate) fn send(host: &crate::host::Host) {
                 geometry_gfx_any |= e.class == Class::Geometry;
             }
             for (c, k) in e.chunks {
-                unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
+                unmaps.push(Op { class: e.class, resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
                 back.push(k.tiles);
                 MAPPED[class].fetch_sub(1, Ordering::Relaxed);
                 UNMAPS[class].fetch_add(1, Ordering::Relaxed);
@@ -754,10 +756,10 @@ pub(crate) fn send(host: &crate::host::Host) {
         host.tiles_behind_copies();
     }
     if !unmaps.is_empty() {
-        host.tiles_send(true, |queue| update(queue, &mut unmaps));
+        host.tiles_send(true, &mut unmaps, 2);
     }
     if !gfx_maps.is_empty() {
-        host.tiles_send(geometry_gpu_written_map, |queue| update(queue, &mut gfx_maps));
+        host.tiles_send(geometry_gpu_written_map, &mut gfx_maps, u8::from(geometry_gpu_written_map));
     }
     // Signal `tiles_fence` on GRAPHICS after Wine-path geometry maps OR native
     // Windows geometry unmaps so subsequent copy-queue maps/copies run after them.
@@ -768,7 +770,10 @@ pub(crate) fn send(host: &crate::host::Host) {
     // FIFO-ordered behind earlier copy writes and ahead of following piece copies
     // with zero GRAPHICS->COPY->GRAPHICS ping-pong stall.
     if !geo_copy_maps.is_empty() {
-        host.copy_tiles_send(|queue| update(queue, &mut geo_copy_maps));
+        host.copy_tiles_send(|queue| {
+            for op in &geo_copy_maps {host.r3_copy(op.resource.as_raw() as usize, 1);}
+            update(queue, &mut geo_copy_maps)
+        });
     }
     // The buffers before their pieces: no buffer left maps a piece given back.
     if !back.is_empty() || !ended.is_empty() {
@@ -799,7 +804,10 @@ fn tiles_after_copies() -> bool {
 }
 
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
-fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
+pub(crate) fn report_maps(h:&crate::host::Host, ops:&[Op], mode:u8) {
+    for op in ops { h.r3_map(&op.resource,op.tile,op.tiles,mode,op.class as u32); }
+}
+pub(crate) fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
     let key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
     ops.sort_by_key(key);
     for group in ops.chunk_by(|a, b| key(a) == key(b)) {
