@@ -607,9 +607,14 @@ impl LegendApp {
         }
     }
 
+    /// Whether the Stability Guard may judge the settings: not on a stand-in for the card, which
+    /// would take Reflex from an NVIDIA card, say, nor on a card that failed the check.
+    fn guard_may_judge(&self) -> bool {
+        !self.probe_pending() && self.hw.gpu_warning.is_none()
+    }
+
     fn save_all(&mut self) -> bool {
-        // Not on a stand-in for the card: it would take Reflex from an NVIDIA card, say.
-        if !self.probe_pending() && self.hw.gpu_warning.is_none() {
+        if self.guard_may_judge() {
             let _ = sanitize_for_stability(&self.hw, &mut self.cfg, &mut self.gfx);
         }
         if !self.write_settings() {
@@ -636,7 +641,8 @@ impl LegendApp {
 
     /// Writes the settings into `settings.ini` at `ini_path`. Where the game's own menu changed
     /// the file since the launcher read it, what it wrote stays for every key not changed here
-    /// ([`SettingsIniFile::merged_into`]), and the settings shown are read from the result.
+    /// ([`SettingsIniFile::merged_into`]) as far as the Stability Guard allows it
+    /// ([`Self::guard_merged`]), and the settings shown are read from the result.
     fn save_ini(&mut self, ini_path: PathBuf) -> anyhow::Result<()> {
         let mut mine = self.ini.clone();
         self.gfx.apply_to_ini(&mut mine);
@@ -654,6 +660,7 @@ impl LegendApp {
             GraphicsSettings::from_ini(&self.ini_read).apply_to_ini(&mut untouched);
             mine.merged_into(&untouched, disk)
         });
+        let merged = merged.map(|ini| self.guard_merged(ini));
         let ini = merged.clone().unwrap_or(mine);
         ini.save(&ini_path)?;
         if merged.is_some() {
@@ -663,6 +670,25 @@ impl LegendApp {
         self.ini = ini;
         self.ini_path = ini_path;
         Ok(())
+    }
+
+    /// What a save took in from the game's own menu is held to the Stability Guard as the
+    /// launcher's own settings were before it: the game is started with what is saved. Only the
+    /// keys it repairs are set, every other one stays as merged, also a value the launcher does not
+    /// offer. The launcher's own file is not judged here: it was before it was saved.
+    fn guard_merged(&self, merged: SettingsIniFile) -> SettingsIniFile {
+        if !self.guard_may_judge() {
+            return merged;
+        }
+        let read = GraphicsSettings::from_ini(&merged);
+        let mut repaired = read.clone();
+        if sanitize_for_stability(&self.hw, &mut self.cfg.clone(), &mut repaired).is_empty() {
+            return merged;
+        }
+        let (mut before, mut after) = (merged.clone(), merged.clone());
+        read.apply_to_ini(&mut before);
+        repaired.apply_to_ini(&mut after);
+        after.merged_into(&before, merged)
     }
 
     fn pick_game_exe(&mut self) {
@@ -5245,6 +5271,26 @@ mod layout_tests {
             assert_eq!(app.gfx.texture_detail, "1 level down", "the launcher shows what was saved");
             std::fs::remove_dir_all(&root).unwrap();
         }
+    }
+
+    /// What a save takes in from the game's own menu is held to the Stability Guard like the
+    /// launcher's own settings, so the game is started with what the guard allows: on an 8 GB card
+    /// no full textures and no native resolution. Only what it repairs is written; a sharpening the
+    /// launcher does not offer stays as the menu wrote it.
+    #[test]
+    fn what_a_save_takes_from_the_game_menu_is_held_to_the_stability_guard() {
+        let (mut app, root) = app_in("guard_merge", nvidia_missing_dlls(8));
+        assert!(app.save_all());
+        game_menu_sets(&app, &[("texture_detail", "full"), ("upscaler_mode", "native"), ("upscaler_sharpening", "0.35")]);
+        app.gfx.hud_scale = "75%".to_owned();
+        assert!(app.save_all());
+        let repaired = ["1 level down", "balanced", "75%"];
+        assert_eq!([app.gfx.texture_detail.as_str(), app.gfx.upscaler_mode.as_str(), app.gfx.hud_scale.as_str()], repaired);
+        let (_, ini) = saved(&app);
+        assert_eq!([ini.texture_detail.as_str(), ini.upscaler_mode.as_str(), ini.hud_scale.as_str()], repaired);
+        let raw = SettingsIniFile::load_or_default(&app.ini_path).unwrap();
+        assert_eq!(raw.get("upscaler_sharpening").as_deref(), Some("0.35"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Where `settings.ini` cannot be written, the preset keeps waiting for DLSS and the status
