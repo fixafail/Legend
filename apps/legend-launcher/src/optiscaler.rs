@@ -339,8 +339,59 @@ pub fn set_enabled(root: &Path, proxy: &str, enable: bool, game_dir: Option<&Pat
 /// Turns OptiScaler off whatever it is installed as: every active proxy DLL is parked. Turning
 /// it on again ([`set_enabled`] with [`OptiScan::proxy`]) brings one back, which also ends a
 /// conflict of several.
+///
+/// All or none: every proxy is checked before the first is renamed, and where a rename fails the
+/// ones parked before are put back. The error names any that could not be.
 pub fn turn_off(root: &Path, scan: &OptiScan, game_dir: Option<&Path>) -> Result<()> {
-    scan.active_proxies.iter().try_for_each(|proxy| set_enabled(root, proxy, false, game_dir))
+    turn_off_with(root, scan, game_dir, |from, to| fs::rename(from, to))
+}
+
+fn turn_off_with(
+    root: &Path,
+    scan: &OptiScan,
+    game_dir: Option<&Path>,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
+    refuse_game_folder(root, game_dir)?;
+    let mut moves = Vec::with_capacity(scan.active_proxies.len());
+    for proxy in &scan.active_proxies {
+        if !PROXY_NAMES.contains(&proxy.as_str()) {
+            bail!("{proxy} is not an OptiScaler proxy name");
+        }
+        let live = root.join(proxy);
+        let parked = root.join(format!("{proxy}{PARKED_SUFFIX}"));
+        if !live.is_file() {
+            bail!("{} not found", live.display());
+        }
+        // The scan may be older than the file: another mod's DLL of that name is not ours to park.
+        if !has_signature(&live) {
+            bail!("{} is no longer OptiScaler; rescan first", live.display());
+        }
+        if parked.exists() {
+            bail!("{} already exists; remove it first", parked.display());
+        }
+        moves.push((live, parked));
+    }
+    for (done, (from, to)) in moves.iter().enumerate() {
+        let Err(e) = rename(from, to) else {
+            continue;
+        };
+        let still_parked: Vec<String> = moves[..done]
+            .iter()
+            .rev()
+            .filter(|(live, parked)| rename(parked, live).is_err())
+            .map(|(_, parked)| parked.display().to_string())
+            .collect();
+        let partly = if still_parked.is_empty() {
+            "nothing was changed".to_owned()
+        } else {
+            format!("OptiScaler is now only partly off: could not put back {}", still_parked.join(", "))
+        };
+        return Err(e).with_context(|| {
+            format!("renaming {} (close the game first if it is running); {partly}", from.display())
+        });
+    }
+    Ok(())
 }
 
 /// Moves a foreign `D3D12Core.dll` from beside `Legend-FAC.exe` into
@@ -713,6 +764,61 @@ mod tests {
 
         set_enabled(&root, off.proxy.as_deref().unwrap(), true, None).unwrap();
         assert_eq!(found(&scan(&root, None, None)), (OptiState::Active, name("dxgi.dll"), 1, 0));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Turning off is all or none: a proxy that cannot be parked leaves every other one active.
+    #[test]
+    fn a_turn_off_that_cannot_park_every_proxy_parks_none() {
+        let root = temp_root("all-or-none");
+        fake_proxy(&root.join("dxgi.dll"));
+        fake_proxy(&root.join("winmm.dll"));
+        let both = scan(&root, None, None);
+        assert_eq!(both.active_proxies, ["dxgi.dll", "winmm.dll"]);
+        let active = || scan(&root, None, None).active_proxies;
+
+        // Something already lies where the second would be parked.
+        fs::write(root.join("winmm.dll.legend-off"), b"left over").unwrap();
+        let e = turn_off(&root, &both, None).unwrap_err();
+        assert!(format!("{e:#}").contains("winmm.dll.legend-off"), "{e:#}");
+        assert_eq!(active(), ["dxgi.dll", "winmm.dll"]);
+        fs::remove_file(root.join("winmm.dll.legend-off")).unwrap();
+
+        // Since the scan another mod's DLL took the name.
+        fs::write(root.join("winmm.dll"), b"another mod").unwrap();
+        assert!(turn_off(&root, &both, None).is_err());
+        assert_eq!(active(), ["dxgi.dll"]);
+        assert!(!root.join("dxgi.dll.legend-off").exists());
+        fake_proxy(&root.join("winmm.dll"));
+
+        // The second rename fails: the first is put back.
+        let failing_second = |from: &Path, to: &Path| {
+            if from.ends_with("winmm.dll") {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                fs::rename(from, to)
+            }
+        };
+        let e = turn_off_with(&root, &both, None, failing_second).unwrap_err();
+        assert!(format!("{e:#}").contains("nothing was changed"), "{e:#}");
+        assert_eq!(active(), ["dxgi.dll", "winmm.dll"]);
+
+        // And where that fails too, the error says what is left parked.
+        let only_forward = |from: &Path, to: &Path| {
+            if from.ends_with("winmm.dll") || to.ends_with("dxgi.dll") {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                fs::rename(from, to)
+            }
+        };
+        let e = turn_off_with(&root, &both, None, only_forward).unwrap_err();
+        assert!(format!("{e:#}").contains("partly off") && format!("{e:#}").contains("dxgi.dll.legend-off"), "{e:#}");
+        assert_eq!(active(), ["winmm.dll"]);
+
+        // Inside the game folder nothing is touched.
+        let in_game = scan(&root, None, None);
+        assert!(turn_off(&root, &in_game, Some(&root)).is_err());
+        assert_eq!(active(), ["winmm.dll"]);
         let _ = fs::remove_dir_all(&root);
     }
 
