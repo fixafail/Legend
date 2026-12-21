@@ -3170,6 +3170,9 @@ fn create() -> windows::core::Result<Host> {
             Type: D3D12_COMMAND_LIST_TYPE_COPY,
             ..Default::default()
         })?;
+        name(&queue, || "R3 GRAPHICS".into());
+        name(&compute, || "R3 COMPUTE".into());
+        name(&copy_queue, || "R3 COPY".into());
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
@@ -11724,6 +11727,16 @@ impl Host {
         Ok(value)
     }
 
+    fn r3_trace(&self, queue: usize, submitted: &[u64; 2], lists: &[Option<ID3D12CommandList>]) {
+        if names_on() {
+            let other = crate::queues::other(queue);
+            let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[queue];
+            // SAFETY: plain query of a live fence.
+            let done = unsafe { self.fences[other].GetCompletedValue() };
+            crate::r3diag::submit(lists, queue, submitted[queue] + 1, waited, done, submitted[other]);
+        }
+    }
+
     /// Sends a submission's `lists` to host queue `queue` and signals its
     /// fence behind them: the value. Counted as sent beside the other
     /// queue's work where that queue has work the card may still run that
@@ -11738,8 +11751,11 @@ impl Host {
         // the signal is sent.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
+            self.r3_trace(queue, submitted, lists);
+            let start_r3 = crate::r3diag::mark(&self.messages);
             // SAFETY: closed lists and our queue.
             self.with_queue(queue, |q| unsafe { q.ExecuteCommandLists(lists) });
+            crate::r3diag::check(&self.messages, start_r3, queue, submitted[queue] + 1);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -11801,8 +11817,11 @@ impl Host {
         let mut start = 0;
         for &end in ends {
             crate::cardzones::sending(self, queue);
+            self.r3_trace(queue, submitted, &lists[start..end]);
+            let start_r3 = crate::r3diag::mark(&self.messages);
             // SAFETY: closed lists and our queue.
             self.with_queue(queue, |q| unsafe { q.ExecuteCommandLists(&lists[start..end]) });
+            crate::r3diag::check(&self.messages, start_r3, queue, submitted[queue] + 1);
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
@@ -13975,6 +13994,7 @@ impl HostList {
     pub(crate) fn reset(&self) {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        crate::r3diag::clear(&self.list);
         self._alive.used();
         self.finish_close();
         if !crate::perf_flags::opt_list_reuse() || self.dirty_bits.load(Ordering::Acquire) != 0 {

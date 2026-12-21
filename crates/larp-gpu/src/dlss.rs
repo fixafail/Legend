@@ -2335,6 +2335,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
         let raw = list.cmd().as_raw();
+        crate::r3diag::ngx(list.raw_list(), depth as usize);
         let common = Common { color, output: out, depth, vectors, jitter, scale, render, pre_exposure, frame_ms };
         let planes: [f32; 2] = [read(desc, 0x19C), read(desc, 0x1A0)];
         let fov: f32 = read(desc, 0x1A4);

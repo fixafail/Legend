@@ -1868,6 +1868,9 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
         let g: Vec<Global> = globals.iter().filter_map(sanitize_compute_global).collect();
         let t_san: Vec<Texture> = textures.iter().filter_map(sanitize_compute_texture).collect();
         let t = transition_runs(&t_san);
+        for b in t.iter() {
+            crate::r3diag::barrier(list7, b.resource as usize, b.layout, b.sub);
+        }
         let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
         let mut count = 0;
         if !g.is_empty() {
@@ -1894,6 +1897,9 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     }
     let runs = transition_runs(textures);
     let textures = runs.as_ref();
+    for b in textures {
+        crate::r3diag::barrier(list7, b.resource as usize, b.layout, b.sub);
+    }
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {

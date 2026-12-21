@@ -1802,6 +1802,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             r.host.refused.store(true, Relaxed);
             return None;
         };
+        if r.desc.format == 19 && r.desc.width == 1280 && r.desc.height == 720 {
+            crate::r3diag::watch(&texture, layout, r.desc.flags as u32);
+        }
         // Over the name `host_texture` gave it: the title's object, and the
         // name the title gave that, for a report of a fault on the card.
         crate::host::name(&texture, || {
