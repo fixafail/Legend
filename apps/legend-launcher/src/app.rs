@@ -550,9 +550,9 @@ impl LegendApp {
     }
 
     /// The files a preset waited for are there. `settings.ini` is read again, since the game's own
-    /// menu may have written it meanwhile, and only the upscaler and its sharpening are set there;
-    /// the rest stays as the file has it. The wait ends once both files are saved: until then each
-    /// look at the system tries again.
+    /// menu may have written it meanwhile, and only the upscaler and its sharpening are set there,
+    /// each only where it changes; the rest stays as the file has it. The wait ends once both
+    /// files are saved: until then each look at the system tries again.
     fn end_dlss_wait(&mut self) {
         // Settings not saved yet at a new place: their save there ends the wait.
         if self.cfg.resolved_settings_ini() != self.ini_path {
@@ -568,18 +568,26 @@ impl LegendApp {
         let was = GraphicsSettings::from_ini(&disk);
         let mut fresh = was.clone();
         if give_preset_dlss(&self.hw, &mut self.cfg, &mut fresh) {
-            let given = [
-                ("upscaler", fresh.upscaler.as_str()),
-                ("upscaler_sharpening", fresh.upscaler_sharpening.as_str()),
-            ];
-            for (key, value) in given {
+            // Only what changed is written: a value the launcher does not offer (a sharpening of
+            // 0.35 set by hand, say) reads as `default` here, and stays as the file has it.
+            let given: Vec<(&str, &str)> = [
+                ("upscaler", &was.upscaler, &fresh.upscaler),
+                ("upscaler_sharpening", &was.upscaler_sharpening, &fresh.upscaler_sharpening),
+            ]
+            .into_iter()
+            .filter(|(_, before, after)| before != after)
+            .map(|(key, _, after)| (key, after.as_str()))
+            .collect();
+            for &(key, value) in &given {
                 disk.set(key, value, IniSection::Picture);
             }
-            if let Err(e) = disk.save(&self.ini_path) {
+            if !given.is_empty()
+                && let Err(e) = disk.save(&self.ini_path)
+            {
                 self.set_status(format!("Could not save settings.ini: {e}"), true);
                 return;
             }
-            for (key, value) in given {
+            for &(key, value) in &given {
                 self.ini.set(key, value, IniSection::Picture);
                 self.ini_read.set(key, value, IniSection::Picture);
             }
@@ -5280,6 +5288,22 @@ mod layout_tests {
             assert_eq!(app.gfx.texture_detail, "1 level down", "the launcher shows what was saved");
             std::fs::remove_dir_all(&root).unwrap();
         }
+    }
+
+    /// When the files come only what changes is written: a sharpening the launcher does not offer,
+    /// set by hand, is not taken for `default` and written over.
+    #[test]
+    fn a_sharpening_set_by_hand_stays_when_dlss_comes() {
+        let (mut app, root) = waiting_for_dlss("sharpening_by_hand");
+        game_menu_sets(&app, &[("upscaler_sharpening", "0.35")]);
+        app.hw.dlss_present = true;
+        app.settle_preset();
+        let (waits, ini) = saved(&app);
+        assert!(!waits && !app.status_is_error, "{}", app.status_line);
+        assert_eq!(ini.upscaler, "dlss");
+        let raw = SettingsIniFile::load_or_default(&app.ini_path).unwrap();
+        assert_eq!(raw.get("upscaler_sharpening").as_deref(), Some("0.35"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// What a save takes in from the game's own menu is held to the Stability Guard like the
