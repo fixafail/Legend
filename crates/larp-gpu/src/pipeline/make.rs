@@ -1089,6 +1089,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 // back to the already-compiled `base` pipeline while workers compile
                 // this variant in the background. Spend 0 ms of the frame's wait
                 // budget so normal pipelines keep the full budget.
+                // Count only an actual miss at this lookup. A worker can
+                // have finished between the first check and this one.
+                return quad_lookup(p.made.get(), &QUAD_PENDING);
             }
             BudgetedWait::Wait(budget) => {
                 wait_budgeted(p, frame, budget);
@@ -1293,6 +1296,20 @@ static BLOCKED_US: AtomicU64 = AtomicU64::new(0);
 /// Longest single pipeline wait in the current 5-second log window, and
 /// monotonic baselines for computing per-window deltas.
 static WAIT_MAX_US: AtomicU64 = AtomicU64::new(0);
+static QUAD_PENDING: AtomicU64 = AtomicU64::new(0);
+static QUAD_WAITS: AtomicU64 = AtomicU64::new(0);
+static QUAD_MAX_US: AtomicU64 = AtomicU64::new(0);
+
+/// Count only lookups still pending, not a failed build or a ready variant.
+fn quad_lookup<'a, T>(made: Option<&'a Option<T>>, pending: &AtomicU64) -> Option<&'a T> {
+    match made {
+        Some(result) => result.as_ref(),
+        None => {
+            pending.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+}
 static LAST_WINDOW_BLOCKED_US: AtomicU64 = AtomicU64::new(0);
 static LAST_WINDOW_BLOB: AtomicU64 = AtomicU64::new(0);
 static LAST_WINDOW_COMPILED: AtomicU64 = AtomicU64::new(0);
@@ -1309,6 +1326,12 @@ pub(crate) struct HitchWindow {
 
 /// Takes and resets the per-window pipeline hitch telemetry.
 pub(crate) fn take_hitch_window() -> HitchWindow {
+    tracing::info!(
+        pending = QUAD_PENDING.load(Ordering::Relaxed),
+        waits = QUAD_WAITS.load(Ordering::Relaxed),
+        longest_us = QUAD_MAX_US.load(Ordering::Relaxed),
+        "quad mask PSOs since start: pending lookups and full waits"
+    );
     let max_wait_us = WAIT_MAX_US.swap(0, Ordering::Relaxed);
     let blocked_now = BLOCKED_US.load(Ordering::Relaxed);
     let blocked_us = blocked_now.saturating_sub(LAST_WINDOW_BLOCKED_US.swap(blocked_now, Ordering::Relaxed));
@@ -1388,6 +1411,10 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     let waited_us = waited.as_micros() as u64;
     BLOCKED_US.fetch_add(waited_us, Ordering::Relaxed);
     WAIT_MAX_US.fetch_max(waited_us, Ordering::Relaxed);
+    if p.quad() {
+        QUAD_WAITS.fetch_add(1, Ordering::Relaxed);
+        QUAD_MAX_US.fetch_max(waited_us, Ordering::Relaxed);
+    }
     if long_in_play(waited, holding_input()) {
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
@@ -4239,6 +4266,17 @@ mod tests {
         assert!(!keeps_quad_variant(true, true));
         assert!(!keeps_quad_variant(false, false));
         assert!(!keeps_quad_variant(false, true));
+    }
+
+    #[test]
+    fn only_a_still_pending_quad_lookup_counts_as_a_compile_fallback() {
+        let pending = AtomicU64::new(0);
+        let variant = Some(42);
+        assert_eq!(quad_lookup(Some(&variant), &pending), Some(&42));
+        assert_eq!(quad_lookup::<u32>(Some(&None), &pending), None);
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        assert_eq!(quad_lookup::<u32>(None, &pending), None);
+        assert_eq!(pending.load(Ordering::Relaxed), 1);
     }
 
     #[test]
