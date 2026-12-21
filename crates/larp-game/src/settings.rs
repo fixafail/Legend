@@ -758,7 +758,13 @@ pub const SETTINGS: &[Setting] = &[
     untested("people_texture_limit", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
     untested("people_props_texture_limit", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
-    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now),
+    // Not When::Now: the v0.4.2 audit (Orchi, point 1) found that a change
+    // made while the title runs does not build the sun's (directional)
+    // shadow setup again, and that only a start builds it with the new
+    // level. Neither its path through the title's apply call nor a live
+    // switch in a run is confirmed yet, so the menu says what is safe: at
+    // the next start.
+    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Start("the title takes the value while it runs, but builds its sun shadows with it only at start")),
     // Not When::Now: the title's set takes the field (it is not on the
     // title's restart list, so no frame reset is asked for), but the
     // picture keeps the old level until the renderer's resources are
@@ -811,6 +817,14 @@ mod when_tests {
         // restart (or another row's frame reset), so the menu must not
         // say "at once" for it.
         let s = SETTINGS.iter().find(|s| s.key == "rt_local_shadows").expect("the option is there");
+        assert!(matches!(s.when, When::Start(_)), "{:?}", s.when);
+    }
+
+    #[test]
+    fn ray_traced_sun_shadows_do_not_claim_to_take_effect_at_once() {
+        // A change made while the title runs is not shown to build the
+        // sun's shadow setup again, so the menu must not say "at once".
+        let s = SETTINGS.iter().find(|s| s.key == "rt_directional_shadows").expect("the option is there");
         assert!(matches!(s.when, When::Start(_)), "{:?}", s.when);
     }
 
