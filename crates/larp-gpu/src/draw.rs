@@ -8249,9 +8249,12 @@ impl State {
             .and(p.stages.first())
             .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()))
             .filter(|_| !water.as_ref().is_some_and(|r| r.needs_split));
-        let parts = based
-            .filter(|_| exempt.is_none())
-            .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        let parts = split_record(based, exempt.is_some(), || {
+            host_signature(DISPATCH, crate::indirect::PART_BYTES as u32)
+        });
+        // The original record stays borrowed from args. Only a split needs
+        // another owner, for the scratch record returned by bound_split.
+        let scratch;
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -8271,9 +8274,10 @@ impl State {
             // records into a place of a scratch buffer.
             let unclamped = parts.is_none();
             let bounded = if parts.is_some() {
-                crate::indirect::bound_split(list, (&args.buffer, offset))
+                scratch = crate::indirect::bound_split(list, (&args.buffer, offset));
+                scratch.as_ref().map(|(buffer, at)| (buffer, *at))
             } else {
-                Some((args.buffer.clone(), offset))
+                Some((&args.buffer, offset))
             };
             let Some((bounded, at)) = bounded else {
                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
@@ -8286,7 +8290,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let checked = exempt.is_some() && {
                 let hash = p.stages.first().map_or("", |s| s.shader.hash.as_str());
-                let ok = crate::indirect::record_check(list, (&bounded, at), hash);
+                let ok = crate::indirect::record_check(list, (bounded, at), hash);
                 if !ok {
                     tracing::warn!(hash, "indirect record check unavailable");
                 }
@@ -8334,7 +8338,7 @@ impl State {
                 host: if parts.is_some() {
                     Err("clamped into the scratch buffer in parts: not read".to_owned())
                 } else {
-                    Ok((bounded.clone(), at, format!("copy {} {}", args.id(), args.placement()), len))
+                    Ok(((*bounded).clone(), at, format!("copy {} {}", args.id(), args.placement()), len))
                 },
             }),
         );
@@ -8351,15 +8355,15 @@ impl State {
                 for part in 0..crate::indirect::SPLIT {
                     list.cmd().SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.cmd().ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+                    list.cmd().ExecuteIndirect(signature.as_ref(), 1, bounded, at, None, 0);
                 }
                 list.cmd().SetComputeRoot32BitConstant(*param, 0, *dword);
                 self.sent.forget(true, *param);
             } else {
                 list.cmd().ExecuteIndirect(
-                    &signature,
+                    signature.as_ref(),
                     max,
-                    &bounded,
+                    bounded,
                     at,
                     counter.as_ref().map(|(s, _)| &s.buffer),
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
@@ -8468,11 +8472,23 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
     Some((param, word.index))
 }
 
+/// Only look up the split signature for records that can actually use it.
+fn split_record<S>(
+    base: Option<(u32, u32)>,
+    exempt: bool,
+    signature: impl FnOnce() -> Option<S>,
+) -> Option<((u32, u32), S)> {
+    let base = base.filter(|_| !exempt)?;
+    Some((base, signature()?))
+}
+
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    type Made = Vec<((u32, u32), ID3D12CommandSignature)>;
+fn host_signature(kind: u32, stride: u32) -> Option<std::rc::Rc<ID3D12CommandSignature>> {
+    // A hit clones only this thread's Rc. Keep one COM reference per
+    // thread and key, without holding a TLS borrow over recording.
+    type Made = Vec<((u32, u32), std::rc::Rc<ID3D12CommandSignature>)>;
     // Each thread keeps the ones it asked for: the lock is taken at a
     // thread's first ask of a kind only.
     thread_local! {
@@ -8482,7 +8498,7 @@ fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     if mine.is_some() {
         return mine;
     }
-    let signature = host_signature_made(kind, stride)?;
+    let signature = std::rc::Rc::new(host_signature_made(kind, stride)?);
     MINE.with_borrow_mut(|m| m.push(((kind, stride), signature.clone())));
     Some(signature)
 }
@@ -9357,6 +9373,23 @@ mod fixed_state_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_record_only_requests_the_signature_for_a_possible_split() {
+        for base in [None, Some((3, 5))] {
+            for exempt in [false, true] {
+                for signature in [None, Some(11)] {
+                    let mut asked = false;
+                    let result = super::split_record(base, exempt, || {
+                        asked = true;
+                        signature
+                    });
+                    assert_eq!(result, base.filter(|_| !exempt).zip(signature));
+                    assert_eq!(asked, base.is_some() && !exempt);
+                }
+            }
+        }
+    }
 
     #[test]
     fn single_batches_16_slots_falls_back_to_1_and_recycles_capacity_across_heap_switch_and_clear() {
