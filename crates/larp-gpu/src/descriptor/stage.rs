@@ -525,15 +525,64 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
 /// burst (a sweep's, #889: 65,537 waited at once) on the releasing thread,
 /// not on the thread that records or submits.
 fn let_go(ready: Vec<Ended>) {
+    if ready.is_empty() {
+        return;
+    }
+    let views: u64 = ready.iter().map(Ended::weight).sum();
     if ready.len() >= REAPED_FROM {
+        LET_GO[4].fetch_add(1, Relaxed);
+        LET_GO[5].fetch_add(views, Relaxed);
         crate::host::reap_now(0, ready);
     } else {
+        let began = std::time::Instant::now();
         drop(ready);
+        let us = began.elapsed().as_micros() as u64;
+        note_let_go_here(views, us);
     }
 }
 
 /// From this many at once the ended are released by the reaper ([`let_go`]).
 const REAPED_FROM: usize = 32;
+
+impl Ended {
+    /// What letting it go costs, in views: a kept view is one, a set is
+    /// itself and each of its views (each is written null when it goes).
+    fn weight(&self) -> u64 {
+        match self {
+            Ended::Kept(_) => 1,
+            Ended::Set(inner) => 1 + inner.framed.len() as u64,
+        }
+    }
+}
+
+/// [`let_go`] since the last window's line: on the thread that let them go
+/// (batches, views, all of their time and the longest, in microseconds),
+/// and to the reaper (batches, views). Whether a set of many views, let go
+/// where it ended, holds up a thread that records or submits.
+static LET_GO: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+fn note_let_go_here(views: u64, us: u64) {
+    LET_GO[0].fetch_add(1, Relaxed);
+    LET_GO[1].fetch_add(views, Relaxed);
+    LET_GO[2].fetch_add(us, Relaxed);
+    LET_GO[3].fetch_max(us, Relaxed);
+}
+
+/// The window's [`LET_GO`], reset.
+pub(crate) fn take_let_go() -> [u64; 6] {
+    std::array::from_fn(|i| LET_GO[i].swap(0, Relaxed))
+}
+
+/// The window's line of [`take_let_go`].
+pub(crate) fn let_go_text(counts: [u64; 6]) -> String {
+    let [here, here_views, here_us, longest_us, reaped, reaped_views] = counts;
+    format!(
+        "  ended views let go: {here} times where they ended ({here_views} views, {:.1} ms, the longest {:.2} ms), \
+         {reaped} times by the reaper ({reaped_views} views)",
+        here_us as f64 / 1e3,
+        longest_us as f64 / 1e3,
+    )
+}
 
 /// Ended views and sets waiting past which [`retire`] says so once.
 const WAITING_MOST: usize = 1 << 16;
@@ -3078,6 +3127,27 @@ mod tests {
         assert!(ready.len() >= REAPED_FROM);
     }
 
+    #[test]
+    fn letting_go_is_counted_by_views_where_it_ended_and_by_the_reaper() {
+        let _ = take_let_go();
+        note_let_go_here(3, 400);
+        note_let_go_here(40, 2_500);
+        let counts = take_let_go();
+        assert_eq!(counts, [2, 43, 2_900, 2_500, 0, 0]);
+        assert_eq!(take_let_go(), [0; 6]);
+        let text = let_go_text([2, 43, 2_900, 2_500, 1, 70]);
+        assert!(
+            text.contains("2 times where they ended (43 views, 2.9 ms, the longest 2.50 ms), 1 times by the reaper (70 views)"),
+            "{text}"
+        );
+        // A set weighs itself and each of its views; an empty batch is not counted.
+        let set = Ended::Set(SetInner::default());
+        assert_eq!(set.weight(), 1);
+        // (not dropped: its drop counts given-back sets, which other tests read)
+        std::mem::forget(set);
+        let_go(Vec::new());
+        assert_eq!(take_let_go(), [0; 6]);
+    }
     #[test]
     #[ignore = "manual release benchmark"]
     fn benchmark_stage_incremental_sweep() {

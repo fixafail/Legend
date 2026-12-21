@@ -17728,6 +17728,7 @@ impl Meter {
             crate::cardzones::report();
             window_peaks_line(peaks_us, prep_sub_peaks_us, extra_peaks_us, catchup_pairs);
             tracing::info!("{}", tex_split_text(take_tex_split(), crate::descriptor::host::stripe_waits()));
+            tracing::info!("{}", crate::descriptor::stage::let_go_text(crate::descriptor::stage::take_let_go()));
             crate::direct::report();
             let (oversize, private, refits) = crate::rt::placement_totals();
             tracing::info!(
