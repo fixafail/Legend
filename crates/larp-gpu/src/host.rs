@@ -2049,6 +2049,12 @@ struct CardClock {
 struct ClockCore {
     queues: [Mutex<QueueClockState>; 2],
     shared: Mutex<ClockShared>,
+    /// Per queue: its held-time thread ([`card_clock_held`]) runs. Only
+    /// then are waits for the other queue queued for it: that thread and
+    /// the times it notes are for the `LARP_CARD_TIMES` line (or a
+    /// diagnostics build) alone, and a queue no thread empties must not
+    /// collect waits.
+    held: [std::sync::atomic::AtomicBool; 2],
     /// Per queue: a signal was sent.
     sent: [std::sync::Condvar; 2],
     /// Per queue: a wait for the other queue was put on it.
@@ -2101,6 +2107,7 @@ impl ClockCore {
                 held: [None; 2],
                 both: None,
             }),
+            held: [std::sync::atomic::AtomicBool::new(false), std::sync::atomic::AtomicBool::new(false)],
             sent: [std::sync::Condvar::new(), std::sync::Condvar::new()],
             waits: [std::sync::Condvar::new(), std::sync::Condvar::new()],
         }
@@ -2132,15 +2139,18 @@ impl ClockCore {
     }
 
     /// Enqueues a cross-queue wait on `queue` for `value` of the other
-    /// queue's host fence; returns the signal count sent on `queue` before
-    /// the wait.
-    fn record_wait(&self, queue: usize, value: u64) -> u64 {
+    /// queue's host fence when `queue`'s held-time thread runs; returns the
+    /// signal count sent on `queue` before the wait (`None`: not queued).
+    fn record_wait(&self, queue: usize, value: u64) -> Option<u64> {
+        if !self.held[queue].load(Ordering::Relaxed) {
+            return None;
+        }
         let mut qstate = self.queues[queue].lock().unwrap_or_else(|e| e.into_inner());
         let before = qstate.sent;
         qstate.waits.push_back((before, value));
         drop(qstate);
         self.waits[queue].notify_one();
-        before
+        Some(before)
     }
 
     /// Marks `queue` idle at `now` if nothing newer than `target` was sent.
@@ -8740,9 +8750,16 @@ impl Host {
                 if let Err(e) = std::thread::Builder::new().name(name).spawn(move || card_clock_watch(clock, queue)) {
                     tracing::warn!(error = %e, "card's clock: no thread; its idle times stay 0");
                 }
+                // The held times are said only in the LARP_CARD_TIMES line
+                // (and in diagnostics builds): without it, no thread and
+                // no queued waits. The busy share comes from the thread above.
+                if !(cfg!(feature = "diagnostics") || crate::cardzones::times()) {
+                    continue;
+                }
                 let name = format!("larp-card-clock-{}-held", crate::queues::name(queue));
-                if let Err(e) = std::thread::Builder::new().name(name).spawn(move || card_clock_held(clock, queue)) {
-                    tracing::warn!(error = %e, "card's clock: no thread; its held times stay 0");
+                match std::thread::Builder::new().name(name).spawn(move || card_clock_held(clock, queue)) {
+                    Ok(_) => clock.core.held[queue].store(true, Ordering::Relaxed),
+                    Err(e) => tracing::warn!(error = %e, "card's clock: no thread; its held times stay 0"),
                 }
             }
         });
@@ -22941,6 +22958,18 @@ mod graphics_queue_lock_tests {
     }
 
     #[test]
+    fn a_queue_without_its_held_thread_queues_no_waits() {
+        let core = ClockCore::new(Instant::now());
+        core.record_send(crate::queues::COMPUTE, |_| {});
+        assert_eq!(core.record_wait(crate::queues::COMPUTE, 7), None);
+        assert!(core.queues[crate::queues::COMPUTE].lock().unwrap().waits.is_empty());
+        core.held[crate::queues::COMPUTE].store(true, Ordering::Relaxed);
+        assert_eq!(core.record_wait(crate::queues::COMPUTE, 7), Some(1));
+        assert_eq!(core.queues[crate::queues::COMPUTE].lock().unwrap().waits.len(), 1);
+        assert!(core.queues[crate::queues::GRAPHICS].lock().unwrap().waits.is_empty());
+    }
+
+    #[test]
     fn per_queue_clock_state_decouples_compute_from_blocked_graphics_and_keeps_signals_monotonic() {
         let core = Arc::new(ClockCore::new(Instant::now()));
         let graphics_lock = Arc::new(Mutex::new(()));
@@ -22992,8 +23021,9 @@ mod graphics_queue_lock_tests {
         for (idx, &v) in signals.iter().enumerate() {
             assert_eq!(v, (idx as u64) + 1, "COMPUTE clock fence signals must be strictly monotonic");
         }
+        core.held[crate::queues::COMPUTE].store(true, Ordering::Relaxed);
         let before = core.record_wait(crate::queues::COMPUTE, 99);
-        assert_eq!(before, 400);
+        assert_eq!(before, Some(400));
         assert_eq!(
             core.queues[crate::queues::COMPUTE].lock().unwrap().waits.pop_front(),
             Some((400, 99))
