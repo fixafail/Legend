@@ -25,6 +25,9 @@ static WINMM_PROXY: OnceLock<PathBuf> = OnceLock::new();
 /// Windows found no file for the DLL or for one it needs.
 #[cfg(windows)]
 const ERROR_MOD_NOT_FOUND: u32 = 126;
+/// The path given is not a valid one.
+#[cfg(windows)]
+const ERROR_BAD_PATHNAME: u32 = 161;
 
 /// Loads a mod's DLL. What it needs is looked for in its own folder first: a mod brings its
 /// libraries along, and the plain search never looks there. A DLL that does not load so for want
@@ -38,11 +41,32 @@ fn load_library(path: &Path) -> Result<(), u32> {
 fn load_with(path: &Path, mut load: impl FnMut(&Path, u32) -> Result<(), u32>) -> Result<(), u32> {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR};
 
-    // Windows takes the DLL's own folder only from a full path.
-    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    // Windows takes the DLL's own folder only from a full path. One that cannot be made is not
+    // loaded: under the plain search the bare name could load another file of that name.
+    let path = match std::path::absolute(path) {
+        Ok(path) => path,
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "no full path for the DLL; not loaded");
+            return Err(e.raw_os_error().map_or(ERROR_BAD_PATHNAME, |code| code as u32));
+        }
+    };
     match load(&path, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) {
-        Err(ERROR_MOD_NOT_FOUND) => load(&path, 0),
-        done => done,
+        Err(ERROR_MOD_NOT_FOUND) => {
+            let done = load(&path, 0);
+            if done.is_ok() {
+                tracing::info!(
+                    path = %path.display(),
+                    "loaded by the plain search (current folder and PATH included): what it needs is not beside it"
+                );
+            }
+            done
+        }
+        done => {
+            if done.is_ok() {
+                tracing::debug!(path = %path.display(), "loaded with its own folder searched first");
+            }
+            done
+        }
     }
 }
 
@@ -459,7 +483,6 @@ pub fn load_all(host: crate::host_name::Guard) {
 fn load_winmm(host_name: Option<&str>) {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, LoadLibraryW};
-    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
     if larp_hle::mfg::external_loaded() {
         let name: Vec<u16> = "winmm.dll\0".encode_utf16().collect();
@@ -486,17 +509,26 @@ fn load_winmm(host_name: Option<&str>) {
         .ok()
         .and_then(|exe| exe.parent().map(|d| d.join("winmm.dll")))
         .filter(|p| p.is_file());
+    let system = system_directory();
     let name = wide("winmm.dll".as_ref());
     // SAFETY: NUL-terminated name.
     let mut module = unsafe { GetModuleHandleW(name.as_ptr()) };
     let already = !module.is_null();
     if module.is_null() {
-        let target = beside.as_ref().map_or(name.clone(), |p| wide(p.as_os_str()));
-        // SAFETY: NUL-terminated path or name.
+        // Windows' own by its full path too: by its bare name the search could find another first.
+        let Some(target) = beside.clone().or_else(|| system.as_ref().map(|dir| dir.join("winmm.dll"))) else {
+            tracing::warn!("winmm.dll not loaded: Windows' system folder is not known");
+            eprintln!("mods: winmm.dll did not load.");
+            return;
+        };
+        let target = wide(target.as_os_str());
+        // SAFETY: NUL-terminated path.
         module = unsafe { LoadLibraryW(target.as_ptr()) };
     }
     if module.is_null() {
-        tracing::warn!("winmm.dll did not load");
+        // SAFETY: the calling thread's own error.
+        let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        tracing::warn!(error = code, "winmm.dll did not load");
         eprintln!("mods: winmm.dll did not load.");
         return;
     }
@@ -504,11 +536,11 @@ fn load_winmm(host_name: Option<&str>) {
     // SAFETY: our own buffer and its length.
     let n = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
     let path = String::from_utf16_lossy(&path[..n as usize]);
-    let mut system = [0u16; 260];
-    // SAFETY: our own buffer and its length.
-    let n = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) };
-    let system = String::from_utf16_lossy(&system[..n as usize]).to_ascii_lowercase();
-    let is_system = path.to_ascii_lowercase().starts_with(&system);
+    // (A system folder not known is taken for one, as before.)
+    let is_system = system.is_none_or(|dir| {
+        let dir = dir.to_string_lossy().to_ascii_lowercase();
+        path.to_ascii_lowercase().starts_with(&dir)
+    });
     if !is_system {
         let _ = WINMM_PROXY.set(PathBuf::from(&path));
     }
@@ -531,9 +563,31 @@ fn load_winmm(host_name: Option<&str>) {
 #[cfg(not(windows))]
 fn load_winmm(_host_name: Option<&str>) {}
 
+/// Windows' system folder (`System32`).
+#[cfg(windows)]
+fn system_directory() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buffer = vec![0u16; 260];
+    loop {
+        // SAFETY: our own buffer and its length.
+        let n = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+        if n == 0 {
+            return None;
+        }
+        // Too small: `n` is the length needed, with its terminating zero.
+        if n >= buffer.len() {
+            buffer.resize(n, 0);
+            continue;
+        }
+        return Some(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..n])));
+    }
+}
+
 #[cfg(all(test, windows))]
 mod load_library_tests {
-    use super::{ERROR_MOD_NOT_FOUND, load_flagged, load_library, load_with};
+    use super::{ERROR_MOD_NOT_FOUND, load_flagged, load_library, load_with, system_directory};
     use std::path::{Path, PathBuf};
 
     /// A DLL of one section and no code that exports `it` and, if `needs` is given, imports `it`
@@ -651,6 +705,19 @@ mod load_library_tests {
             assert!(flags[1..].iter().all(|&f| f == 0));
             assert_eq!(done, if searches == 2 { Ok(()) } else { first });
         }
+    }
+
+    /// A path that cannot be made a full one is an error, and nothing is loaded by a bare name.
+    #[test]
+    fn a_path_that_cannot_be_made_full_is_not_loaded() {
+        let done = load_with(Path::new(""), |path, _| panic!("asked to load {}", path.display()));
+        assert!(done.is_err_and(|code| code != 0), "{done:?}");
+    }
+
+    #[test]
+    fn windows_own_winmm_is_found_by_its_full_path() {
+        let dir = system_directory().unwrap();
+        assert!(dir.is_absolute() && dir.join("winmm.dll").is_file(), "{}", dir.display());
     }
 }
 
