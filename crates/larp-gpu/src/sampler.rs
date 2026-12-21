@@ -47,7 +47,30 @@ fn secondary_bias(bits: u32) -> f32 {
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
 /// and threshold, comparison, border color, then tuning words.
 pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
-    console_for(words, PLAIN_HEAP.load(Ordering::Acquire).then_some(false))
+    let mut desc = console_for(words, PLAIN_HEAP.load(Ordering::Acquire).then_some(false));
+    static AF16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *AF16.get_or_init(|| larp_core::switch::on("LARP_DYNAMIC_AF16")) {
+        enhance_anisotropy(words, &mut desc);
+    }
+    desc
+}
+
+// Dynamic console heap only. A descriptor says nothing about a texture's
+// purpose. Never convert linear, comparison or min/max filters. Skip single
+// levels, malformed ratios and the console's single-tap point special case.
+fn enhance_anisotropy(words: &[u32; 27], desc: &mut D3D12_SAMPLER_DESC) {
+    if desc.Filter == D3D12_FILTER_ANISOTROPIC
+        && words[1] <= 3 && words[2] <= 3
+        && matches!(words[3], 1 | 2)
+        && words[5] == 0
+        && matches!(words[13], 1 | 2 | 4 | 8)
+        && desc.MaxAnisotropy == words[13]
+        && desc.MinLOD.is_finite()
+        && desc.MaxLOD.is_finite()
+        && desc.MaxLOD > desc.MinLOD
+    {
+        desc.MaxAnisotropy = 16;
+    }
 }
 
 fn console_for(words: &[u32; 27], comparison: Option<bool>) -> D3D12_SAMPLER_DESC {
@@ -241,13 +264,52 @@ mod tests {
     }
 
     #[test]
+    fn af16_preserves_filter_classes_and_all_fields_except_the_dynamic_ratio() {
+        let mut raised = [false; 4];
+        for (i, ratio) in [1, 2, 4, 8, 16, 0, 3].into_iter().enumerate() {
+            for xy in [0, 1, 2, 3] {
+                for mip in [0, 1, 2] {
+                    for mode in [0, 1, 2] {
+                        for compare in [false, true] {
+                            let mut words = point_1x();
+                            words[1..3].fill(xy);
+                            words[3] = mip;
+                            words[5] = mode;
+                            words[11] = (-0.75f32).to_bits();
+                            words[13] = ratio;
+                            let mut expected = console_for(&words, Some(compare));
+                            let mut got = expected;
+                            enhance_anisotropy(&words, &mut got);
+                            if i < 4 && (xy == 3 || (xy == 2 && ratio > 1)) && !compare && mode == 0 && mip > 0 {
+                                expected.MaxAnisotropy = 16;
+                                raised[i] = true;
+                            }
+                            assert_eq!(got, expected);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(raised.into_iter().all(|v| v));
+        for hi in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let mut words = point_1x();
+            words[1..3].fill(3);
+            words[13] = 4;
+            words[10] = hi.to_bits();
+            let mut got = console_for(&words, Some(false));
+            enhance_anisotropy(&words, &mut got);
+            assert_eq!(got.MaxAnisotropy, 4);
+        }
+    }
+
+    #[test]
     fn anisotropic_linear_and_multiple_taps_keep_anisotropy() {
         for (xy, ratio) in [(3, 1), (3, 4), (3, 16), (2, 4)] {
             let mut words = point_1x();
             words[1..3].fill(xy);
             words[3] = 2;
             words[13] = ratio;
-            let desc = console(&words);
+            let desc = console_for(&words, None);
             assert_eq!(desc.Filter, D3D12_FILTER_ANISOTROPIC);
             assert_eq!(desc.MaxAnisotropy, ratio);
         }
