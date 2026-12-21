@@ -227,7 +227,7 @@ pub struct LegendApp {
     /// What the last check found of the cards; none before the first is back, nor after one that
     /// ended without a result.
     adapter: Option<AdapterProbe>,
-    /// Waits for the first check's result.
+    /// Waits for the first check that passes ([`Self::first_look`]).
     startup: Option<Startup>,
     dirty_settings: bool,
     status_line: String,
@@ -362,10 +362,11 @@ impl LegendApp {
         matches!(self.probe, ProbeState::Pending { .. })
     }
 
-    /// Takes what the newest hardware check found. The first one does what the start waited for
-    /// ([`Self::first_look`]); a later one is a rescan. Of a check that ended without a result
-    /// nothing is run again here, where a panic would close the launcher: it leaves no card to read
-    /// the files for, so [`Self::refresh_probe`] reads nothing either until a rescan finds one.
+    /// Takes what the newest hardware check found. Until one passes, each does what the start
+    /// waited for ([`Self::first_look`]), which waits on where it does not pass; after it, one is a
+    /// rescan. Of a check that ended without a result nothing is run again here, where a panic
+    /// would close the launcher: it leaves no card to read the files for, so
+    /// [`Self::refresh_probe`] reads nothing either until a rescan finds one.
     fn take_probe(&mut self, done: Result<ProbeResult, String>) {
         let made_for = self.probe_made_for.take();
         let failed = done.is_err();
@@ -413,12 +414,15 @@ impl LegendApp {
 
     /// What the start waited for the first hardware check for, done once: a first preset where
     /// neither file was there, else the preset's update and the Stability Guard's repairs; then the
-    /// check of `settings.ini` and OptiScaler's coupling.
+    /// check of `settings.ini` and OptiScaler's coupling. A check that came to no result, or found
+    /// a card that failed it, does none of this: the start waits on for the first that passes,
+    /// which a rescan makes.
     fn first_look(&mut self, startup: Startup) {
-        // While the check ran, the game may have been picked, with a settings.ini of its own at its
-        // place, or the settings saved: a settings.ini there now gets no first preset over it.
+        // While the checks ran, the game may have been picked, with a settings.ini of its own at
+        // its place, or the settings saved: a settings.ini there now gets no first preset over it.
         let ini_existed = startup.ini_existed || self.ini_path.is_file();
         if self.hw.gpu_warning.is_some() {
+            self.startup = Some(startup);
             self.set_status("D3D12 hardware check failed — see System for details.", false);
         } else if !startup.cfg_existed && !ini_existed {
             let initial_preset = default_preset_for_hardware(&self.hw);
@@ -5547,6 +5551,74 @@ mod layout_tests {
         wait_for_probe(&mut app);
         assert_eq!((app.cfg.active_preset_revision, app.gfx.reflex.as_str()), (0, "on"));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A check that ends without a result, or finds a card that fails it, does not use up what the
+    /// start waits for: the first check that passes does it (a first preset on a fresh install, the
+    /// old profile's update and repairs), and a rescan after it does not. A settings.ini saved
+    /// while the start waits gets no first preset over it.
+    #[test]
+    fn the_start_waits_for_the_first_hardware_check_that_passes() {
+        let amd = HardwareProbe {
+            gpu_name: "AMD Radeon RX 7900 XTX".to_owned(),
+            gpu_vendor: GpuVendor::Amd,
+            nvidia_shader_heap_mb: None,
+            ..nvidia_missing_dlls(24)
+        };
+        let failing = HardwareProbe { gpu_warning: Some("no D3D12 device".to_owned()), ..amd.clone() };
+        let ctx = egui::Context::default();
+        let now = |app: &LegendApp| (app.cfg.active_preset, app.cfg.active_preset_revision, app.gfx.reflex.clone());
+        for (case, old_profile, saved_meanwhile) in [("fresh", false, false), ("saved", false, true), ("old", true, false)] {
+            let (mut app, root) = app_in(&format!("start_waits_{case}"), HardwareProbe::default());
+            // As `new` leaves it.
+            app.adapter = None;
+            app.startup = Some(Startup { cfg_existed: old_profile, ini_existed: old_profile });
+            if old_profile {
+                app.cfg.active_preset = Some(HardwarePreset::LowLatency);
+                app.cfg.active_preset_revision = 0;
+                app.gfx.reflex = "on".to_owned();
+            }
+            let before = now(&app);
+
+            app.start_probe_with(&ctx, || panic!("the driver went away"));
+            wait_for_probe(&mut app);
+            assert_eq!(app.probe, ProbeState::Failed, "{case}");
+            app.start_probe_with(&ctx, finds(&failing));
+            wait_for_probe(&mut app);
+            assert_eq!(app.probe, ProbeState::Ready, "{case}");
+            assert!(app.startup.is_some(), "{case}: the start still waits");
+            assert_eq!(now(&app), before, "{case}: nothing done for it yet");
+            assert!(!app.ini_path.is_file(), "{case}: no first preset written");
+            if saved_meanwhile {
+                app.gfx.motion_blur = "on".to_owned();
+                assert!(app.save_all());
+            }
+
+            app.start_probe_with(&ctx, finds(&amd));
+            wait_for_probe(&mut app);
+            assert!(app.startup.is_none(), "{case}");
+            let ini = GraphicsSettings::from_ini(&SettingsIniFile::load_or_default(&app.ini_path).unwrap());
+            match case {
+                "fresh" => assert_eq!(app.cfg.active_preset, Some(HardwarePreset::HighQualitySeriesX1440p)),
+                "saved" => {
+                    assert_eq!(app.cfg.active_preset, None);
+                    assert_eq!(ini.motion_blur, "on");
+                }
+                _ => assert_eq!(now(&app), (Some(HardwarePreset::LowLatency), CURRENT_PRESET_REVISION, "default".to_owned())),
+            }
+            assert!(app.ini_path.is_file(), "{case}");
+
+            // A rescan does none of it again.
+            std::fs::remove_file(&app.ini_path).unwrap();
+            app.cfg.active_preset = before.0;
+            app.cfg.active_preset_revision = before.1;
+            app.gfx.reflex = "on".to_owned();
+            app.start_probe_with(&ctx, finds(&amd));
+            wait_for_probe(&mut app);
+            assert_eq!(now(&app), (before.0, before.1, "on".to_owned()), "{case}");
+            assert!(!app.ini_path.is_file(), "{case}");
+            std::fs::remove_dir_all(&root).unwrap();
+        }
     }
 
     /// On a first start, where the folders move while the first check runs (as picking the game
