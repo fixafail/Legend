@@ -707,18 +707,6 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     log_version(sl, abi::FEATURE_DLSS_G, "DLSS Frame Generation");
     log_version(sl, abi::FEATURE_REFLEX, "Reflex");
     let reflex = functions.reflex_set_options.is_some() && functions.reflex_sleep.is_some() && functions.pcl_set_marker.is_some();
-    // R2 measurement only. Query once at device setup before publishing the
-    // callbacks. slReflexGetState reports the registered PCL message ID.
-    if reflex && let Some(get) = f!(abi::FEATURE_REFLEX, c"slReflexGetState", abi::SlReflexGetState) {
-        let mut state = abi::ReflexState::default();
-        // SAFETY: ABI v2, exclusive initialization and writable output.
-        let code = unsafe { get(&mut state) };
-        let message = state.stats_window_message;
-        tracing::info!(code, message, "R2 Streamline PCL registration");
-        if code == abi::RESULT_OK && message != 0 {
-            PCL_MESSAGE.store(message, Release);
-        }
-    }
     let have = reflex && functions.dlssg_set_options.is_some() && functions.dlssg_get_state.is_some();
     let _ = FUNCTIONS.set(functions);
     REFLEX_READY.store(reflex, Release);
@@ -841,36 +829,6 @@ pub(crate) fn reflex_sleep(frame: u64) -> i32 {
     unsafe { sleep(token) }
 }
 
-// R2: consume a real NVIDIA ping at input sampling, never synthesize one.
-// Follow ProgrammingGuidePCL.md: the frame token is the tick that picks
-// up the queued message, not the most recently displayed image.
-static PCL_MESSAGE: AtomicU32 = AtomicU32::new(0);
-static PCL_PENDING: AtomicBool = AtomicBool::new(false);
-static PCL_SEEN: AtomicU64 = AtomicU64::new(0);
-static PCL_SENT: AtomicU64 = AtomicU64::new(0);
-static PCL_COALESCED: AtomicU64 = AtomicU64::new(0);
-static PCL_REFUSED: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn observe_ping(message: u32) {
-    if message != 0 && message == PCL_MESSAGE.load(Acquire) {
-        PCL_SEEN.fetch_add(1, Relaxed);
-        if PCL_PENDING.swap(true, AcqRel) {
-            PCL_COALESCED.fetch_add(1, Relaxed);
-        }
-    }
-}
-
-pub(crate) fn sample_ping(frame: u64) {
-    if PCL_PENDING.load(Acquire) && PCL_PENDING.swap(false, AcqRel) {
-        const PCL_LATENCY_PING: u32 = 8; // sl_pcl.h PCLMarker::ePCLatencyPing
-        if pcl_marker(frame, PCL_LATENCY_PING) == abi::RESULT_OK {
-            PCL_SENT.fetch_add(1, Relaxed);
-        } else {
-            PCL_REFUSED.fetch_add(1, Relaxed);
-        }
-    }
-}
-
 /// `slPCLSetMarker` of `kind` (NVAPI's numbering) for frame `frame`.
 pub(crate) fn pcl_marker(frame: u64, kind: u32) -> i32 {
     if SHUTDOWN.load(Acquire) {
@@ -910,32 +868,6 @@ static TAGGED: AtomicU64 = AtomicU64::new(0);
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
-
-// A release run does not drain the diagnostics window counters. Read them
-// only at the two bench-flight markers. These are counts, not frame labels.
-#[cfg(not(feature = "diagnostics"))]
-pub fn flight_counts() {
-    if live() {
-        tracing::info!(
-            "R2 PCL seen={} sent={} coalesced={} refused={}",
-            PCL_SEEN.load(Relaxed),
-            PCL_SENT.load(Relaxed),
-            PCL_COALESCED.load(Relaxed),
-            PCL_REFUSED.load(Relaxed),
-        );
-        tracing::info!(
-            "R2 Streamline presents={} shown={} tagged={} missing={} status={}",
-            PRESENTS.load(Relaxed),
-            SHOWN.load(Relaxed),
-            TAGGED.load(Relaxed),
-            UNTAGGED.load(Relaxed),
-            FG_STATUS.load(Relaxed),
-        );
-    }
-}
-
-#[cfg(feature = "diagnostics")]
-pub fn flight_counts() {}
 
 /// Before the present of frame `frame` (its Reflex number) of a picture of
 /// `size` (the back buffer's): the frame's constants and tags (depth, motion
