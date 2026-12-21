@@ -258,9 +258,12 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
 /// `crate::resource::host_wrote`).
 pub(crate) fn host_written(resource: This) {
     let new = crate::resource::note_host_written(resource);
-    // Diagnostics: where its title memory is, for placed views
+    // Diagnostics builds only: where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
-    if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
+    if cfg!(feature = "diagnostics")
+        && new
+        && let Some((at, desc)) = crate::resource::texture_memory(resource)
+    {
         // SAFETY: 56 bytes in the description's layout.
         let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
         let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
@@ -285,6 +288,10 @@ static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u3
 /// wrote: the copied texels are on the card in the other texture, and only
 /// [`alias`] brings them to this view.
 pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
+    // Its line is a debug line of diagnostics builds; the map is empty in others.
+    if !cfg!(feature = "diagnostics") {
+        return;
+    }
     let hit = {
         let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
         map.range(..=address)
@@ -365,11 +372,12 @@ pub(crate) fn forget(resource: usize) {
     // Its memory may be given to other textures now (one run: most of the
     // lines of `placed_in_host_written` were views in memory a released
     // texture had held).
-    let mut written = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
-    if !written.is_empty() {
-        written.retain(|_, d| d.5 != resource);
+    if cfg!(feature = "diagnostics") {
+        let mut written = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+        if !written.is_empty() {
+            written.retain(|_, d| d.5 != resource);
+        }
     }
-    drop(written);
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
         through.remove(&resource);
