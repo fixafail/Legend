@@ -106,6 +106,7 @@ impl Usage {
 pub(crate) struct Staging {
     // Keep indices stable while queued pieces still refer to them.
     arenas: Vec<Option<Arena>>,
+    pub(crate) r24: [u64; 6],
     /// The arena pieces are cut from now.
     current: Option<usize>,
     /// The name its arenas are given on the host.
@@ -123,7 +124,7 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+        Staging { arenas: Vec::new(), current: None, name, made, r24: [0; 6] }
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
@@ -147,6 +148,8 @@ impl Staging {
                 return Err(want(false));
             };
             self.arenas[i].as_mut().unwrap().used = 0;
+            self.r24[0] += 1;
+            self.r24[1] += u64::from(self.current != Some(i));
             self.current = Some(i);
         }
         Ok(self.cut_current(piece))
@@ -170,6 +173,7 @@ impl Staging {
         if len > ARENA_PIECE_MOST {
             return Err(made);
         }
+        self.r24[2] += 1;
         let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, usage: Usage::default() });
         let i = self.arenas.iter().position(Option::is_none).unwrap_or(self.arenas.len());
         if i == self.arenas.len() {
@@ -179,8 +183,11 @@ impl Staging {
         }
         let piece = piece_bytes(len);
         if !self.has_room(piece) {
+            self.r24[0] += 1;
+            self.r24[1] += u64::from(self.current != Some(i));
             self.current = Some(i);
         }
+        self.r24[3] = self.r24[3].max(self.arenas.iter().flatten().count() as u64);
         Ok(self.cut_current(piece))
     }
 
@@ -231,7 +238,10 @@ impl Staging {
     pub(crate) fn give_back(&mut self, arena: Option<usize>, offset: u64, len: u64) {
         if let Some(i) = arena {
             let a = self.arenas[i].as_mut().unwrap();
+            let high = a.used;
             a.usage.abandon(&mut a.used, self.current == Some(i), offset, len);
+            self.r24[4] += u64::from(high != a.used);
+            self.r24[5] += high - a.used;
         }
     }
 

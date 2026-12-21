@@ -42,6 +42,13 @@ fn secondary_bias(bits: u32) -> f32 {
     (f * 16.0).trunc().clamp(-31.0, 31.0) / 16.0
 }
 
+static R24_SAMPLERS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) };3];
+
+pub(crate) fn r24_af() {
+    let v=R24_SAMPLERS.each_ref().map(|n| n.load(Ordering::Relaxed));
+    tracing::info!("R24 AF counters={v:?}");
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
@@ -49,8 +56,16 @@ fn secondary_bias(bits: u32) -> f32 {
 pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     let mut desc = console_for(words, PLAIN_HEAP.load(Ordering::Acquire).then_some(false));
     static AF16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *AF16.get_or_init(|| larp_core::switch::on("LARP_DYNAMIC_AF16")) {
-        enhance_anisotropy(words, &mut desc);
+    let on = *AF16.get_or_init(|| larp_core::switch::on("LARP_DYNAMIC_AF16"));
+    let mut candidate = desc;
+    enhance_anisotropy(words, &mut candidate);
+    R24_SAMPLERS[0].fetch_add(1, Ordering::Relaxed);
+    if candidate.MaxAnisotropy != desc.MaxAnisotropy {
+        R24_SAMPLERS[1].fetch_add(1, Ordering::Relaxed);
+        if on {
+            R24_SAMPLERS[2].fetch_add(1, Ordering::Relaxed);
+            desc = candidate;
+        }
     }
     desc
 }
