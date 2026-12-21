@@ -1735,8 +1735,7 @@ fn bury(finished: u64) {
 
 /// Immediately offloads an already-settled release-only object to `larp-reaper`
 /// when `LARP_OPT_RELEASE_HELD` is active and within budget; else drops inline.
-/// Whether it was handed off (false: it was dropped here, before returning).
-pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) -> bool {
+pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
     if crate::perf_flags::opt_release_held()
         && bytes <= REAPER_BYTE_BUDGET
         && let Some(tx) = reaper_tx()
@@ -1753,14 +1752,12 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) -> bool {
                     REAPER_BYTES.fetch_sub(b, Ordering::Relaxed);
                 }
                 drop(batch);
-                return false;
             }
-            return true;
+            return;
         }
         REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
     }
     drop(object);
-    false
 }
 
 /// Lets go of references to release-only objects of `bytes` each: those

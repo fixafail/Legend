@@ -522,25 +522,17 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
 }
 
 /// Lets go the ended views and sets no live list can find any more: a
-/// batch that weighs [`REAPED_FROM_VIEWS`] views or more (a sweep's burst,
-/// #889: 65,537 waited at once; or a few sets of many views, each written
-/// null as it goes) on the releasing thread, not on the thread that
-/// records or submits; a lighter one here. If the reaper refuses it
-/// (`crate::host::reap_now`), it is let go here all the same.
+/// burst (a sweep's, #889: 65,537 waited at once) on the releasing thread,
+/// not on the thread that records or submits.
 fn let_go(ready: Vec<Ended>) {
     if ready.is_empty() {
         return;
     }
     let views: u64 = ready.iter().map(Ended::weight).sum();
-    if to_reaper(views) {
-        let (batch, backlog) = Reaped::new(ready, &REAPING);
-        if crate::host::reap_now(0, batch) {
-            LET_GO[4].fetch_add(1, Relaxed);
-            LET_GO[5].fetch_add(views, Relaxed);
-            REAPING_MOST.fetch_max(backlog, Relaxed);
-        } else {
-            LET_GO[7].fetch_add(1, Relaxed);
-        }
+    if ready.len() >= REAPED_FROM {
+        LET_GO[4].fetch_add(1, Relaxed);
+        LET_GO[5].fetch_add(views, Relaxed);
+        crate::host::reap_now(0, ready);
     } else {
         let began = std::time::Instant::now();
         drop(ready);
@@ -549,16 +541,8 @@ fn let_go(ready: Vec<Ended>) {
     }
 }
 
-/// From this weight on ([`Ended::weight`], views) a batch is let go by the
-/// reaper ([`let_go`]). A weight is never below the batch's count of
-/// entries, so every batch of this many entries or more goes there too.
-const REAPED_FROM_VIEWS: u64 = 32;
-
-/// Whether [`let_go`] hands a batch of `views` ([`Ended::weight`]) to the
-/// reaper.
-fn to_reaper(views: u64) -> bool {
-    views >= REAPED_FROM_VIEWS
-}
+/// From this many at once the ended are released by the reaper ([`let_go`]).
+const REAPED_FROM: usize = 32;
 
 impl Ended {
     /// What letting it go costs, in views: a kept view is one, a set is
@@ -571,116 +555,32 @@ impl Ended {
     }
 }
 
-/// A batch [`let_go`] hands to the reaper, counted in `backlog` from just
-/// before the hand-off until it has been dropped: by the reaper, or here
-/// if the reaper refused it.
-struct Reaped {
-    batch: Vec<Ended>,
-    /// [`REAPING`] (tests: their own).
-    backlog: &'static AtomicU64,
-}
-
-impl Reaped {
-    /// `batch`, counted in `backlog`; with the count it makes.
-    fn new(batch: Vec<Ended>, backlog: &'static AtomicU64) -> (Self, u64) {
-        let now = backlog.fetch_add(1, Relaxed) + 1;
-        (Reaped { batch, backlog }, now)
-    }
-}
-
-impl Drop for Reaped {
-    fn drop(&mut self) {
-        drop(std::mem::take(&mut self.batch));
-        self.backlog.fetch_sub(1, Relaxed);
-    }
-}
-
-/// Batches [`let_go`] handed to the reaper that it has not dropped yet; the
-/// most at a hand-off since the last window's line (the line also takes
-/// the count at the line as the most if it is more).
-static REAPING: AtomicU64 = AtomicU64::new(0);
-static REAPING_MOST: AtomicU64 = AtomicU64::new(0);
-
 /// [`let_go`] since the last window's line: on the thread that let them go
 /// (batches, views, all of their time and the longest, in microseconds),
-/// and to the reaper (batches, views); the most views let go at once on
-/// the thread, and the batches the reaper refused (let go on the thread,
-/// not timed). Whether a set of many views, let go where it ended, holds
-/// up a thread that records or submits.
-static LET_GO: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-
-/// Views not staged since the last window's line because no staging slot
-/// was free ([`Mine::slot`]; `N::Direct` counts them in diagnostics builds
-/// with views of no table entry and those made before the staged region).
-static NO_SLOT: AtomicU64 = AtomicU64::new(0);
-
-/// The fewest staging slots free at a take of a block ([`Mine::slot`],
-/// [`free_slots`]) since the last window's line; `u64::MAX`: none taken.
-static FREE_FEWEST: AtomicU64 = AtomicU64::new(u64::MAX);
+/// and to the reaper (batches, views). Whether a set of many views, let go
+/// where it ended, holds up a thread that records or submits.
+static LET_GO: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 fn note_let_go_here(views: u64, us: u64) {
     LET_GO[0].fetch_add(1, Relaxed);
     LET_GO[1].fetch_add(views, Relaxed);
     LET_GO[2].fetch_add(us, Relaxed);
     LET_GO[3].fetch_max(us, Relaxed);
-    LET_GO[6].fetch_max(views, Relaxed);
 }
 
-/// Staging slots free to take: given back (`given_back` of them, read
-/// under `heap.free`'s lock) and never handed out, in whole blocks as
-/// they are handed out. Slots a thread took and holds are not.
-fn free_slots(heap: &Heap, given_back: usize) -> u64 {
-    let never = heap.slots.saturating_sub(heap.next.load(Relaxed));
-    given_back as u64 + u64::from(never - never % BLOCK)
-}
-
-/// One window of [`let_go`] and of the staging slots, for its line
-/// ([`let_go_text`]).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct LetGoWindow {
-    /// [`LET_GO`], in its order.
-    counts: [u64; 8],
-    /// [`NO_SLOT`].
-    no_slot: u64,
-    /// Staging slots free at the line and the fewest since the last line
-    /// ([`free_slots`]); none without the staged region.
-    free: Option<(u64, u64)>,
-    /// Batches with the reaper at the line ([`REAPING`]), and the most at
-    /// a hand-off since the last line.
-    backlog: (u64, u64),
-}
-
-/// The window's [`LET_GO`] and staging slots, reset.
-pub(crate) fn take_let_go() -> LetGoWindow {
-    let free = heap().map(|heap| {
-        let now = free_slots(heap, heap.free.lock().unwrap_or_else(|e| e.into_inner()).len());
-        (now, FREE_FEWEST.swap(u64::MAX, Relaxed).min(now))
-    });
-    let backlog = REAPING.load(Relaxed);
-    LetGoWindow {
-        counts: std::array::from_fn(|i| LET_GO[i].swap(0, Relaxed)),
-        no_slot: NO_SLOT.swap(0, Relaxed),
-        free,
-        backlog: (backlog, REAPING_MOST.swap(0, Relaxed).max(backlog)),
-    }
+/// The window's [`LET_GO`], reset.
+pub(crate) fn take_let_go() -> [u64; 6] {
+    std::array::from_fn(|i| LET_GO[i].swap(0, Relaxed))
 }
 
 /// The window's line of [`take_let_go`].
-pub(crate) fn let_go_text(window: LetGoWindow) -> String {
-    let [here, here_views, here_us, longest_us, reaped, reaped_views, heaviest, refused] = window.counts;
-    let free = match window.free {
-        Some((now, fewest)) => format!("{now} (the fewest {fewest})"),
-        None => "none (no staged region)".to_owned(),
-    };
-    let (backlog, backlog_most) = window.backlog;
+pub(crate) fn let_go_text(counts: [u64; 6]) -> String {
+    let [here, here_views, here_us, longest_us, reaped, reaped_views] = counts;
     format!(
         "  ended views let go: {here} times where they ended ({here_views} views, {:.1} ms, the longest {:.2} ms), \
-         {reaped} times by the reaper ({reaped_views} views); heaviest kept here {heaviest} views; reaper refused \
-         {refused}; no staging slot free {no_slot} times; free staging slots {free}; reaper backlog {backlog} \
-         (the most {backlog_most})",
+         {reaped} times by the reaper ({reaped_views} views)",
         here_us as f64 / 1e3,
         longest_us as f64 / 1e3,
-        no_slot = window.no_slot,
     )
 }
 
@@ -2148,7 +2048,6 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     };
     let Some(slot) = with_mine(|m| m.slot(heap)) else {
         count(N::Direct);
-        NO_SLOT.fetch_add(1, Relaxed);
         return Err(Got::Direct(view));
     };
     let at = cpu(heap, slot);
@@ -2398,7 +2297,6 @@ impl Mine {
     fn frame(&mut self, heap: &Heap, view: View, range: (u64, u64)) -> Result<(Arc<Framed>, u32), Got> {
         let Some(slot) = self.slot(heap) else {
             count(N::Direct);
-            NO_SLOT.fetch_add(1, Relaxed);
             return Err(Got::Direct(view));
         };
         // Before the making: a change it does not see comes after.
@@ -2455,19 +2353,16 @@ impl Mine {
         if let Some(slot) = self.slots.pop() {
             return Some(slot);
         }
-        // Those given back left after the take (all of them if none was).
-        let given_back = {
+        {
             let mut free = heap.free.lock().unwrap_or_else(|e| e.into_inner());
             let n = free.len().min(BLOCK as usize);
             let at = free.len() - n;
             self.slots.extend(free.drain(at..));
-            at
-        };
+        }
         if self.slots.is_empty() {
             let first = heap.next.fetch_add(BLOCK, Relaxed);
             if first.checked_add(BLOCK).is_none_or(|end| end > heap.slots) {
                 heap.next.fetch_sub(BLOCK, Relaxed);
-                FREE_FEWEST.fetch_min(free_slots(heap, given_back), Relaxed);
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| {
                     tracing::warn!(
@@ -2479,7 +2374,6 @@ impl Mine {
             }
             self.slots.extend(first..first + BLOCK);
         }
-        FREE_FEWEST.fetch_min(free_slots(heap, given_back), Relaxed);
         self.slots.pop()
     }
 }
@@ -3216,9 +3110,9 @@ mod tests {
         drop(_ranged_guard);
 
         assert_eq!(retired.len(), 40);
-        assert!(to_reaper(retired.iter().map(Ended::weight).sum()));
+        assert!(retired.len() >= REAPED_FROM);
 
-        // Single batched `Order::retire_batch` produces all 40 in one `ready` Vec of >= REAPED_FROM_VIEWS views.
+        // Single batched `Order::retire_batch` produces all 40 in one `ready` Vec >= REAPED_FROM.
         let mut order = Order { serial: 5, live: BTreeSet::new(), ended: VecDeque::new() };
         // While a live list exists, the batch waits together.
         order.live.insert(5);
@@ -3226,11 +3120,11 @@ mod tests {
         assert!(ready_while_live.is_empty());
         assert_eq!(order.ended.len(), 40);
 
-        // When the live list ends, all 40 become ready as one batch of >= REAPED_FROM_VIEWS views.
+        // When the live list ends, all 40 become ready as one batch >= REAPED_FROM.
         order.live.remove(&5);
         let ready = order.ready();
         assert_eq!(ready.len(), 40);
-        assert!(to_reaper(ready.iter().map(Ended::weight).sum()));
+        assert!(ready.len() >= REAPED_FROM);
     }
 
     #[test]
@@ -3238,91 +3132,21 @@ mod tests {
         let _ = take_let_go();
         note_let_go_here(3, 400);
         note_let_go_here(40, 2_500);
-        let window = take_let_go();
-        assert_eq!(window.counts, [2, 43, 2_900, 2_500, 0, 0, 40, 0]);
-        assert_eq!(window.no_slot, 0);
-        assert_eq!(take_let_go().counts, [0; 8]);
-        let window = LetGoWindow {
-            counts: [2, 43, 2_900, 2_500, 1, 70, 40, 3],
-            no_slot: 5,
-            free: Some((1_024, 256)),
-            backlog: (1, 4),
-        };
-        // The line begins as it did before the fields after "(70 views)".
-        assert_eq!(
-            let_go_text(window),
-            "  ended views let go: 2 times where they ended (43 views, 2.9 ms, the longest 2.50 ms), 1 times by the \
-             reaper (70 views); heaviest kept here 40 views; reaper refused 3; no staging slot free 5 times; free \
-             staging slots 1024 (the fewest 256); reaper backlog 1 (the most 4)"
+        let counts = take_let_go();
+        assert_eq!(counts, [2, 43, 2_900, 2_500, 0, 0]);
+        assert_eq!(take_let_go(), [0; 6]);
+        let text = let_go_text([2, 43, 2_900, 2_500, 1, 70]);
+        assert!(
+            text.contains("2 times where they ended (43 views, 2.9 ms, the longest 2.50 ms), 1 times by the reaper (70 views)"),
+            "{text}"
         );
-        let text = let_go_text(LetGoWindow { free: None, ..window });
-        assert!(text.ends_with("; free staging slots none (no staged region); reaper backlog 1 (the most 4)"), "{text}");
         // A set weighs itself and each of its views; an empty batch is not counted.
         let set = Ended::Set(SetInner::default());
         assert_eq!(set.weight(), 1);
         // (not dropped: its drop counts given-back sets, which other tests read)
         std::mem::forget(set);
         let_go(Vec::new());
-        assert_eq!(take_let_go().counts, [0; 8]);
-    }
-
-    #[test]
-    fn a_set_of_many_views_goes_to_the_reaper_and_a_light_one_stays() {
-        fn set_of(views: u32) -> Ended {
-            let framed = (0..views)
-                .map(|slot| {
-                    Arc::new(Framed {
-                        view: View::Constant(0, 256),
-                        slot,
-                        index: slot,
-                        range: (0, 256),
-                        stamp: 0,
-                        resolved: None,
-                        #[cfg(feature = "diagnostics")]
-                        why: 0,
-                    })
-                })
-                .collect();
-            Ended::Set(SetInner { framed, ..SetInner::default() })
-        }
-        let weight = |batch: &[Ended]| batch.iter().map(Ended::weight).sum::<u64>();
-        // One set of 31 views: one entry, as heavy as 32 kept views.
-        let heavy = vec![set_of(31)];
-        assert_eq!(weight(&heavy), 32);
-        assert!(to_reaper(weight(&heavy)));
-        // A set of few views, alone or with a few kept views, stays.
-        let light = vec![set_of(3), Ended::Kept(fake_kept(1, None)), Ended::Kept(fake_kept(2, None))];
-        assert_eq!(weight(&light), 6);
-        assert!(!to_reaper(weight(&light)));
-        // Kept views alone go from 32 on, as they did by their count.
-        assert!(!to_reaper(31));
-        assert!(to_reaper(32));
-        // (not dropped: a set's drop counts given-back sets, which other tests read)
-        std::mem::forget(heavy);
-        std::mem::forget(light);
-    }
-
-    #[test]
-    fn the_reaper_backlog_goes_back_to_zero_handed_off_or_refused() {
-        // Refused: `reap_now` drops the batch where it was asked, as here.
-        static REFUSED: AtomicU64 = AtomicU64::new(0);
-        let (batch, now) = Reaped::new(Vec::new(), &REFUSED);
-        assert_eq!((now, REFUSED.load(Relaxed)), (1, 1));
-        let (second, now) = Reaped::new(Vec::new(), &REFUSED);
-        assert_eq!(now, 2);
-        drop(batch);
-        drop(second);
-        assert_eq!(REFUSED.load(Relaxed), 0);
-        // Handed off: the reaper drops it on its thread (refused, it is dropped already).
-        static HANDED: AtomicU64 = AtomicU64::new(0);
-        let (batch, now) = Reaped::new(Vec::new(), &HANDED);
-        assert_eq!(now, 1);
-        let handed = crate::host::reap_now(0, batch);
-        let began = std::time::Instant::now();
-        while HANDED.load(Relaxed) != 0 && began.elapsed() < std::time::Duration::from_secs(10) {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        assert_eq!(HANDED.load(Relaxed), 0, "handed off: {handed}");
+        assert_eq!(take_let_go(), [0; 6]);
     }
     #[test]
     #[ignore = "manual release benchmark"]
