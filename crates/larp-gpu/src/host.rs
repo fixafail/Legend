@@ -12286,15 +12286,21 @@ impl Host {
     /// frame-generation pacer thread cannot race DXGI fullscreen recovery or
     /// `IDXGISwapChain::Present` against concurrent `ExecuteCommandLists`/`Signal`
     /// on `queues[GRAPHICS]`.
-    pub(crate) fn present_swap_chain(&self, swap_chain: &IDXGISwapChain3) -> windows::core::HRESULT {
+    pub(crate) fn present_swap_chain(
+        &self,
+        swap_chain: &IDXGISwapChain3,
+        markers: Option<&mut crate::reflex::Present>,
+    ) -> windows::core::HRESULT {
         let do_present = || {
             #[cfg(windows)]
             let still_exclusive = leave_dxgi_fullscreen(swap_chain);
             #[cfg(not(windows))]
             let still_exclusive = false;
             let flags = present_flags_for(still_exclusive);
-            // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
-            unsafe { swap_chain.Present(0, flags) }
+            crate::reflex::Present::around(markers, || {
+                // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
+                unsafe { swap_chain.Present(0, flags) }
+            })
         };
         // Only serialize Present against `graphics_queue_lock` when an active
         // frame-generation pacer thread (`slfg` / `dlssfg`) can concurrently
@@ -19918,6 +19924,7 @@ impl Host {
         shown: &crate::resource::HostTexture,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
+        mut markers: Option<&mut crate::reflex::Present>,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
         let texture = &shown.texture;
@@ -20165,6 +20172,9 @@ impl Host {
                     0
                 }
             };
+            if let Some(markers) = markers.as_deref_mut() {
+                markers.submitted();
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {
@@ -20189,7 +20199,7 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height], sl_hudless);
                 }
-                presented(self.present_swap_chain(&p.swap_chain));
+                presented(self.present_swap_chain(&p.swap_chain, markers));
                 if streamline {
                     crate::slfg::after_present();
                 }

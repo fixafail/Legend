@@ -1375,9 +1375,10 @@ fn present_now(picture: &Picture) {
         let over: Vec<_> = picture.over.iter()
             .filter_map(|&r| crate::resource::host_copy(r as This))
             .collect();
-        let reflex = crate::reflex::present_begin();
-        let shown = host.present(&texture, &over, frame);
-        crate::reflex::present_end(reflex);
+        let mut reflex = crate::reflex::present_frame();
+        let markers = reflex.for_proxy(crate::slfg::live());
+        let shown = host.present(&texture, &over, frame, markers);
+        reflex.presented();
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, shown);
         #[cfg(not(feature = "diagnostics"))]
