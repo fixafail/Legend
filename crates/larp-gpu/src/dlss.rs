@@ -96,10 +96,14 @@ pub const DITTO: u32 = 3;
 /// Asked for: the default ([`ask_upscaler`]).
 const DEFAULT: u32 = u32::MAX;
 
+/// Match the title's two-thirds input when no upscaler mode was chosen.
+/// The initial request and a reset to default must agree.
+pub const DEFAULT_SCALE: f64 = 2.0 / 3.0;
+
 /// What is asked for: the upscaler, and the render size as a part of the
 /// output size (an `f32`'s bits).
 static ASKED_UPSCALER: AtomicU32 = AtomicU32::new(DEFAULT);
-static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
+static ASKED_SCALE: AtomicU32 = AtomicU32::new((DEFAULT_SCALE as f32).to_bits());
 
 /// What the title is answered with: the scale's bits, the upscaler above
 /// them ([`UPSCALER_SHIFT`]); nothing until the title first asks.

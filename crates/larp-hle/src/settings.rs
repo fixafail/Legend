@@ -419,7 +419,9 @@ fn ours(target: Target, value: Option<f64>) {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
-        Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
+        Target::UpscalerScale => {
+            larp_gpu::dlss::ask_scale(value.unwrap_or(larp_gpu::dlss::DEFAULT_SCALE))
+        }
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
@@ -1786,6 +1788,18 @@ mod tests {
         // SAFETY: as above.
         unsafe { std::env::remove_var(VAR) };
         got
+    }
+
+    #[test]
+    fn default_upscaler_scale_is_the_mode_shown_for_an_unconfigured_request() {
+        let def = SETTINGS.iter().find(|s| s.target == Target::UpscalerScale).unwrap();
+        assert_eq!(parse(def, "default"), Some(None));
+        let name = def.target.layer_default().unwrap();
+        assert_eq!(name, "quality");
+        let index = parse(def, name).unwrap().unwrap();
+        assert_eq!(def.choices[index].value, larp_gpu::dlss::DEFAULT_SCALE);
+        let explicit = parse(def, "performance").unwrap().unwrap();
+        assert_eq!(def.choices[explicit].value, 0.5);
     }
 
     #[test]

@@ -40,7 +40,7 @@ pub const UPSCALER_CHOICES: &[(&str, &str)] = &[
 ];
 
 pub const UPSCALER_MODE_CHOICES: &[(&str, &str)] = &[
-    ("default", "Default (Performance)"),
+    ("default", "Default (Quality)"),
     ("native", "Native (100% AA)"),
     ("ultra quality", "Ultra Quality (77%)"),
     ("quality", "Quality (67%)"),
@@ -1234,7 +1234,8 @@ fn guard_settings(
                 fixes.push(format!("Upscaler {} enabled for 1440p below 10 GiB VRAM", gfx.upscaler));
             }
             let mode = gfx.upscaler_mode.to_ascii_lowercase();
-            if !matches!(mode.as_str(), "default" | "performance" | "ultra performance") {
+            // An unspecified mode now requests Quality. Keep this opt-in at its tested ceiling.
+            if !matches!(mode.as_str(), "performance" | "ultra performance") {
                 gfx.upscaler_mode = "performance".to_owned();
                 fixes.push("Upscaler mode set to Performance for 1440p below 10 GiB VRAM".to_owned());
             }
@@ -2293,15 +2294,19 @@ mod tests {
         assert_eq!(gfx.frame_generation, "off");
         assert_eq!(cfg.console, ConsoleProfile::SeriesS, "Series S stays locked");
         assert_eq!(gfx.texture_detail, "1 level down");
-        // Ultra Performance and Auto (= Performance) are accepted as they are.
-        for mode in ["ultra performance", "default"] {
+        // Default is Quality, so only the two explicit low modes can pass through unchanged.
+        for (mode, expected) in [
+            ("ultra performance", "ultra performance"),
+            ("performance", "performance"),
+            ("default", "performance"),
+        ] {
             let mut gfx = GraphicsSettings {
                 resolution: "2560x1440".to_owned(),
                 upscaler_mode: mode.to_owned(),
                 ..GraphicsSettings::default()
             };
             let _ = sanitize_for_stability(&rtx4060, &mut unlocked.clone(), &mut gfx);
-            assert_eq!(gfx.upscaler_mode, mode);
+            assert_eq!(gfx.upscaler_mode, expected);
             assert_eq!(gfx.resolution, "2560x1440");
         }
         // Larger than 1440p is still clamped, even when opted in.
