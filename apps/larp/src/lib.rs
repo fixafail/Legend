@@ -5,6 +5,7 @@
 
 mod advisor;
 mod agility;
+mod camera_arc;
 mod census;
 mod copyback;
 mod header;

@@ -291,6 +291,8 @@ pub fn run(
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
+    // SAFETY: original hash for this image, before the title starts.
+    unsafe { crate::camera_arc::install(&hash, &image) }?;
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::hooks::q3_guard(&hash, image.base());
