@@ -135,7 +135,7 @@ pub(crate) struct Host {
     /// threads' own view heaps ([`TargetViews`]; the depth heap has one).
     rtv_size: u32,
     /// With `LARP_D3D12_DEBUG` on: the debug layer's messages.
-    messages: Option<ID3D12InfoQueue>,
+    messages: Option<crate::debug_messages::Messages>,
     presenter: Mutex<Option<Presenter>>,
     /// Per-host-queue stack of open PIX `BeginEvent` scopes tagged by
     /// originating title queue owner ID (`GRAPHICS` / `COMPUTE`).
@@ -2727,6 +2727,12 @@ fn vkd3d_reports_faults() -> Option<String> {
 /// behaves as before: nothing executes).
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
+pub(crate) fn finish_debug_messages() {
+    if let Some(reader) = HOST.get().and_then(Option::as_ref).and_then(|host| host.messages.as_ref()) {
+        reader.drain(true);
+    }
+}
+
 pub(crate) fn initialized<T>(cell: &OnceLock<Option<T>>) -> Option<&T> {
     cell.get().and_then(Option::as_ref)
 }
@@ -3149,7 +3155,7 @@ fn create() -> windows::core::Result<Host> {
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
         let messages = debug
-            .then(|| device.cast::<ID3D12InfoQueue>().ok())
+            .then(|| crate::debug_messages::Messages::new(&device))
             .flatten();
         // With Streamline's frame generation the direct queue is made through
         // its device proxy (the native queue behind it is ours to submit on).
@@ -13587,34 +13593,7 @@ impl Host {
     /// Moves the debug layer's messages into our log; returns the first
     /// error among them.
     pub(crate) fn log_messages(&self) -> Option<String> {
-        let Some(queue) = &self.messages else {
-            return None;
-        };
-        let mut first_error = None;
-        // SAFETY: each message is read into a buffer of the size the queue
-        // reports, then the queue is emptied.
-        unsafe {
-            for i in 0..queue.GetNumStoredMessages() {
-                let mut size = 0;
-                if queue.GetMessage(i, None, &mut size).is_err() || size == 0 {
-                    continue;
-                }
-                let mut buffer = vec![0u64; size.div_ceil(8)];
-                let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
-                if queue.GetMessage(i, Some(message), &mut size).is_ok() {
-                    let m = &*message;
-                    let text = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength);
-                    let text = String::from_utf8_lossy(text);
-                    let text = text.trim_end_matches('\0');
-                    tracing::warn!(id = m.ID.0, severity = m.Severity.0, "D3D12 debug layer: {text}");
-                    if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 && first_error.is_none() {
-                        first_error = Some(text.to_owned());
-                    }
-                }
-            }
-            queue.ClearStoredMessages();
-        }
-        first_error
+        self.messages.as_ref()?.drain(false)
     }
 
     /// This thread's own view heaps ([`TargetViews`]): the start of each,

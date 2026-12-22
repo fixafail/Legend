@@ -106,6 +106,7 @@ mod formatviews;
 mod halves;
 pub mod hdr;
 pub(crate) mod hudless;
+mod debug_messages;
 mod host;
 pub mod nvapi;
 mod indirect;
@@ -258,6 +259,12 @@ pub use host::{note_view_unheld, present_window};
 /// 3. Only after GPU idle is confirmed, invoke `Shutdown1` and `slShutdown` so NGX
 ///    internal GPU heaps are never freed underneath active command lists.
 pub fn shutdown_nvidia() {
+    shutdown_providers();
+    // Also take a final debug snapshot when neither provider was active.
+    host::finish_debug_messages();
+}
+
+fn shutdown_providers() {
     let ngx_was_on = dlss::begin_shutdown();
     let sl_was_on = slfg::begin_shutdown();
     if !ngx_was_on && !sl_was_on {
