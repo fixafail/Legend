@@ -16,6 +16,7 @@ struct Cursor {
     next: u64,
     lost: u64,
     errors: u64,
+    deferred: u64,
 }
 
 impl Cursor {
@@ -120,6 +121,7 @@ impl Messages {
                         through = end,
                         lost = c.lost,
                         errors = c.errors,
+                        deferred = c.deferred,
                         evicted = self.oldest(),
                         "D3D12 debug queue: final snapshot"
                     );
@@ -127,12 +129,26 @@ impl Messages {
                 return first;
             }
         }
-        tracing::error!(
-            ending,
-            through = c.next,
-            lost = c.lost,
-            "D3D12 debug queue: incomplete snapshot"
-        );
+        // While a full queue is rolling, the next poll can resume at
+        // exactly this cursor. A retry isn't a loss. Any missed range
+        // still goes through catch_up, including at the final drain.
+        if ending {
+            tracing::error!(
+                through = c.next,
+                lost = c.lost,
+                deferred = c.deferred,
+                "D3D12 debug queue: incomplete final snapshot"
+            );
+        } else {
+            c.deferred += 1;
+            if c.deferred.is_power_of_two() {
+                tracing::warn!(
+                    through = c.next,
+                    deferred = c.deferred,
+                    "D3D12 debug queue: snapshot pending, resuming at next poll"
+                );
+            }
+        }
         first
     }
 
