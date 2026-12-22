@@ -664,6 +664,28 @@ fn view_heap_size(
     }
 }
 
+// Legend[FAC] (FiXaFAiL): OPTIONS19, DirectX-Specs/d3d/VulkanOn12, sampler heap size.
+// Older tier-3 drivers report 2048 samplers and 1M views by default but can
+// accept more views. Only a driver-supplied limit rules out the wide probe.
+fn excludes_view_heap(caps: &D3D12_FEATURE_DATA_D3D12_OPTIONS19, count: u32) -> bool {
+    caps.MaxSamplerDescriptorHeapSize >= 4_000
+        && caps.MaxViewDescriptorHeapSize >= PORTABLE_VIEWS
+        && caps.MaxViewDescriptorHeapSize < count
+}
+
+fn view_heap_exceeds_limit(device: &ID3D12Device, count: u32) -> bool {
+    let mut caps = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+    // SAFETY: feature tag, initialized output and byte count describe OPTIONS19.
+    let known = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS19,
+            (&raw mut caps).cast(),
+            std::mem::size_of_val(&caps) as u32,
+        )
+    };
+    known.is_ok() && excludes_view_heap(&caps, count)
+}
+
 /// Picks, once, the null slot at the end of every host view heap and tells
 /// the translator now (`set_view_heap_limit`) instead of when the title's
 /// heap is made: a shader keeps the limit it was translated with, and the
@@ -682,6 +704,9 @@ pub(crate) fn probe_view_limit() {
     ONCE.call_once(|| {
         let Some(host) = host() else { return };
         let fits = |count: u32| {
+            if !crate::host::on_wine() && view_heap_exceeds_limit(&host.device, count) {
+                return false;
+            }
             // SAFETY: plain heap creation; the heap is released at once.
             let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
                 host.device
@@ -5138,6 +5163,25 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_driver_supplied_limit_can_rule_out_the_wide_view_heap() {
+        let excludes = |samplers, views| {
+            let caps = D3D12_FEATURE_DATA_D3D12_OPTIONS19 {
+                MaxSamplerDescriptorHeapSize: samplers,
+                MaxViewDescriptorHeapSize: views,
+                ..Default::default()
+            };
+            excludes_view_heap(&caps, UNCAPPED_VIEWS)
+        };
+        assert!(!excludes(2048, PORTABLE_VIEWS));
+        assert!(!excludes(3999, PORTABLE_VIEWS));
+        assert!(!excludes(4000, 0));
+        assert!(excludes(4000, PORTABLE_VIEWS));
+        assert!(excludes(4080, UNCAPPED_VIEWS - 1));
+        assert!(!excludes(4000, UNCAPPED_VIEWS));
+        assert!(!excludes(4000, UNCAPPED_VIEWS + 1));
+    }
 
     #[test]
     fn view_heap_size_observes_native_amd_default_override_and_package() {
