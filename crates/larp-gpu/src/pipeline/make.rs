@@ -1207,10 +1207,12 @@ fn pipeline_wait_budget() -> Option<Duration> {
     })
 }
 
+pub(super) static KNOWN_TITLE: AtomicBool = AtomicBool::new(false);
+
 /// Whether a draw or dispatch whose pipeline is being made waits for it,
 /// however long that takes: nothing is dropped for a pipeline that is
-/// being made. On for the supported title regardless of driver progress
-/// ([`feed_watchdog_at`]: this build of the title); otherwise the frame's
+/// being made. On for known titles regardless of heartbeat registration
+/// or driver progress. Other titles use the frame's
 /// budget ([`wait`]) and the waits past it ([`wait_lasting`]).
 ///
 /// Two cold runs dropped the first frames of work the title
@@ -1222,9 +1224,7 @@ fn pipeline_wait_budget() -> Option<Duration> {
 /// compile (a tenth of a second mostly; graphics ones are made on the
 /// waiting thread), so it is waited for too.
 fn waits_for_all() -> bool {
-    // Registration identifies supported builds. Do not cache an early
-    // negative lookup, or tie full waits to a heartbeat write this tick.
-    if HEARTBEAT.load(Ordering::Relaxed) == 0 {
+    if !KNOWN_TITLE.load(Ordering::Relaxed) {
         return false;
     }
     static SAID: std::sync::Once = std::sync::Once::new();
@@ -1553,6 +1553,21 @@ struct PipelineProgress {
 }
 
 impl PipelineProgress {
+    /// An idle tick ends the window, even if the title did not advance.
+    /// The first sample of the next busy period is only a baseline.
+    fn poll(window: &mut Option<Self>, activity: Option<(&AtomicU64, u64)>, now: Instant) -> bool {
+        let Some((heartbeat, made)) = activity else {
+            *window = None;
+            return false;
+        };
+        let state = window.get_or_insert_with(|| Self {
+            since: now,
+            heartbeat: heartbeat.load(Ordering::Relaxed),
+            made,
+        });
+        state.sample(now, heartbeat, made)
+    }
+
     fn sample(&mut self, now: Instant, heartbeat: &AtomicU64, made: u64) -> bool {
         let fresh = made > self.made;
         self.made = made;
@@ -1598,29 +1613,29 @@ fn feeder() {
                     WAITING.load(Ordering::Relaxed), IN_WAIT.load(Ordering::Relaxed),
                     AT_PHASES.load(Ordering::Relaxed), PHASES_DONE.load(Ordering::Relaxed),
                 );
-                if at != 0 && (busy || feeds_always()) {
+                let validation = feeds_always();
+                let mut activity = None;
+                if at != 0 && (busy || validation) {
                     // SAFETY: the aligned 8-byte heartbeat in this supported
                     // title's mapped data (larp_loader::watchdog_heartbeat).
                     let heartbeat = unsafe { &*(at as *const AtomicU64) };
-                    let now = Instant::now();
-                    let made = made_so_far();
-                    let state = progress.get_or_insert_with(|| PipelineProgress {
-                        since: now,
-                        heartbeat: heartbeat.load(Ordering::Relaxed),
-                        made,
-                    });
                     BUSY_POLLS.fetch_add(1, Ordering::Relaxed);
-                    if feeds_always() {
+                    if validation {
                         heartbeat.fetch_add(1, Ordering::Relaxed);
                         if FEEDS.fetch_add(1, Ordering::Relaxed) == 0 {
                             tracing::info!("title's watchdog: fed for the whole run (GPU-based validation is on)");
                         }
-                    } else if state.sample(now, heartbeat, made) {
-                        let feeds = FEEDS.fetch_add(1, Ordering::Relaxed) + 1;
-                        tracing::info!(made, feeds, "title's watchdog: extended on fresh pipeline progress");
+                    } else {
+                        activity = Some((heartbeat, made_so_far()));
                     }
-                } else {
-                    progress = None;
+                }
+                if PipelineProgress::poll(&mut progress, activity, Instant::now()) {
+                    let feeds = FEEDS.fetch_add(1, Ordering::Relaxed) + 1;
+                    tracing::info!(
+                        made = activity.map(|(_, made)| made),
+                        feeds,
+                        "title's watchdog: extended on fresh pipeline progress"
+                    );
                 }
                 end_episode();
                 tell_episode();
@@ -3839,6 +3854,57 @@ mod tests {
         assert!(needs_watchdog_check(0, 1, false, true));
         assert!(needs_watchdog_check(0, 0, true, true));
         assert!(!needs_watchdog_check(0, 0, false, false));
+    }
+
+    #[test]
+    fn idle_discards_the_watchdog_window_before_new_work() {
+        let start = Instant::now();
+        let heartbeat = AtomicU64::new(17);
+        let mut window = None;
+        let mut tick = |s, work: Option<u64>| {
+            PipelineProgress::poll(&mut window, work.map(|n| (&heartbeat, n)), start + Duration::from_secs(s))
+        };
+        assert!(!tick(0, Some(1)));
+        assert!(!tick(1, None));
+        assert!(!tick(80, Some(12)));
+        assert!(!tick(94, Some(13)));
+        assert_eq!(heartbeat.load(Ordering::Relaxed), 17);
+        assert!(tick(95, Some(14)));
+        assert_eq!(heartbeat.load(Ordering::Relaxed), 18);
+    }
+
+    #[test]
+    fn a_blocked_worker_cannot_extend_the_watchdog_without_a_finished_pipeline() {
+        use std::sync::mpsc::sync_channel;
+        let (ready, started) = sync_channel(0);
+        let (release, blocked) = sync_channel(0);
+        let made = AtomicU64::new(0);
+        let heartbeat = AtomicU64::new(17);
+        let mut window = None;
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            let count = &made;
+            let worker = scope.spawn(move || {
+                ready.send(()).unwrap();
+                blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+                count.fetch_add(1, Ordering::Relaxed);
+            });
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+            let busy = needs_watchdog_check(1, 1, false, true);
+            let mut tick = |i| {
+                let activity = busy.then(|| (&heartbeat, made.load(Ordering::Relaxed)));
+                PipelineProgress::poll(&mut window, activity, start + Duration::from_millis(i))
+            };
+            for i in 0..=480 {
+                assert!(!tick(i * 500));
+            }
+            assert_eq!(heartbeat.load(Ordering::Relaxed), 17);
+            release.send(()).unwrap();
+            worker.join().unwrap();
+            assert!(tick(240_500));
+            assert!(!tick(270_500));
+            assert_eq!(heartbeat.load(Ordering::Relaxed), 18);
+        });
     }
 
     #[test]

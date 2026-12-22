@@ -1169,8 +1169,13 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     blobs::use_pipeline_cache(dir);
 }
 
-/// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`):
-/// while the title's threads wait for pipelines it is fed ([`make`]).
+/// A known title must wait for its pipelines even with no heartbeat address.
+/// Set from the full build identity before any title work starts.
+pub fn set_known_title(known: bool) {
+    make::KNOWN_TITLE.store(known, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Register the supported title's heartbeat for the pipeline progress check.
 pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
 }

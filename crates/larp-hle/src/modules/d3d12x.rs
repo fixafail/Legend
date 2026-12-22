@@ -57,8 +57,7 @@ pub fn set_default_present_cap(width: u32, height: u32) {
     larp_gpu::set_default_present_cap(width, height);
 }
 
-/// The title's watchdog heartbeat is at `at`: it is fed while the title's
-/// threads wait for pipelines.
+/// Register a supported title's heartbeat separately from pipeline wait policy.
 pub fn feed_watchdog_at(at: usize) {
     larp_gpu::pipeline::feed_watchdog_at(at);
 }

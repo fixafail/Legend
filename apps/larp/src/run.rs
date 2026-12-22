@@ -24,6 +24,7 @@ pub fn run(
     let original_hash = prepared.original_hash.clone();
     let hash = prepared.original_hash.to_hex();
     let build = larp_game::identify(&hash);
+    larp_gpu::pipeline::set_known_title(build.is_some());
     larp_gpu::set_plain_sampler_heap(build.is_some_and(|b| b.plain_sampler_heap));
     match build {
         Some(build) => println!("build          {} ({hash})", build.label),
@@ -58,9 +59,11 @@ pub fn run(
     larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     // Keep an owner in this scope until the watchdog guard has joined its worker.
     let image = Arc::new(larp_loader::load(&prepared, &images)?);
-    // The title's watchdog is fed while a draw or dispatch waits for its
-    // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
-    if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &original_hash) {
+    // A verified watchdog address allows limited extensions on fresh PSOs.
+    // Whether the title waits for all pipelines was decided independently.
+    if build.is_some()
+        && let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &original_hash)
+    {
         larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
     }
 
