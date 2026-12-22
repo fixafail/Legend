@@ -260,7 +260,11 @@ pub use host::{note_view_unheld, present_window};
 ///    internal GPU heaps are never freed underneath active command lists.
 pub fn shutdown_nvidia() {
     shutdown_providers();
-    // Also take a final debug snapshot when neither provider was active.
+}
+
+/// Take the device queue's last snapshot at the exit site. The host can
+/// still record work between shutting down NGX and terminating the process.
+pub fn finish_debug_messages() {
     host::finish_debug_messages();
 }
 

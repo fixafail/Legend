@@ -683,6 +683,7 @@ fn end() {
             SAVE_DEADLINE.as_secs()
         );
     }
+    larp_gpu::finish_debug_messages();
     terminate(EXIT_CODE.load(Ordering::Relaxed));
 }
 

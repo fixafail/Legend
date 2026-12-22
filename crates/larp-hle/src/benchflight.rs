@@ -1355,6 +1355,7 @@ fn exit_with_status(code: i32) -> ! {
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     std::thread::sleep(Duration::from_millis(120));
+    larp_gpu::finish_debug_messages();
     std::process::exit(code);
 }
 
