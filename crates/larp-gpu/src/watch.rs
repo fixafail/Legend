@@ -88,6 +88,12 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         .filter(|r| r.0 < r.1)
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
+    // No view to classify. A writer can hold GUARDS across an unrelated
+    // update. Do not serialize an empty lookahead with it. The caller still
+    // maintains the submission journal and processes every uncovered range.
+    if pieces.is_empty() {
+        return;
+    }
     // Known views would fail the asking of every run they are in: left to
     // `writes`, which guards them.
     {
@@ -2514,6 +2520,23 @@ mod tests {
             guarded_at: BTreeMap::new(),
             hot: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn empty_lookahead_does_not_wait_for_unrelated_view_writes() {
+        // Keep the lock held until we know whether the reader completed.
+        // On regression, release before joining so the test cannot deadlock.
+        let hold = guards();
+        let (done, result) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            ask_ahead(&[]);
+            ask_ahead(&[(PAGE, PAGE), (PAGE + 1, PAGE)]);
+            done.send(()).unwrap();
+        });
+        let completed = result.recv_timeout(std::time::Duration::from_secs(2));
+        drop(hold);
+        reader.join().unwrap();
+        completed.expect("no ranges to classify under GUARDS");
     }
 
     #[test]
