@@ -6354,6 +6354,23 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
     s
 }
 
+#[cfg(test)]
+pub(crate) fn test_rt_order(list: &HostList) -> bool {
+    if d3d12_debug_on() {
+        let messages = host().unwrap().messages.as_ref().expect("D3D12 debug layer unavailable");
+        assert_eq!(messages.drain(false), None);
+    }
+    let recorded = Touch::of(&[list], None, &PreludeNotes::default(), 0);
+    let read = Touch { rt_read: true, ..Touch::default() };
+    let write = Touch { rt_write: true, ..Touch::default() };
+    for other in [read, write] {
+        assert_eq!(meet(&recorded, &other).order, recorded.rt_write);
+        assert_eq!(meet(&other, &recorded).order, recorded.rt_write);
+    }
+    assert!(!meet(&recorded, &Touch::default()).order);
+    recorded.rt_write
+}
+
 /// The textures of submission `t` that the layer takes to a copy layout
 /// and back for a copy back and that its lists do not write, which a
 /// flight of the other host queue may read through a view picked from a

@@ -3375,7 +3375,7 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
-        let passes = record_jobs(ready, l, jobs, rehydrate);
+        let passes = record_jobs(ready, l, jobs, rehydrate, layer_scratch);
         if passes {
             // Our passes set the compute root signature and pipeline.
             state.host_compute_lost();
@@ -3462,8 +3462,18 @@ mod indexed_table_tests {
     }
 }
 
-/// [`record`] on the host list `l`; whether a pass of ours ran.
-fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
+fn layer_scratch(len: u64) -> Option<ID3D12Resource> {
+    buffer(len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")
+}
+
+/// Record jobs on the host list. The allocator lets the test exercise rollback without exhausting VRAM.
+fn record_jobs(
+    ready: &Ready,
+    l: &HostList,
+    mut jobs: Vec<Job>,
+    rehydrate: bool,
+    make_scratch: impl FnOnce(u64) -> Option<ID3D12Resource>,
+) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.cmd().cast::<ID3D12GraphicsCommandList4>() else { return false };
     place_transforms(l, &mut jobs);
@@ -3608,6 +3618,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l.cmd().SetComputeRootUnorderedAccessView(6, array_gpu);
             l.cmd().ResourceBarrier(&[instance_barrier(first, || uav_barrier_for(&ready.copies._pool))]);
             l.cmd().Dispatch(job.count.div_ceil(64), 1, 1);
+        }
+        // Legend[FAC] (FiXaFAiL): this dispatch already writes the shared pool, even
+        // if placement or scratch allocation rejects every subsequent AS build.
+        if first {
+            l.note_rt_write();
         }
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
@@ -3908,7 +3923,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let scratch = if scratch_len == 0 {
         None
     } else {
-        let made = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch");
+        let made = make_scratch(scratch_len);
         if made.is_none() {
             // The builds that need it are not recorded, nor any later build of the call on a
             // structure one of them builds ([`unbuilt`]). Their entries in the map go back to
@@ -4062,6 +4077,73 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     drop(jobs);
     passes
+}
+
+// Exercise actual recording and both rejection paths on an isolated DXR device. Never submit the
+// synthetic lists: their addresses are valid but the source buffer contains no title data.
+#[test]
+#[ignore = "requires an isolated D3D12 process with DXR 1.1"]
+fn instance_write_survives_rejected_builds() {
+    let host = host().unwrap();
+    let ready = make_ready().unwrap();
+    let source = buffer(256, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "test instances").unwrap();
+    // SAFETY: the source remains live until all lists have been dropped.
+    let gpu = unsafe { source.GetGPUVirtualAddress() };
+    let mut results = Vec::new();
+    let cases = [
+        (1, true, false),  // no descriptors survive placement
+        (1, false, true),  // roll back after a scratch allocation failure
+        (1, false, false), // instance dispatch and AS build
+        (0, false, false), // AS build alone
+        (0, true, false),  // neither writes
+    ];
+    for (count, short, refuse) in cases {
+        let list = host.new_list_for(true).unwrap();
+        let mut job = Job {
+            dest: 0,
+            top: true,
+            flags: 0,
+            count,
+            geometries: vec![],
+            decodes: vec![],
+            positions: vec![],
+            transforms: vec![],
+            instances: (count != 0).then_some((gpu, 0)),
+            array: None,
+            info: Default::default(),
+            block: None,
+            placed_cap: short.then_some(0),
+            span: None,
+            scratch: None,
+            posts: vec![],
+            #[cfg(feature = "diagnostics")]
+            described: vec![],
+            #[cfg(feature = "diagnostics")]
+            sources: vec![],
+        };
+        size_job(&ready, &mut job);
+        let size = job.info.ResultDataMaxSizeInBytes;
+        assert!(size > 0);
+        let dest = buffer(size, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, "test AS").unwrap();
+        // SAFETY: the build owns the destination.
+        let address = unsafe { dest.GetGPUVirtualAddress() };
+        job.dest = address;
+        job.block = Some((dest, address));
+        let before = (
+            POS[X_ARRAYS].load(Ordering::Relaxed),
+            C[C_LARGER].load(Ordering::Relaxed),
+            C[C_SCRATCH_LOST].load(Ordering::Relaxed),
+        );
+        record_jobs(&ready, &list, vec![job], false, |len| if refuse { None } else { layer_scratch(len) });
+        list.close();
+        assert_eq!(POS[X_ARRAYS].load(Ordering::Relaxed) - before.0, u64::from(count));
+        assert_eq!(C[C_LARGER].load(Ordering::Relaxed) - before.1, u64::from(short));
+        assert_eq!(C[C_SCRATCH_LOST].load(Ordering::Relaxed) - before.2, u64::from(refuse));
+        assert_eq!(map_read().as_ref().is_some_and(|m| m.contains_key(&address)), !short && !refuse);
+        results.push(crate::host::test_rt_order(&list));
+    }
+    eprintln!("Cross-queue RT ordering for the five recorded lists: {results:?}");
+    assert_eq!(results, [true, true, true, true, false]);
 }
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
