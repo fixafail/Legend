@@ -31,7 +31,7 @@
 //! mapped for its life and zeros until its first copy; its rows whole (a
 //! reader of the last row at the row pitch stays inside it). It is filled
 //! behind each submission whose lists moved the texture into a write state,
-//! and once behind the next submission for a texture whose host copy
+//! and once behind the next eligible submission for a texture whose host copy
 //! existed before its buffer was asked for (`super::behind` records the
 //! copies in its list behind the runs). Nothing is done when the copy has
 //! run: no landing, no tiling, no write of title memory. A read never
@@ -219,7 +219,7 @@ struct Kepts {
     by_data: HashMap<usize, Arc<Kept>>,
     /// Asked for with a host copy already made (a write sent before the
     /// ask), or owed a copy that no list could take: copied once behind
-    /// the next submission.
+    /// the next eligible submission (see [`take_first`]).
     first: Vec<(Arc<Kept>, Arc<HostTexture>)>,
     /// The blocks of live items, by address.
     items: HashMap<usize, ItemBlock>,
@@ -481,6 +481,29 @@ pub(crate) fn forget(resource: usize) {
     release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
 }
 
+// Legend[FAC] (FiXaFAiL): an unrelated compute submission cannot order an
+// initial CPU read against a render target's next graphics write. Its list
+// cannot transition a RENDER_TARGET layout either. Keep that request with
+// the texture until a direct list, or fold it into an actual writer's copy.
+// No change to copies behind writers, UAV targets or water readbacks.
+fn take_first<T>(
+    pending: &mut Vec<T>,
+    compute: bool,
+    mut info: impl FnMut(&T) -> (Case, u32, bool),
+) -> Vec<T> {
+    if !compute {
+        return std::mem::take(pending);
+    }
+    const TARGET: u32 = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 as u32;
+    const UAV: u32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32;
+    pending
+        .extract_if(.., |item| {
+            let (case, flags, written) = info(item);
+            written || case != Case::ReadMap || flags & (TARGET | UAV) != TARGET
+        })
+        .collect()
+}
+
 /// The buffers to copy behind a submission of `runs`: of each texture the
 /// runs' lists moved into a write state, and each asked for since the last
 /// submission with a host copy already made.
@@ -514,7 +537,10 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
         !kepts.first.is_empty()
     };
     if any_first {
-        let mut first = std::mem::take(&mut kept_mut().first);
+        let compute = runs.last().is_some_and(|run| run.is_compute());
+        let mut first = take_first(&mut kept_mut().first, compute, |(f, copy)| {
+            (f.case, copy.flags(), work.iter().any(|(w, _)| Arc::ptr_eq(w, f)))
+        });
         first.retain(|(f, _)| !work.iter().any(|(w, _)| Arc::ptr_eq(w, f)));
         add(FIRST_COPIES, first.len() as u64);
         work.extend(first);
@@ -912,6 +938,34 @@ pub(super) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unrelated_compute_keeps_first_read_of_render_target_for_direct() {
+        let target = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 as u32;
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32;
+        let read = (Case::ReadMap, target, false);
+        let mut pending = vec![read];
+        assert!(take_first(&mut pending, true, |x| *x).is_empty());
+        assert!(take_first(&mut pending, true, |x| *x).is_empty());
+        assert_eq!(take_first(&mut pending, false, |x| *x), [read]);
+        assert!(pending.is_empty());
+        let mut others = vec![
+            (Case::ReadMap, target, true),
+            (Case::ReadMap, target | uav, false),
+            (Case::ReadMap, uav, false),
+            (Case::ReadMap, 0, false),
+            (Case::RegionMap, target, false),
+            (Case::QueryTarget, target, false),
+            (Case::WaterTarget, target, false),
+            (Case::Item, target, false),
+        ];
+        let expected = others.clone();
+        others.insert(1, read);
+        assert_eq!(take_first(&mut others, true, |x| *x), expected);
+        assert_eq!(others, [read]);
+        assert_eq!(take_first(&mut others, true, |x| (x.0, x.1, true)), [read]);
+        assert!(others.is_empty());
+    }
 
     fn tex_desc(dimension: D3D12_RESOURCE_DIMENSION, mips: u16, depth_or_array: u16) -> D3D12_RESOURCE_DESC {
         D3D12_RESOURCE_DESC {
