@@ -610,15 +610,15 @@ pub(crate) fn relaunch(args: &[std::ffi::OsString], without: &[&str]) -> std::io
 const PREVIOUS_DEADLINE: Duration = Duration::from_secs(30);
 
 /// In a relaunched `larp`: waits for the process it replaces to be gone, so
-/// the two never share the title's files. An error if that is not certain:
-/// this run must not go on then. A run that replaces none does not wait.
+/// the two never share the title's files. Stop on an uncertain wait or an
+/// explicitly incomplete shutdown. A run that replaces none does not wait.
 pub fn wait_for_previous() -> Result<(), String> {
     let Some(handle) = std::env::var_os(RELAUNCHED_FROM) else { return Ok(()) };
     // SAFETY: removing our own variable before any other thread reads it.
     unsafe { std::env::remove_var(RELAUNCHED_FROM) };
     previous_handle(&handle)
         .and_then(|handle| wait_for_end(handle, PREVIOUS_DEADLINE))
-        .map_err(|e| format!("Not started again: {e}. Two runs at once would share the saves; please start the game again."))
+        .map_err(|e| format!("Restart stopped. {e}. Please check the last saved game before continuing."))
 }
 
 /// The process handle in [`RELAUNCHED_FROM`]'s value.
@@ -630,21 +630,32 @@ fn previous_handle(value: &std::ffi::OsStr) -> Result<usize, String> {
 /// Waits for the process `handle` to end, `limit` at most, and closes the handle.
 fn wait_for_end(handle: usize, limit: Duration) -> Result<(), String> {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
-    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     let handle = handle as HANDLE;
     // SAFETY: a process handle this process inherited; one that is none fails the wait.
-    match unsafe { WaitForSingleObject(handle, limit.as_millis() as u32) } {
-        waited @ (WAIT_OBJECT_0 | WAIT_TIMEOUT) => {
-            // SAFETY: a handle of ours, as the wait says, used here only.
-            unsafe { CloseHandle(handle) };
-            if waited == WAIT_OBJECT_0 {
-                Ok(())
+    let result = match unsafe { WaitForSingleObject(handle, limit.as_millis() as u32) } {
+        WAIT_OBJECT_0 => {
+            // Legend[FAC] (FiXaFAiL): a signalled process can have timed out
+            // with a pending save. Check before the new run opens the old slot.
+            let mut code = 0;
+            // SAFETY: relaunch duplicated this process handle with query access.
+            // The wait completed, the handle is still open and code is writable.
+            if unsafe { GetExitCodeProcess(handle, &mut code) } == 0 {
+                Err(format!("Could not verify the previous exit ({})", std::io::Error::last_os_error()))
             } else {
-                Err(format!("the game before this one is still running after {} s", limit.as_secs()))
+                match code {
+                    EXIT_SAVE_LOST => Err(format!("The previous save did not finish in time (exit {code})")),
+                    EXIT_CUT_OFF => Err(format!("The previous game did not shut down cleanly (exit {code})")),
+                    _ => Ok(()),
+                }
             }
         }
-        _ => Err(format!("waiting for the game before this one failed ({})", std::io::Error::last_os_error())),
-    }
+        WAIT_TIMEOUT => Err(format!("The previous game is still running after {} s", limit.as_secs())),
+        _ => return Err(format!("Waiting for the previous game failed ({})", std::io::Error::last_os_error())),
+    };
+    // SAFETY: our inherited process handle, validated by the wait and used here only.
+    unsafe { CloseHandle(handle) };
+    result
 }
 
 /// The process' exit code at [`end`].
@@ -905,6 +916,25 @@ mod ending_tests {
             all.into_iter().map(|t| t.join().unwrap()).filter(|r| *r == Ok(true)).count()
         });
         assert_eq!((runs.into_inner(), ends), (1, 1));
+    }
+
+    #[test]
+    fn a_restart_stops_on_an_incomplete_shutdown_or_save() {
+        use std::os::windows::io::IntoRawHandle;
+        for (code, reason) in [(0, None), (EXIT_CUT_OFF, Some("shut down")), (EXIT_SAVE_LOST, Some("save"))] {
+            let child = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "exit", "/b", &code.to_string()])
+                .spawn()
+                .unwrap();
+            let result = wait_for_end(child.into_raw_handle() as usize, NEVER);
+            match reason {
+                None => assert_eq!(result, Ok(())),
+                Some(why) => {
+                    let error = result.unwrap_err();
+                    assert!(error.contains(why) && error.contains(&code.to_string()), "{error}");
+                }
+            }
+        }
     }
 
     /// Only an end that was seen lets the new run go on.
