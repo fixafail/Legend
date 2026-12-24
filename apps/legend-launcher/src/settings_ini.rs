@@ -1136,6 +1136,31 @@ pub fn guard_player_settings(
     guard_settings(hw, cfg, gfx, player_scale_and_detail(hw, cfg, gfx))
 }
 
+// Legend[FAC] (FiXaFAiL): one deliberate choice owns both the profile and
+// streaming policy. Only a user action sets defaults, never a later save.
+pub fn select_small_card_profile(
+    original: bool, hw: &HardwareProbe, cfg: &mut LauncherConfig, gfx: &mut GraphicsSettings,
+) {
+    if !hw.is_low_vram_gpu() || hw.gpu_warning.is_some() {
+        return;
+    }
+    cfg.original_on_small_card = original;
+    cfg.unlock_1440p_low_vram = false;
+    cfg.preset_waits_for_dlss = false;
+    cfg.active_preset = None;
+    if original {
+        cfg.console = ConsoleProfile::SeriesX;
+        cfg.max_texture_dim = MaxTextureDim::Off;
+        gfx.upscaler_mode = "quality".to_owned();
+        gfx.texture_detail = "full".to_owned();
+        if cfg.engine_lowest {
+            gfx.engine_lowest = EngineLowest::Clear;
+            cfg.engine_lowest = false;
+        }
+    } else {
+        apply_preset(HardwarePreset::AutoRecommended, hw, cfg, gfx);
+    }
+}
 fn guard_settings(
     hw: &HardwareProbe,
     cfg: &mut LauncherConfig,
@@ -1176,12 +1201,16 @@ fn guard_settings(
         fixes.push(format!("custom resolution replaced with safe {}", gfx.resolution));
     }
 
-    // 4. Low-VRAM GPUs (<= 8 GB): protect against VRAM exhaustion / device-lost.
+    // On small adapters the player can select the original profile instead.
+    let protected = hw.is_low_vram_gpu() && !cfg.original_on_small_card;
     if hw.is_low_vram_gpu() {
-        if cfg.console != ConsoleProfile::SeriesS {
-            cfg.console = ConsoleProfile::SeriesS;
-            fixes.push("Console profile locked to Series S below 10 GiB VRAM".to_owned());
+        let profile = if protected { ConsoleProfile::SeriesS } else { ConsoleProfile::SeriesX };
+        if cfg.console != profile {
+            cfg.console = profile;
+            fixes.push(format!("Small card profile restored to {}", profile.label()));
         }
+    }
+    if protected {
         if resolution_pixels(&gfx.resolution)
             .is_some_and(|px| px > low_vram_max_pixels(cfg.unlock_1440p_low_vram && low_vram_1440p_class(hw)))
         {
@@ -1223,7 +1252,7 @@ fn guard_settings(
 
     // 5b. Experimental 1440p below 10 GiB VRAM: only while DLSS / FSR renders at
     //     Performance or below, and without frame generation's extra buffers.
-    if hw.is_low_vram_gpu() && resolution_pixels(&gfx.resolution).is_some_and(|px| px > 1920 * 1080) {
+    if protected && resolution_pixels(&gfx.resolution).is_some_and(|px| px > 1920 * 1080) {
         if !low_vram_1440p_possible(hw) {
             gfx.resolution = "1920x1080".to_owned();
             fixes.push("1440p below 10 GiB VRAM needs DLSS or FSR: resolution kept at 1920x1080".to_owned());
@@ -1281,7 +1310,7 @@ fn guard_settings(
     }
 
     // 8. RT local shadow tiers above Low/Default add significant BVH/atlas pressure on <= 8 GB GPUs.
-    if hw.is_low_vram_gpu()
+    if protected
         && !gfx.rt_local_shadows.eq_ignore_ascii_case("default")
         && !gfx.rt_local_shadows.eq_ignore_ascii_case("low")
     {
@@ -1296,7 +1325,9 @@ fn guard_settings(
 /// as a custom profile instead of applying an incompatible preset on migration.
 fn incompatible_preset(hw: &HardwareProbe, cfg: &LauncherConfig) -> bool {
     hw.gpu_warning.is_none() && hw.vram_bytes != 0
-        && cfg.active_preset.is_some_and(|p| !p.available(hw) || p.console(hw) != cfg.console)
+        && cfg.active_preset.is_some_and(|p| {
+            (hw.is_low_vram_gpu() && cfg.original_on_small_card) || !p.available(hw) || p.console(hw) != cfg.console
+        })
 }
 
 /// Picks the initial first-run preset for a fresh installation on `hw`:
@@ -1440,7 +1471,7 @@ pub fn apply_preset(
     cfg: &mut LauncherConfig,
     gfx: &mut GraphicsSettings,
 ) {
-    if !preset.available(hw) {
+    if !preset.available(hw) || (hw.is_low_vram_gpu() && cfg.original_on_small_card) {
         return;
     }
     let preferred_upscaler = match hw.gpu_vendor {
@@ -1891,7 +1922,43 @@ mod tests {
         let ini2 = SettingsIniFile::parse(&SettingsIniFile::decode_bytes(bom.as_bytes()));
         assert_eq!(ini2.get("reflex").as_deref(), Some("boost"));
     }
-
+    #[test]
+    fn small_card_original_survives_presets_import_and_reopen() {
+        for gb in [6, 8, 9] {
+            let hw = HardwareProbe {
+                gpu_vendor: GpuVendor::Nvidia, vram_bytes: gb << 30,
+                dlss_present: true, ..HardwareProbe::default()
+            };
+            let (mut cfg, mut gfx) = (LauncherConfig::default(), GraphicsSettings::default());
+            apply_preset(default_preset_for_hardware(&hw), &hw, &mut cfg, &mut gfx);
+            assert_eq!(cfg.console, ConsoleProfile::SeriesS);
+            assert!(!cfg.original_on_small_card);
+            select_small_card_profile(true, &hw, &mut cfg, &mut gfx);
+            assert_eq!(cfg.console, ConsoleProfile::SeriesX);
+            assert_eq!(cfg.max_texture_dim, MaxTextureDim::Off);
+            assert_eq!(gfx.upscaler_mode, "quality");
+            assert_eq!(gfx.texture_detail, "full");
+            let mut cfg: LauncherConfig = serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+            for res in ["2560x1440", "3840x2160"] {
+                gfx.resolution = res.to_owned();
+                gfx.upscaler_mode = "native".to_owned();
+                for preset in HardwarePreset::ALL {
+                    apply_preset(preset, &hw, &mut cfg, &mut gfx);
+                }
+                sanitize_for_stability(&hw, &mut cfg, &mut gfx);
+                guard_player_settings(&hw, &mut cfg, &mut gfx);
+                assert!(cfg.original_on_small_card);
+                assert_eq!(cfg.console, ConsoleProfile::SeriesX);
+                assert_eq!(gfx.resolution, res);
+                assert_eq!(gfx.upscaler_mode, "native");
+                assert_eq!(gfx.texture_detail, "full");
+            }
+            select_small_card_profile(false, &hw, &mut cfg, &mut gfx);
+            assert_eq!(cfg.console, ConsoleProfile::SeriesS);
+            assert!(!cfg.original_on_small_card);
+            assert_eq!(gfx.texture_detail, "1 level down");
+        }
+    }
     #[test]
     fn safe_choice_filters_hide_unsupported_and_unsafe_options() {
         let hw_8gb_amd = HardwareProbe {

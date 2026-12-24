@@ -33,6 +33,16 @@ pub enum UiLang {
 impl UiLang {
     pub const ALL: [Self; 6] = [Self::En, Self::De, Self::Es, Self::Fr, Self::Pt, Self::Pl];
 
+    pub const fn original_small_card(self) -> (&'static str, &'static str) {
+        match self {
+            Self::En => ("Series X - Original", "Full texture detail, original streaming budget, no automatic mip cuts. Up to 4K. May stutter or run out of memory. Select Series S for safe presets."),
+            Self::De => ("Series X - Original", "Volle Texturdetails, originales Streaming-Budget, kein automatischer Mip-Abzug. Bis 4K. Ruckler oder Speichermangel möglich. Sichere Presets mit Series S."),
+            Self::Es => ("Series X - Original", "Texturas completas, memoria de carga original y sin reducción automática de mipmaps. Hasta 4K. Puede haber tirones o faltar memoria. Perfiles seguros en Series S."),
+            Self::Fr => ("Series X - Original", "Textures complètes, budget de streaming d’origine, sans réduction automatique des mipmaps. Jusqu’à 4K. Risque de saccades ou de mémoire insuffisante. Profils sûrs avec Series S."),
+            Self::Pt => ("Series X - Original", "Texturas completas, memória de streaming original, sem redução automática de mipmaps. Até 4K. Pode haver travamentos ou falta de memória. Perfis seguros na Series S."),
+            Self::Pl => ("Series X - Oryginał", "Pełne tekstury, oryginalny budżet strumieniowania, bez automatycznej redukcji mipmap. Do 4K. Ryzyko zacięć lub braku pamięci. Bezpieczne profile w Series S."),
+        }
+    }
     /// Short uppercase code shown in the compact sidebar switcher.
     pub const fn code(self) -> &'static str {
         match self {
@@ -243,12 +253,12 @@ pub const fn strings(lang: UiLang) -> &'static Strings {
 /// Explanation in the space of the unavailable Pro preset.
 pub const fn series_limit(lang: UiLang, series_s_only: bool) -> &'static str {
     match (lang, series_s_only) {
-        (UiLang::En, true) => "Series X and X Pro unavailable below 10 GiB of VRAM.",
-        (UiLang::De, true) => "Unter 10 GiB VRAM sind Series X und X Pro gesperrt.",
-        (UiLang::Fr, true) => "Sous 10 Gio de VRAM, Series X et X Pro sont indisponibles.",
-        (UiLang::Es, true) => "Con menos de 10 GiB de VRAM, Series X y X Pro no están disponibles.",
-        (UiLang::Pt, true) => "Com menos de 10 GiB de VRAM, Series X e X Pro ficam indisponíveis.",
-        (UiLang::Pl, true) => "Poniżej 10 GiB VRAM profile Series X i X Pro są niedostępne.",
+        (UiLang::En, true) => "Series X Original is available in Graphics. X Pro is unavailable.",
+        (UiLang::De, true) => "Series X Original ist unter Grafik verfügbar. X Pro ist gesperrt.",
+        (UiLang::Fr, true) => "Series X Original est dans Graphismes. X Pro est indisponible.",
+        (UiLang::Es, true) => "Series X Original está en Gráficos. X Pro no está disponible.",
+        (UiLang::Pt, true) => "Series X Original está em Gráficos. X Pro não está disponível.",
+        (UiLang::Pl, true) => "Series X Oryginał jest w Grafice. X Pro jest niedostępny.",
         (UiLang::En, false) => "X Pro requires a 16 GB class graphics card.",
         (UiLang::De, false) => "X Pro erfordert eine Grafikkarte der 16-GB-Klasse.",
         (UiLang::Fr, false) => "X Pro nécessite une carte graphique de classe 16 Go.",

@@ -1987,6 +1987,10 @@ impl LegendApp {
             ui.add_space(6.0);
 
             ui.spacing_mut().item_spacing.y = 4.0;
+            if self.hw.is_low_vram_gpu() && self.cfg.original_on_small_card {
+                ui.label(self.lang.original_small_card().1);
+                return;
+            }
             for preset in HardwarePreset::ALL {
                 if !preset.available(&self.hw) {
                     if preset == HardwarePreset::HighQualitySeriesX1440p && self.guard_may_judge()
@@ -2117,14 +2121,21 @@ impl LegendApp {
                                     .strong()
                                     .color(TEXT_PRIMARY),
                             )
-                            .on_hover_text("Passed via --console (Series S below 10 GiB VRAM)");
+                            .on_hover_text("Passed via --console");
                             if self.hw.is_low_vram_gpu() {
-                                ui.label(
-                                    egui::RichText::new("Series S (VRAM < 10 GiB)")
-                                        .size(11.5)
-                                        .strong()
-                                        .color(AMIGA_AMBER),
-                                );
+                                let (label, warning) = self.lang.original_small_card();
+                                let original = self.cfg.original_on_small_card;
+                                ui.horizontal(|ui| {
+                                    let safe = segment_button(ui, "Series S", !original).clicked();
+                                    let full = segment_button(ui, label, original).on_hover_text(warning).clicked();
+                                    ui.colored_label(AMIGA_AMBER, "⚠ VRAM").on_hover_text(warning);
+                                    if (safe && original) || (full && !original) {
+                                        crate::settings_ini::select_small_card_profile(
+                                            full, &self.hw, &mut self.cfg, &mut self.gfx,
+                                        );
+                                        changed = true;
+                                    }
+                                });
                             } else {
                                 ui.horizontal(|ui| {
                                     if segment_button(
@@ -2182,18 +2193,24 @@ impl LegendApp {
                             });
                             ui.end_row();
 
-                            let res_choices =
-                                safe_resolution_choices(&self.hw, self.cfg.unlock_1440p_low_vram);
+                            let original = self.hw.is_low_vram_gpu() && self.cfg.original_on_small_card;
+                            let res_choices = if original {
+                                crate::settings_ini::RESOLUTION_CHOICES.to_vec()
+                            } else {
+                                safe_resolution_choices(&self.hw, self.cfg.unlock_1440p_low_vram)
+                            };
                             changed |= combo_row(
                                 ui,
                                 "gfx_resolution",
                                 "Output Resolution",
-                                "Verified resolutions within your GPU's safe VRAM limit",
+                                "Output resolution",
                                 &mut self.gfx.resolution,
                                 &res_choices,
                             );
                             if self.hw.is_low_vram_gpu() {
-                                changed |= self.draw_low_vram_1440p_row(ui);
+                                if !original {
+                                    changed |= self.draw_low_vram_1440p_row(ui);
+                                }
                             } else {
                                 changed |= self.draw_ultrawide_row(ui);
                             }
@@ -2217,7 +2234,11 @@ impl LegendApp {
                                 ui.end_row();
                             }
 
-                            let mode_choices = safe_upscaler_mode_choices(&self.hw);
+                            let mode_choices = if original {
+                                crate::settings_ini::UPSCALER_MODE_CHOICES.to_vec()
+                            } else {
+                                safe_upscaler_mode_choices(&self.hw)
+                            };
                             changed |= combo_row(
                                 ui,
                                 "gfx_upscaler_mode",
@@ -5359,12 +5380,24 @@ mod layout_tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// What a save takes in from the game's own menu is held to the Stability Guard like the
-    /// launcher's own settings, so the game is started with what the guard allows: on an 8 GB card
-    /// no full textures and no native resolution. Only what it repairs is written; a sharpening the
-    /// launcher does not offer stays as the menu wrote it, also at every later save that does not
-    /// change it (the next, as Play makes one, and one after the file was read anew, as at a
-    /// start). What is picked here is written, and the guard still repairs what the menu writes.
+    #[test]
+    fn original_profile_and_f10_graphics_survive_two_saves() {
+        let (mut app, root) = app_in("original_x", nvidia_missing_dlls(8));
+        app.apply_selected_preset(HardwarePreset::AutoRecommended);
+        crate::settings_ini::select_small_card_profile(true, &app.hw, &mut app.cfg, &mut app.gfx);
+        assert!(app.save_all());
+        game_menu_sets(&app, &[("resolution", "3840x2160"), ("upscaler_mode", "native")]);
+        assert!(app.save_all());
+        app.reload_ini_from_disk();
+        assert!(app.save_all());
+        let (cfg, gfx) = (saved_cfg(&app), saved(&app).1);
+        assert_eq!(cfg.console, ConsoleProfile::SeriesX);
+        assert!(cfg.original_on_small_card);
+        assert_eq!(gfx.resolution, "3840x2160");
+        assert_eq!(gfx.texture_detail, "full");
+        assert_eq!(gfx.upscaler_mode, "native");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
     #[test]
     fn a_series_s_player_can_keep_full_detail_and_native_without_changing_console() {
         let (mut app, root) = app_in("guard_merge", nvidia_missing_dlls(8));

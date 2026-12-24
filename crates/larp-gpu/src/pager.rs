@@ -358,6 +358,22 @@ static TITLE: OnceLock<Title> = OnceLock::new();
 /// The pool budget the launch asked for, in bytes; 0 for the title's own
 /// ([`install`], [`lower_budget`]).
 static ASKED: AtomicU64 = AtomicU64::new(0);
+
+// Legend[FAC] (FiXaFAiL): chosen once before title startup, also on arena reopen.
+static TITLE_STREAMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn use_title_streaming(original: bool) {
+    TITLE_STREAMING.store(original, Relaxed);
+}
+
+fn stream_policy(original: bool, asked: u64, process: u64, physical: u64) -> (u64, bool) {
+    if original {
+        return (0, false);
+    }
+    let small = (1..(10u64 << 30)).contains(&physical);
+    (auto_stream_budget(asked, process, physical), small)
+}
+
 /// Whether a storage read the layer serves, not finished, writes `[at, at +
 /// len)` (`larp_hle` dstorage `destination_in_flight`).
 static IN_FLIGHT: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();
@@ -457,7 +473,7 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// the run then ends at `larp-image+0x2279daa`. The same card at 2200 and
 /// 2500 MB ran 14 and 31 minutes without that crash, with the card's use
 /// past its budget by some hundreds of MB, which the system places in the
-/// PC's memory. [`lower_budget`] still only ever lowers.
+/// PC's memory. Only the automatic policy uses this estimate.
 fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if asked != 0 {
         return asked;
@@ -563,12 +579,20 @@ pub(crate) fn scale_category_budgets(
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
 fn lower_budget() {
-    let asked = ASKED.load(Relaxed) & !0xFFFF;
-    let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
-    let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
-    let asked = auto_stream_budget(asked, process, physical);
+    let requested = ASKED.load(Relaxed) & !0xFFFF;
+    let (asked, protect) = stream_policy(TITLE_STREAMING.load(Relaxed), requested, process, physical);
+    crate::cardmem::protect_small_card(protect);
+    tracing::info!(
+        physical_mib = physical >> 20, limit_mib = asked >> 20, adaptive_mips = protect,
+        "streaming policy"
+    );
+    let (from, source) = if requested == 0 {
+        (BUDGET_AUTO, "auto for this card's memory")
+    } else {
+        (BUDGET_ASKED, "--stream-budget")
+    };
     if asked == 0 {
         return;
     }
@@ -2450,6 +2474,19 @@ mod tests {
         assert_eq!(crate::host::sample_counter(0), None);
     }
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn original_pool_and_mips_are_one_choice() {
+        for gb in [0, 6, 8, 9, 10, 12, 16] {
+            for requested in [0, 1800 << 20] {
+                assert_eq!(stream_policy(true, requested, 7 << 30, gb << 30), (0, false));
+                let (limit, adapt) = stream_policy(false, requested, 7 << 30, gb << 30);
+                assert_eq!(adapt, (1..10).contains(&gb));
+                assert_eq!(limit, auto_stream_budget(requested, 7 << 30, gb << 30));
+            }
+        }
+        assert!(stream_policy(false, 0, 7 << 30, (10 << 30) - 1).1);
+    }
 
     #[test]
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {

@@ -173,9 +173,9 @@ enum Command {
         /// The title's budget for streamed memory (texture levels and
         /// geometry) in MB, in place of the one it sets for the console it
         /// sees: for a card with less memory than that console. Lower
-        /// only; the title drops levels to fit.
-        #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
-        stream_budget: Option<u64>,
+        /// only. "title" keeps the game's budget and disables automatic mip reductions.
+        #[arg(long, value_name = "MB|title", value_parser = parse_stream_budget)]
+        stream_budget: Option<StreamBudget>,
         /// The budget of the card's memory the layer goes by, in MB, in
         /// place of the system's where it is lower: for a card other
         /// programs share, or to run as a smaller card.
@@ -228,6 +228,27 @@ enum Console {
     SeriesS,
 }
 
+// Legend[FAC] (FiXaFAiL): title is a policy, never a magic size in MiB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamBudget {
+    Title,
+    MiB(u64),
+}
+
+fn parse_stream_budget(value: &str) -> Result<StreamBudget, String> {
+    match value {
+        "title" => Ok(StreamBudget::Title),
+        _ => parse_budget_mb(value).map(StreamBudget::MiB),
+    }
+}
+
+#[test]
+fn title_is_not_an_auto_or_numeric_pool_limit() {
+    assert_eq!(parse_stream_budget("title"), Ok(StreamBudget::Title));
+    assert_eq!(parse_stream_budget("2418"), Ok(StreamBudget::MiB(2418)));
+    assert!(parse_stream_budget("0").is_err());
+    assert!(parse_stream_budget("unknown").is_err());
+}
 const MAX_BUDGET_MB: u64 = 1_048_576;
 
 fn parse_budget_mb(value: &str) -> Result<u64, String> {
@@ -300,7 +321,16 @@ pub fn run_cli() -> Result<()> {
             // and writes the menu's, the driver's records and the log.
             larp_hle::modules::lifecycle::wait_for_previous().map_err(anyhow::Error::msg)?;
             // The log's first lines: which larp this is and what it runs on.
-            header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
+            let title_streaming = stream_budget == Some(StreamBudget::Title);
+            let limit = match stream_budget {
+                Some(StreamBudget::MiB(mb)) => Some(mb),
+                _ => None,
+            };
+            let mut opts = run_options(unimplemented, strict, execute, console, limit, card_budget, title_args.len());
+            if title_streaming {
+                opts.push_str(" --stream-budget title");
+            }
+            header::print(&opts);
             // Save the real executable path, then apply the mod alias before
             // querying the driver. Loading `nvapi64.dll` can pull in a
             // `winmm.dll` proxy beside larp.exe as its own dependency.
@@ -336,7 +366,9 @@ pub fn run_cli() -> Result<()> {
             larp_hle::settings::shader_heap_is(heap);
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
-            let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
+            let (stored, card_budget) = run::menu_choices(&exe, limit, card_budget);
+            larp_gpu::pager::use_title_streaming(title_streaming);
+            let stream_budget = if title_streaming { None } else { stored };
             if let Some(host) = host {
                 advisor::check(
                     read.and_then(|(mb, same_profile)| same_profile.then_some(mb)),

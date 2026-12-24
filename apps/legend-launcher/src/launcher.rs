@@ -83,7 +83,11 @@ impl LaunchPlan {
             "--console".to_owned(),
             cfg.console.cli_arg().to_owned(),
         ];
-
+        // Legend[FAC] (FiXaFAiL): a small-card Series X request also owns
+        // the pool and mip decision, even over an old numeric menu budget.
+        if cfg.original_on_small_card && (0.0..10.0).contains(&vram_gib) && vram_gib > 0.0 {
+            args.extend(["--stream-budget".to_owned(), "title".to_owned()]);
+        }
         if let Some(mb) = cfg.card_budget.megabytes() {
             args.push("--card-budget".to_owned());
             args.push(mb.to_string());
@@ -1075,6 +1079,15 @@ mod tests {
         // Simulated 8 GB GPU (e.g. RTX 3060 8 GB) with default Auto -> LARP_MAX_TEXTURE_DIM=1024.
         let plan_cold = LaunchPlan::build(&cfg, &gfx, 8.0, false, false, false).unwrap();
         assert!(plan_cold.show_cold_intro);
+        assert!(!plan_cold.args.iter().any(|a| a == "--stream-budget"));
+        let original = LauncherConfig {
+            original_on_small_card: true, console: ConsoleProfile::SeriesX,
+            max_texture_dim: crate::config::MaxTextureDim::Off, ..cfg.clone()
+        };
+        let plan = LaunchPlan::build(&original, &gfx, 8.0, false, false, false).unwrap();
+        assert!(plan.args.windows(2).any(|a| a == ["--stream-budget", "title"]));
+        assert!(plan.args.windows(2).any(|a| a == ["--console", "series-x"]));
+        assert!(!plan.envs.iter().any(|(k, _)| k == "LARP_MAX_TEXTURE_DIM"));
         let invalid = LauncherConfig { cache_dir: game_dir.display().to_string(), ..cfg.clone() };
         assert!(LaunchPlan::build(&invalid, &gfx, 8.0, false, false, false).is_err());
         assert!(!plan_cold.envs.iter().any(|(k, _)| k.starts_with("LARP_HDR") || k.starts_with("LARP_RR") || k == "LARP_SKIP_INTRO" || k == "LARP_DISABLE_DOF"));

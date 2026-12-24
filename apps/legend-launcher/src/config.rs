@@ -284,6 +284,9 @@ pub struct LauncherConfig {
     /// Performance) and keeps frame generation off; without an upscaler the
     /// output stays at 1920x1080. The hardware presets switch it off again.
     pub unlock_1440p_low_vram: bool,
+    /// Explicit Series X choice on small adapters. Never inferred from an imported file.
+    #[serde(default)]
+    pub original_on_small_card: bool,
     /// Launcher UI display language (`None` = detect OS language once on startup).
     pub ui_language: Option<UiLang>,
     /// Last one-click preset applied from the Play screen (also drives
@@ -345,6 +348,7 @@ impl Default for LauncherConfig {
             disable_dof: false,
             ray_reconstruction: false,
             unlock_1440p_low_vram: false,
+            original_on_small_card: false,
             ui_language: None,
             active_preset: None,
             active_preset_revision: 0,

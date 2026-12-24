@@ -313,7 +313,19 @@ pub fn texture_drop() -> u32 {
 /// bands only when it looks at a texture again, which may be seldom.
 pub fn band_drop(band: u32) -> u32 {
     BAND_CALLS.fetch_add(1, Relaxed);
-    texture_drop().max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
+    effective_drop(texture_drop(), band, PRESSURE_LEVEL.load(Relaxed) as u32, PROTECT_SMALL.load(Relaxed))
+}
+
+// Legend[FAC] (FiXaFAiL): pressure remains observable on all adapters. Only the
+// small-card policy can alter the title's choice without an explicit user drop.
+static PROTECT_SMALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn protect_small_card(enabled: bool) {
+    PROTECT_SMALL.store(enabled, Relaxed);
+}
+
+fn effective_drop(manual: u32, band: u32, pressure: u32, protect: bool) -> u32 {
+    if protect { manual.max(adaptive_drop(pressure, band)) } else { manual }
 }
 
 /// Bands chosen since the start, for the pressure's periodic line.
@@ -910,6 +922,18 @@ pub fn adapter_memory_bytes() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn full_detail_is_exact_at_every_pressure_unless_protected() {
+        for level in 0..=4 {
+            for band in 0..=3 {
+                for manual in 0..=2 {
+                    assert_eq!(super::effective_drop(manual, band, level, false), manual);
+                    assert_eq!(super::effective_drop(manual, band, level, true),
+                        manual.max(super::adaptive_drop(level, band)));
+                }
+            }
+        }
+    }
     #[cfg(windows)]
     #[test]
     fn summary_samples_process_and_system_memory() {
