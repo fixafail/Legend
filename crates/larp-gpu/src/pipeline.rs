@@ -766,6 +766,11 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+// Legend[FAC] (FiXaFAiL): no window resets or changes to the on-screen counters.
+pub(crate) fn bench_waits() -> [u64; 5] {
+    make::bench_waits()
+}
+
 /// Per-window pipeline wait and in-play creation deltas for the 5-second log.
 pub(crate) fn take_hitch_window() -> make::HitchWindow {
     make::take_hitch_window()

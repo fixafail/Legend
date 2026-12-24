@@ -149,6 +149,18 @@ fn limit() -> usize {
 /// Marks not taken since the last report because their list was full.
 static FULL: AtomicU64 = AtomicU64::new(0);
 
+// Legend[FAC] (FiXaFAiL): preserve exact timestamp losses across rounded reports.
+static FULL_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+fn mark_lost() {
+    FULL.fetch_add(1, Ordering::Relaxed);
+    FULL_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn marks_lost() -> u64 {
+    FULL_TOTAL.load(Ordering::Relaxed)
+}
+
 /// Frames presented since the last report: what the sums are divided by.
 /// (The frame line's own count is of its last second only, and the line
 /// and the report come every five.)
@@ -322,7 +334,7 @@ fn marked(
         return;
     }
     if m.marks.len() == limit() {
-        FULL.fetch_add(1, Ordering::Relaxed);
+        mark_lost();
         return;
     }
     let at = m.marks.len() as u32;
@@ -521,7 +533,7 @@ impl OwnerLanded {
             return;
         }
         if taken == OWNER_LANDED_MARKS {
-            FULL.fetch_add(1, Ordering::Relaxed);
+            mark_lost();
             return;
         }
         marked(list, &self.zones, key, None, Cow::Borrowed(name));

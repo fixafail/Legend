@@ -1250,6 +1250,20 @@ static PROFILE_QUEUED: AtomicU64 = AtomicU64::new(0);
 static MASK_REQUESTS: AtomicU64 = AtomicU64::new(0);
 static MASK_ERRORS: AtomicU64 = AtomicU64::new(0);
 
+// Legend[FAC] (FiXaFAiL): the normal log rounds short PSO waits away. Count
+// only completed waits, at the same three sites that account for their time.
+static BENCH_WAITS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn bench_waits() -> [u64; 5] {
+    [
+        BENCH_WAITS.load(Ordering::Relaxed),
+        BLOCKED_US.load(Ordering::Relaxed),
+        IN_WAIT.load(Ordering::Relaxed),
+        MASK_ERRORS.load(Ordering::Relaxed),
+        MASK_REQUESTS.load(Ordering::Relaxed),
+    ]
+}
+
 pub(super) fn masked(p: &Arc<Pending>) -> Option<&HostPipeline> {
     MASK_REQUESTS.fetch_add(1, Ordering::Relaxed);
     let result = ready(p);
@@ -1359,6 +1373,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
     let waited = started.elapsed();
     let waited_us = waited.as_micros() as u64;
+    BENCH_WAITS.fetch_add(1, Ordering::Relaxed);
     BLOCKED_US.fetch_add(waited_us, Ordering::Relaxed);
     WAIT_MAX_US.fetch_max(waited_us, Ordering::Relaxed);
     if p.quad() {
@@ -1647,6 +1662,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     }
     let whole = started.elapsed();
     let whole_us = whole.as_micros() as u64;
+    BENCH_WAITS.fetch_add(1, Ordering::Relaxed);
     BLOCKED_US.fetch_add(whole_us, Ordering::Relaxed);
     WAIT_MAX_US.fetch_max(whole_us, Ordering::Relaxed);
     let waited = whole.min(left);
@@ -2376,6 +2392,7 @@ fn run_with_frame_budget(
     f(left);
     let whole = started.elapsed();
     let whole_us = whole.as_micros() as u64;
+    BENCH_WAITS.fetch_add(1, Ordering::Relaxed);
     BLOCKED_US.fetch_add(whole_us, Ordering::Relaxed);
     WAIT_MAX_US.fetch_max(whole_us, Ordering::Relaxed);
     let waited = whole.min(left);
@@ -4115,11 +4132,13 @@ mod tests {
         // value used for the give-back would drop.
         static SPENT: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
         let before = BLOCKED_US.load(Ordering::Relaxed);
+        let count = bench_waits()[0];
         run_with_frame_budget(&SPENT, Duration::from_millis(2), 42, |left| {
             assert!(left <= Duration::from_millis(2));
             std::thread::sleep(Duration::from_millis(20));
         });
         let added = BLOCKED_US.load(Ordering::Relaxed).saturating_sub(before);
+        assert!(bench_waits()[0] > count);
         assert!(added >= 10_000, "only {added} us of a >=20 ms wait counted");
     }
 

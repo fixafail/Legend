@@ -306,7 +306,7 @@ pub(crate) fn take_named() -> Option<String> {
 /// Exact per-frame present-interval recorder for scripted benchmark windows.
 /// Zero cost when inactive (`BENCH_ACTIVE` relaxed load).
 static BENCH_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static BENCH_DT_US: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+static BENCH_WINDOW: std::sync::Mutex<Option<BenchWindow>> = std::sync::Mutex::new(None);
 
 /// Exact single-frame statistics across an entire scripted benchmark window.
 #[derive(Clone, Copy, Debug)]
@@ -326,11 +326,61 @@ pub struct BenchFrameStats {
     pub delta_p95_ms: f64,
 }
 
+// Legend[FAC] (FiXaFAiL): the last five-second report often ends before
+// the measured flight. Sample the cumulative counts around the capture.
+// Each count is a separate observation, not an atomic snapshot of all queues.
+// Pending work on either boundary must be treated as ambiguous by the reader.
+struct BenchBoundary {
+    host: [u64; 4],
+    waits: [u64; 5],
+    dropped: u64,
+    draws: u64,
+    dispatches: u64,
+    lost: u64,
+    dlss: Option<[u64; 5]>,
+}
+
+impl BenchBoundary {
+    fn sample() -> Self {
+        Self {
+            host: crate::pipeline::host_counts(),
+            waits: crate::pipeline::bench_waits(),
+            dropped: crate::draw::dropped_total(),
+            draws: crate::draw::drawn(),
+            dispatches: crate::draw::dispatched(),
+            lost: crate::cardzones::marks_lost(),
+            dlss: crate::dlss::bench_dlss(),
+        }
+    }
+
+    fn log(&self, phase: &str) {
+        let [made, loaded, making, pending] = self.host;
+        let [waits, us, active, mask_errors, masks] = self.waits;
+        tracing::info!(
+            "BENCH_COUNTERS {phase} made={made} loaded={loaded} making={making} pending={pending} waits={waits} \
+             us={us} active={active} mask_errors={mask_errors} masks={masks} dropped={} draws={} dispatches={} lost={}",
+            self.dropped, self.draws, self.dispatches, self.lost,
+        );
+        if let Some([created, evaluated, failed, skipped, resets]) = self.dlss {
+            tracing::info!(
+                "BENCH_DLSS {phase} created={created} evaluated={evaluated} failed={failed} skipped={skipped} resets={resets}"
+            );
+        }
+    }
+}
+
+struct BenchWindow {
+    dt_us: Vec<u32>,
+    start: BenchBoundary,
+}
+
 /// Begins recording exact present-to-present frame intervals (`dt_us`).
 pub fn bench_start() {
-    let mut v = BENCH_DT_US.lock().unwrap_or_else(|e| e.into_inner());
-    v.clear();
-    v.reserve(8192);
+    let mut window = BENCH_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    *window = Some(BenchWindow {
+        dt_us: Vec::with_capacity(8192),
+        start: BenchBoundary::sample(),
+    });
     BENCH_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
 }
 
@@ -340,19 +390,22 @@ pub(crate) fn bench_sample(dt_us: u32) {
     if !BENCH_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    if let Ok(mut v) = BENCH_DT_US.lock() {
-        v.push(dt_us);
+    let mut window = BENCH_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(w) = window.as_mut() {
+        w.dt_us.push(dt_us);
     }
 }
 
 /// Stops recording and computes exact global percentiles across all captured frames.
 pub fn bench_finish() -> Option<BenchFrameStats> {
-    BENCH_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
-    let raw = {
-        let mut v = BENCH_DT_US.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *v)
+    let (window, end) = {
+        let mut slot = BENCH_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        BENCH_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+        (slot.take()?, BenchBoundary::sample())
     };
-    compute_bench_stats(&raw)
+    window.start.log("start");
+    end.log("end");
+    compute_bench_stats(&window.dt_us)
 }
 
 pub fn compute_bench_stats(raw: &[u32]) -> Option<BenchFrameStats> {
@@ -1880,6 +1933,24 @@ mod probe_shape_tests {
 #[cfg(test)]
 mod bench_stats_tests {
     use super::compute_bench_stats;
+
+    #[test]
+    fn bench_intervals_and_boundaries_end_together() {
+        use super::{bench_finish, bench_sample, bench_start, BENCH_WINDOW};
+        assert!(bench_finish().is_none());
+        bench_sample(11);
+        bench_start();
+        bench_sample(20_000);
+        bench_sample(30_000);
+        let stats = bench_finish().unwrap();
+        assert_eq!((stats.frames, stats.avg_ms), (2, 25.0));
+        assert!(BENCH_WINDOW.lock().unwrap().is_none());
+        bench_sample(13);
+        assert!(bench_finish().is_none());
+        bench_start();
+        assert!(bench_finish().is_none());
+        assert!(BENCH_WINDOW.lock().unwrap().is_none());
+    }
 
     #[test]
     fn detail_capture_alone_retains_the_original_grid() {

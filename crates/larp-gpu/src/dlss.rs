@@ -1461,6 +1461,19 @@ static EVALUATED: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 static RESETS: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+// Legend[FAC] (FiXaFAiL): only regular builds retain these across the 5 s report.
+pub(crate) fn bench_dlss() -> Option<[u64; 5]> {
+    (!cfg!(feature = "diagnostics")).then(|| {
+        [
+            CREATED.load(Relaxed),
+            EVALUATED.load(Relaxed),
+            FAILED.load(Relaxed),
+            SKIPPED.load(Relaxed),
+            RESETS.load(Relaxed),
+        ]
+    })
+}
 static NO_EXPOSURE: AtomicU64 = AtomicU64::new(0);
 static QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The last dispatch's render and output size.
