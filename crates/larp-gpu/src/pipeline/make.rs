@@ -1235,27 +1235,6 @@ fn waits_for_all() -> bool {
     true
 }
 
-/// The title's watchdog heartbeat (0: not known for this build).
-static HEARTBEAT: AtomicUsize = AtomicUsize::new(0);
-
-/// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`).
-pub(crate) fn feed_watchdog_at(at: usize) {
-    HEARTBEAT.store(at, Ordering::Relaxed);
-    feeder();
-}
-
-/// Whether the watchdog is fed for the whole run and not only while a title
-/// thread waits for a pipeline: with GPU-based validation on
-/// (`LARP_D3D12_GBV` with the debug layer; [`crate::host::d3d12_gbv_on`]). Validation
-/// patches every shader, a pipeline's first use then takes a third of a
-/// second to a second with no title thread in [`wait_for`], and the
-/// world's first frame outlasts the watchdog's 30 seconds (one run
-/// was ended by the watchdog). A frame's time under validation
-/// says nothing the watchdog should judge.
-fn feeds_always() -> bool {
-    crate::host::d3d12_gbv_on()
-}
-
 /// Title threads waiting in [`wait_for`] now.
 static IN_WAIT: AtomicU64 = AtomicU64::new(0);
 
@@ -1347,8 +1326,7 @@ fn blocked_ms() -> f64 {
 }
 
 /// Waits for `p` until it is made: on this thread if no worker has taken
-/// it, else until the worker is done. The watchdog is fed meanwhile
-/// ([`feeder`]).
+/// it, else until the worker is done. Pipeline waits never write the title clock.
 ///
 /// A compute pipeline is made here too, not put at the front of the queue
 /// for a worker: in one cold run a thread that waited hid the title's next
@@ -1361,7 +1339,7 @@ fn blocked_ms() -> f64 {
 /// can take many seconds, and those waits can end.)
 fn wait_for(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait until made");
-    feeder();
+    observe_waits();
     if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
         let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
         match episode.as_mut() {
@@ -1535,122 +1513,30 @@ fn tell_episode() {
     );
 }
 
-/// During play unrelated background work must not buy time for the title.
-/// Early loading can stall outside our waits while the driver builds PSOs.
-fn needs_watchdog_check(queued: u64, waiting: u64, in_phases: bool, phases_done: bool) -> bool {
-    waiting != 0 || in_phases || (queued != 0 && !phases_done)
-}
-
-/// A queued job, a waiting thread or a render phase alone is not progress.
-/// Look for a new successful PSO since the last poll (including a load
-/// from a driver blob). Failed creations and bookkeeping never count.
-/// The title checks for 30 unchanged one-second samples. Leave the first
-/// half to it and never touch a value it changed since our observation.
-struct PipelineProgress {
-    since: Instant,
-    heartbeat: u64,
-    made: u64,
-}
-
-impl PipelineProgress {
-    /// An idle tick ends the window, even if the title did not advance.
-    /// The first sample of the next busy period is only a baseline.
-    fn poll(window: &mut Option<Self>, activity: Option<(&AtomicU64, u64)>, now: Instant) -> bool {
-        let Some((heartbeat, made)) = activity else {
-            *window = None;
-            return false;
-        };
-        let state = window.get_or_insert_with(|| Self {
-            since: now,
-            heartbeat: heartbeat.load(Ordering::Relaxed),
-            made,
-        });
-        state.sample(now, heartbeat, made)
-    }
-
-    fn sample(&mut self, now: Instant, heartbeat: &AtomicU64, made: u64) -> bool {
-        let fresh = made > self.made;
-        self.made = made;
-        let observed = heartbeat.load(Ordering::Relaxed);
-        if observed != self.heartbeat {
-            self.heartbeat = observed;
-            self.since = now;
-            return false;
-        }
-        if !fresh || now.duration_since(self.since) < Duration::from_secs(15) {
-            return false;
-        }
-        let next = observed.wrapping_add(1);
-        if heartbeat.compare_exchange(observed, next, Ordering::Relaxed, Ordering::Relaxed).is_err() {
-            return false;
-        }
-        self.heartbeat = next;
-        self.since = now;
-        true
-    }
-}
-
-/// The half-second worker also ends and reports pipeline wait episodes.
-/// Normal play only extends a stalled heartbeat on fresh driver progress.
-/// GPU-based validation retains its explicit diagnostic exception.
-///
-/// While the queue is not empty, and not only while a title thread waits
-/// in here: at its start the title maps its memory pool for some hundred
-/// frames' worth of time without ending a frame, in no call of ours, and
-/// that stretch grows with what the workers compile beside it (2.3 s with
-/// every pipeline loaded from its blob in one run; with the blobs refused
-/// and compiled anew, 88 s in another, and three more were ended by
-/// the watchdog 30 s into it with no wait of ours under way).
-fn feeder() {
+/// Legend[FAC] (FiXaFAiL): report long waits without granting extra time
+/// to the title. No image pointer is published to this process-wide thread.
+fn observe_waits() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        let spawned = std::thread::Builder::new().name("larp-watchdog-feed".into()).spawn(|| {
-            let mut progress: Option<PipelineProgress> = None;
-            loop {
-                std::thread::sleep(Duration::from_millis(500));
-                let at = HEARTBEAT.load(Ordering::Relaxed);
-                let busy = needs_watchdog_check(
-                    WAITING.load(Ordering::Relaxed), IN_WAIT.load(Ordering::Relaxed),
-                    AT_PHASES.load(Ordering::Relaxed), PHASES_DONE.load(Ordering::Relaxed),
-                );
-                let validation = feeds_always();
-                let mut activity = None;
-                if at != 0 && (busy || validation) {
-                    // SAFETY: the aligned 8-byte heartbeat in this supported
-                    // title's mapped data (larp_loader::watchdog_heartbeat).
-                    let heartbeat = unsafe { &*(at as *const AtomicU64) };
-                    BUSY_POLLS.fetch_add(1, Ordering::Relaxed);
-                    if validation {
-                        heartbeat.fetch_add(1, Ordering::Relaxed);
-                        if FEEDS.fetch_add(1, Ordering::Relaxed) == 0 {
-                            tracing::info!("title's watchdog: fed for the whole run (GPU-based validation is on)");
-                        }
-                    } else {
-                        activity = Some((heartbeat, made_so_far()));
-                    }
-                }
-                if PipelineProgress::poll(&mut progress, activity, Instant::now()) {
-                    let feeds = FEEDS.fetch_add(1, Ordering::Relaxed) + 1;
-                    tracing::info!(
-                        made = activity.map(|(_, made)| made),
-                        feeds,
-                        "title's watchdog: extended on fresh pipeline progress"
-                    );
-                }
-                end_episode();
-                tell_episode();
-            }
+        let spawned = std::thread::Builder::new().name("larp-pipeline-waits".into()).spawn(|| loop {
+            std::thread::sleep(Duration::from_millis(500));
+            end_episode();
+            tell_episode();
         });
         if let Err(e) = spawned {
-            tracing::warn!(error = %e, "title's watchdog: no thread to feed it");
+            tracing::warn!(error = %e, "pipeline wait observer unavailable");
         }
     });
 }
 
-/// Times the watchdog was fed ([`feeder`]).
 static FEEDS: AtomicU64 = AtomicU64::new(0);
-/// Half-second samples with eligible work or GPU validation active.
-static BUSY_POLLS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn validation_tick(clock: &AtomicU64, gpu_validation: bool) {
+    if gpu_validation {
+        clock.fetch_add(1, Ordering::Relaxed);
+        FEEDS.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// The waits past the frame's budget ([`wait_lasting`]) go only to work
 /// the title asks for once (as first made they did not):
@@ -2186,8 +2072,7 @@ const HOLD_EMPTY: Duration = Duration::from_secs(3);
 /// its creations from then are in play.
 static PHASES_DONE: AtomicBool = AtomicBool::new(false);
 
-/// Whether the title stands in [`wait_until_all_made`] (its watchdog is
-/// fed meanwhile, [`feeder`]).
+/// Whether the title is waiting for its initial batch of pipelines.
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
 
 /// Returns when no pipeline is queued or being made: called on the
@@ -2205,7 +2090,7 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 pub fn wait_until_all_made() {
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
-    feeder();
+    observe_waits();
     {
         let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         AT_PHASES.store(true, Ordering::Relaxed);
@@ -2218,7 +2103,6 @@ pub fn wait_until_all_made() {
     PHASES_DONE.store(true, Ordering::Relaxed);
     tracing::info!(
         queued_at_its_start = waiting,
-        watchdog_busy_samples = BUSY_POLLS.load(Ordering::Relaxed),
         watchdog_feeds = FEEDS.load(Ordering::Relaxed),
         ms = began.elapsed().as_millis() as u64,
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
@@ -3848,95 +3732,14 @@ mod tests {
     }
 
     #[test]
-    fn background_compiles_only_qualify_during_loading() {
-        assert!(needs_watchdog_check(1, 0, false, false));
-        assert!(!needs_watchdog_check(1, 0, false, true));
-        assert!(needs_watchdog_check(0, 1, false, true));
-        assert!(needs_watchdog_check(0, 0, true, true));
-        assert!(!needs_watchdog_check(0, 0, false, false));
-    }
-
-    #[test]
-    fn idle_discards_the_watchdog_window_before_new_work() {
-        let start = Instant::now();
-        let heartbeat = AtomicU64::new(17);
-        let mut window = None;
-        let mut tick = |s, work: Option<u64>| {
-            PipelineProgress::poll(&mut window, work.map(|n| (&heartbeat, n)), start + Duration::from_secs(s))
-        };
-        assert!(!tick(0, Some(1)));
-        assert!(!tick(1, None));
-        assert!(!tick(80, Some(12)));
-        assert!(!tick(94, Some(13)));
-        assert_eq!(heartbeat.load(Ordering::Relaxed), 17);
-        assert!(tick(95, Some(14)));
-        assert_eq!(heartbeat.load(Ordering::Relaxed), 18);
-    }
-
-    #[test]
-    fn a_blocked_worker_cannot_extend_the_watchdog_without_a_finished_pipeline() {
-        use std::sync::mpsc::sync_channel;
-        let (ready, started) = sync_channel(0);
-        let (release, blocked) = sync_channel(0);
-        let made = AtomicU64::new(0);
-        let heartbeat = AtomicU64::new(17);
-        let mut window = None;
-        let start = Instant::now();
-        std::thread::scope(|scope| {
-            let count = &made;
-            let worker = scope.spawn(move || {
-                ready.send(()).unwrap();
-                blocked.recv_timeout(Duration::from_secs(5)).unwrap();
-                count.fetch_add(1, Ordering::Relaxed);
-            });
-            started.recv_timeout(Duration::from_secs(5)).unwrap();
-            let busy = needs_watchdog_check(1, 1, false, true);
-            let mut tick = |i| {
-                let activity = busy.then(|| (&heartbeat, made.load(Ordering::Relaxed)));
-                PipelineProgress::poll(&mut window, activity, start + Duration::from_millis(i))
-            };
-            for i in 0..=480 {
-                assert!(!tick(i * 500));
-            }
-            assert_eq!(heartbeat.load(Ordering::Relaxed), 17);
-            release.send(()).unwrap();
-            worker.join().unwrap();
-            assert!(tick(240_500));
-            assert!(!tick(270_500));
-            assert_eq!(heartbeat.load(Ordering::Relaxed), 18);
-        });
-    }
-
-    #[test]
-    fn queued_or_stuck_work_alone_never_extends_the_title_watchdog() {
-        let start = Instant::now();
-        let heartbeat = AtomicU64::new(17);
-        let mut state = PipelineProgress { since: start, heartbeat: 17, made: 0 };
-        let tick = |s| start + Duration::from_secs(s);
-        assert!(!state.sample(tick(14), &heartbeat, 1));
-        for second in 15..=120 {
-            assert!(!state.sample(tick(second), &heartbeat, 1));
+    fn normal_pipeline_work_never_advances_the_title_clock() {
+        let clock = AtomicU64::new(93);
+        for _ in 0..481 {
+            validation_tick(&clock, false);
         }
-        assert_eq!(heartbeat.load(Ordering::Relaxed), 17);
-        assert!(state.sample(tick(121), &heartbeat, 2));
-        for second in 122..=240 {
-            assert!(!state.sample(tick(second), &heartbeat, 2));
-        }
-        assert_eq!(heartbeat.load(Ordering::Relaxed), 18);
-    }
-
-    #[test]
-    fn the_titles_own_heartbeat_resets_the_progress_window() {
-        let start = Instant::now();
-        let heartbeat = AtomicU64::new(91);
-        let mut state = PipelineProgress { since: start, heartbeat: 90, made: 1 };
-        let tick = |s| start + Duration::from_secs(s);
-        assert!(!state.sample(tick(15), &heartbeat, 2));
-        assert!(!state.sample(tick(29), &heartbeat, 3));
-        assert_eq!(heartbeat.load(Ordering::Relaxed), 91);
-        assert!(state.sample(tick(30), &heartbeat, 4));
-        assert!(!state.sample(tick(31), &heartbeat, 5));
-        assert_eq!(heartbeat.load(Ordering::Relaxed), 92);
+        assert_eq!(clock.load(Ordering::Relaxed), 93);
+        validation_tick(&clock, true);
+        assert_eq!(clock.load(Ordering::Relaxed), 94);
     }
 
     #[test]

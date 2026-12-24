@@ -1175,9 +1175,14 @@ pub fn set_known_title(known: bool) {
     make::KNOWN_TITLE.store(known, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Register the supported title's heartbeat for the pipeline progress check.
-pub fn feed_watchdog_at(at: usize) {
-    make::feed_watchdog_at(at);
+/// Only an explicitly requested GPU validation session needs artificial ticks.
+pub fn gpu_validation_requested() -> bool {
+    crate::host::d3d12_gbv_on()
+}
+
+/// Count the diagnostic tick at the point where it is issued.
+pub fn validation_tick(clock: &std::sync::atomic::AtomicU64) {
+    make::validation_tick(clock, gpu_validation_requested());
 }
 
 /// Whether the title is kept at its menu while its pipelines are made

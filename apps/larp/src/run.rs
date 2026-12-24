@@ -59,14 +59,6 @@ pub fn run(
     larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     // Keep an owner in this scope until the watchdog guard has joined its worker.
     let image = Arc::new(larp_loader::load(&prepared, &images)?);
-    // A verified watchdog address allows limited extensions on fresh PSOs.
-    // Whether the title waits for all pipelines was decided independently.
-    if build.is_some()
-        && let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &original_hash)
-    {
-        larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
-    }
-
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -1115,15 +1107,8 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let budget = |key: &str| value(key).and_then(|v| crate::parse_budget_mb(&v).ok());
     (stream.or_else(|| budget("stream_budget")), card.or_else(|| budget("card_budget")))
 }
-/// `LARP_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends
-/// the process when its heartbeat has not changed for 30 one-second ticks,
-/// by writing to address 0 (`+0x23cf683`, which reads as a crash); larp
-/// feeds the heartbeat while a draw waits for its pipeline, but a stall
-/// elsewhere (stream-in, a long driver call) still trips it. In
-/// VIctory-NVIDIA every run on an RTX 5060 Laptop that ended at
-/// `+0x23cf683` had stood 30 s with its frames stopped first. The flag is
-/// set again every half second, as the title may clear it while it starts.
-/// Off by default: with it a real hang stays a hang instead of ending.
+/// Owns the worker of an explicitly requested diagnostic. Neither ordinary
+/// play nor enabling the debug layer alone creates this worker.
 struct QuietTitleWatchdog {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -1141,27 +1126,39 @@ impl Drop for QuietTitleWatchdog {
     }
 }
 
+// Legend[FAC] (FiXaFAiL): a GPU-validation frame can itself take over 30 s.
+/// The pipeline compiler never receives an address in the mapped image.
 fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) -> Option<QuietTitleWatchdog> {
-    if !std::env::var("LARP_TITLE_WATCHDOG").is_ok_and(|v| v.trim() == "0") {
-        return None;
-    }
-    let Some(flag) = larp_loader::watchdog_quit_flag(base, hash) else {
-        eprintln!(
-            "LARP_TITLE_WATCHDOG=0: the title's watchdog is not where it is in 1.0.2.1; left alone"
-        );
+    let disabled = std::env::var("LARP_TITLE_WATCHDOG").is_ok_and(|v| v.trim() == "0");
+    let (name, tick): (&str, Box<dyn Fn() + Send>) = if disabled {
+        let Some(flag) = larp_loader::watchdog_quit_flag(base, hash) else {
+            eprintln!("LARP_TITLE_WATCHDOG=0: unknown watchdog location, left alone");
+            return None;
+        };
+        eprintln!("LARP_TITLE_WATCHDOG=0: the title's 30 s watchdog is told to quit");
+        ("larp-watchdog-off", Box::new(move || {
+            // SAFETY: the guard joins before the verified mapped byte is released.
+            let byte = unsafe { &*(flag as *const std::sync::atomic::AtomicU8) };
+            byte.fetch_or(1, std::sync::atomic::Ordering::SeqCst);
+        }))
+    } else if larp_gpu::pipeline::gpu_validation_requested() {
+        let clock = larp_loader::watchdog_heartbeat(base, hash)?;
+        eprintln!("GPU-based validation: diagnostic heartbeat enabled");
+        ("larp-gbv-clock", Box::new(move || {
+            // SAFETY: verified, aligned clock. The guard joins before image drop.
+            let value = unsafe { &*(clock as *const std::sync::atomic::AtomicU64) };
+            larp_gpu::pipeline::validation_tick(value);
+        }))
+    } else {
         return None;
     };
-    eprintln!("LARP_TITLE_WATCHDOG=0: the title's 30 s watchdog is told to quit");
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let worker_stop = std::sync::Arc::clone(&stop);
     let worker = std::thread::Builder::new()
-        .name("larp-watchdog-off".to_owned())
+        .name(name.to_owned())
         .spawn(move || {
-            // SAFETY: the guard joins this worker before the mapped image is
-            // dropped, so this writable byte remains valid for the worker's life.
-            let byte = unsafe { &*(flag as *const std::sync::atomic::AtomicU8) };
             while !worker_stop.load(std::sync::atomic::Ordering::Acquire) {
-                byte.fetch_or(1, std::sync::atomic::Ordering::SeqCst);
+                tick();
                 std::thread::park_timeout(std::time::Duration::from_millis(500));
             }
         });
@@ -1171,9 +1168,7 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) -> Option<QuietTitleWa
             worker: Some(worker),
         }),
         Err(error) => {
-            eprintln!(
-                "LARP_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}"
-            );
+            eprintln!("{name}: could not start watchdog diagnostic: {error}");
             None
         }
     }
