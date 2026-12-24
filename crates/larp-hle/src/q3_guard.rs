@@ -3,10 +3,9 @@
 //! (on unless `=0`). Four parts, each acting only at Ultra or only on the state Ultra leaves:
 //!
 //! 1. The Ultra row of the quality table holds five vectors that are `[1, 1, 1, 1]`, where the
-//!    lower rows hold a low and a high end of a range. The reflection constants' fill divides by
-//!    `high - low` for three of them (`vrcpps`, no guard): infinity and NaN, which the denoiser
-//!    spreads. They are made finite once, before the title runs ([`guard_table`]); the reset copies
-//!    them from the row, so its live copies are finite too. Other tiers' rows are not touched.
+//!    lower rows hold a low and a high end of a range. Of these only the three remaps divide
+//!    by a zero span without a guard. Replace those before the reset copies them. Keep the two
+//!    roughness ranges for the title's own clamp and fallback. Other tiers are not touched.
 //! 2. The full-resolution switch (`sr_upscale_mode`, 0 = the title's direct path, 1 = its
 //!    half-resolution 2x upscaler) is written by the timecycle tick, every tick, from a timecycle
 //!    value, whatever the tier: at Ultra it is 1, and the upscaler is fed full-resolution reflection
@@ -47,9 +46,6 @@ use larp_game::hooks::{Function, Load, Q3Guard};
 
 /// What the Ultra row's five vectors hold in the title.
 pub const STOCK_VEC: [f32; 4] = [1.0; 4];
-/// The roughness vectors' replacement: the title's own fallback for lanes that are equal (its
-/// global at title+0x61720A0 holds this), so the fill reads what it falls back to without it.
-pub const SAFE_ROUGHNESS: [f32; 4] = [1.0, 2.0, 1.0, 1.0];
 /// The remap vectors' replacement: the High row's three (`+0x80`, `+0x90`, `+0xA0`).
 pub const SAFE_REMAP: [f32; 4] = [0.0, 0.25, 0.0, 0.0];
 
@@ -193,24 +189,24 @@ pub unsafe fn verify(base: usize, t: &Q3Guard) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Makes the Ultra row's five vectors finite, each only over the exact stock `[1, 1, 1, 1]`:
-/// the count written.
+/// Repair the three zero remap spans and return the number of writes.
+///
+/// Legend[FAC] (FiXaFAiL) - The title clamps roughness before selecting its
+/// fallback for equal endpoints. Replacing it before that clamp can change
+/// the result. Check all five vectors in verify(), but only the three
+/// unguarded reciprocals at title+0x358ebec, +0x358ec32 and +0x358ec68
+/// need an intervention. No writes to the two roughness vectors.
 ///
 /// # Safety
 /// As [`verify`]; the table's data is writable (`.data`) and no title code runs yet.
 pub unsafe fn guard_table(base: usize, t: &Q3Guard) -> usize {
     let mut written = 0;
-    let vectors = t
-        .ultra_roughness
-        .map(|rva| (rva, SAFE_ROUGHNESS))
-        .into_iter()
-        .chain(t.ultra_remap.map(|rva| (rva, SAFE_REMAP)));
-    for (rva, safe) in vectors {
+    for rva in t.ultra_remap {
         // SAFETY: the caller's image.
         let found: [f32; 4] = unsafe { get(base, rva) };
         if found.map(f32::to_bits) == STOCK_VEC.map(f32::to_bits) {
             // SAFETY: writable data of the image; four floats.
-            unsafe { ((base + rva) as *mut [f32; 4]).write_unaligned(safe) };
+            unsafe { ((base + rva) as *mut [f32; 4]).write_unaligned(SAFE_REMAP) };
             written += 1;
         }
     }
@@ -257,7 +253,7 @@ pub unsafe fn full_grid(
 
 /// The whole of the install, short of arming: [`verify`], then `place` for `sr_destroy` (the hook
 /// that stops the double free) and, only if that worked, for `sr_frame_update`, and only if both
-/// worked [`guard_table`]: the count of vectors made finite. Any refusal or failure returns before
+/// worked [`guard_table`]: the count of remap spans repaired. Any refusal or failure returns before
 /// the next step, so a failed hook leaves the image as it is.
 ///
 /// # Safety
@@ -613,13 +609,14 @@ mod tests {
         assert_eq!(m.0, before, "verify reads only");
         // SAFETY: the buffer is the image.
         let written = unsafe { guard_table(m.base(), &TABLE) };
-        assert_eq!(written, 4);
+        assert_eq!(written, 2);
         assert_eq!(
             m.get::<[f32; 4]>(TABLE.ultra_remap[1]),
             [0.0, 0.5, 0.0, 0.0]
         );
-        assert_eq!(m.get::<[f32; 4]>(TABLE.ultra_roughness[0]), SAFE_ROUGHNESS);
-        assert_eq!(m.get::<[f32; 4]>(TABLE.ultra_roughness[1]), SAFE_ROUGHNESS);
+        for rva in TABLE.ultra_roughness {
+            assert_eq!(m.get::<[f32; 4]>(rva), STOCK_VEC);
+        }
         assert_eq!(m.get::<[f32; 4]>(TABLE.ultra_remap[0]), SAFE_REMAP);
         assert_eq!(m.get::<[f32; 4]>(TABLE.ultra_remap[2]), SAFE_REMAP);
     }
@@ -684,7 +681,7 @@ mod tests {
         assert!(r.unwrap_err().contains("sr_frame_update"));
         assert_eq!(m.0, before);
 
-        // Both placed: the five vectors are made finite, destroy first.
+        // Both placed: only the three remaps are repaired, destroy first.
         let m = Image::stock();
         let mut asked = Vec::new();
         // SAFETY: as above.
@@ -694,16 +691,48 @@ mod tests {
                 Ok(())
             })
         };
-        assert_eq!(r, Ok(5));
+        assert_eq!(r, Ok(3));
         assert_eq!(asked, [Hook::Destroy, Hook::FrameUpdate]);
-        assert_eq!(m.get::<[f32; 4]>(TABLE.ultra_roughness[0]), SAFE_ROUGHNESS);
-        assert_eq!(m.get::<[f32; 4]>(TABLE.ultra_remap[2]), SAFE_REMAP);
-        // Nothing but the five vectors changed.
-        let stock = Image::stock();
-        let diff = (0..SIZE)
-            .filter(|&i| m.get::<u8>(i) != stock.get::<u8>(i))
-            .count();
-        assert!(diff <= 5 * 16, "{diff} bytes changed");
+        let mut expected = Image::stock();
+        for rva in TABLE.ultra_remap {
+            expected.put(rva, SAFE_REMAP);
+        }
+        assert_eq!(m.0, expected.0, "only the three remaps may change");
+        // SAFETY: the same test image, now with non-stock remaps.
+        assert_eq!(unsafe { guard_table(m.base(), &TABLE) }, 0);
+        assert_eq!(m.0, expected.0);
+    }
+
+    #[test]
+    fn roughness_uses_the_titles_fallback_only_after_clamping() {
+        // Model the fill at title+0x358e8dc. VMINPS picks the limit on
+        // unordered inputs. Moving the (1, 2) fallback ahead of it changes
+        // the reciprocal even for ordinary finite inputs.
+        fn reciprocal(row: [f32; 4], limits: [f32; 2]) -> f32 {
+            let clamp = |x, limit| if x < limit { x } else { limit };
+            let mut lo = clamp(row[0], limits[0]);
+            let mut hi = clamp(row[1], limits[1]);
+            if lo == 1.0 && hi == 1.0 {
+                hi = 2.0;
+            }
+            if lo >= hi {
+                lo = hi - 0.00001;
+            }
+            (hi - lo).recip()
+        }
+
+        let m = Image::stock();
+        // SAFETY: the test buffer holds the whole table.
+        unsafe { guard_table(m.base(), &TABLE) };
+        for rva in TABLE.ultra_roughness {
+            let row = m.get::<[f32; 4]>(rva);
+            assert_eq!(reciprocal(row, [1.0, 2.0]), 1.0);
+            assert_eq!(reciprocal(row, [1.0, 1.5]), 1.0);
+            assert_eq!(reciprocal(row, [0.5, 1.5]), 2.0);
+            assert_eq!(reciprocal(row, [0.0, 0.0]), 0.00001_f32.recip());
+            assert!(reciprocal(row, [1.0, f32::NAN]).is_nan());
+            assert!(reciprocal(row, [1.0, f32::NEG_INFINITY]).is_nan());
+        }
     }
 
     #[test]
@@ -716,10 +745,9 @@ mod tests {
     }
 
     #[test]
-    fn the_safe_vectors_are_finite_and_divide() {
-        for v in [SAFE_ROUGHNESS, SAFE_REMAP] {
-            assert!(v.iter().all(|x| x.is_finite()));
-        }
+    fn the_safe_remap_is_finite_and_divides() {
+        assert!(SAFE_REMAP.iter().all(|x| x.is_finite()));
+        assert!((SAFE_REMAP[1] - SAFE_REMAP[0]).recip().is_finite());
         // What the title's fill takes the reciprocal of: the remap's high minus its low.
         assert_ne!(SAFE_REMAP[1] - SAFE_REMAP[0], 0.0);
         assert_eq!(
@@ -727,7 +755,7 @@ mod tests {
             0.0,
             "the stock vector divides by zero"
         );
-        assert_ne!(SAFE_ROUGHNESS, STOCK_VEC);
+        assert_ne!(SAFE_REMAP, STOCK_VEC);
     }
 
     #[test]

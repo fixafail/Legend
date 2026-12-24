@@ -3038,7 +3038,7 @@ unsafe extern "C" fn q3_destroy(_regs: *mut larp_loader::callhook::Regs) {
 /// `larp_hle::q3_guard`, table `larp_game::hooks::Q3Guard`), in the image at `base`, if it is a
 /// build we have the table for. All or nothing: every address and byte of the table is checked
 /// first, then `sr_destroy` (the hook that stops the double free) and `sr_frame_update` are hooked,
-/// and only then is the Ultra row of the title's table made finite and the guard armed. Any
+/// and only then are the three Ultra remap spans repaired and the guard armed. Any
 /// difference or failure leaves the title exactly as it is, with one line in the log. Call before
 /// the title runs.
 pub fn q3_guard(blake3_hex: &str, base: usize) {
@@ -3073,7 +3073,7 @@ pub fn q3_guard(blake3_hex: &str, base: usize) {
     let (u, d) = (&t.sr_frame_update, &t.sr_destroy);
     match larp_hle::q3_guard::arm(base, t) {
         Ok(()) => tracing::info!(
-            "Q3 guard: on ({made} of the Ultra row's 5 vectors made finite; sr_frame_update at title+{:#x} and sr_destroy at title+{:#x} hooked)",
+            "Q3 guard: on ({made} of the Ultra row's 3 remap spans repaired; sr_frame_update at title+{:#x} and sr_destroy at title+{:#x} hooked)",
             u.rva,
             d.rva
         ),
