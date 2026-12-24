@@ -1282,35 +1282,18 @@ pub struct SpatialAudioInit {
     pub force_stereo_rva: usize,
 }
 
-/// Binary-verified audio anti-crackle patches and real-time audio thread hook
-/// (`apps/larp` `hooks.rs` `audio_anti_crackle`).
+/// Legend[FAC] (FiXaFAiL): the user-configurable spatial ring is the
+/// only title change owned by this setting.
 ///
-/// 1. `aud_spatial_init_q` hardcodes `this+0xE10 = 4` (21.33 ms ring); every
+/// The title hardcodes the ring to four blocks (21.33 ms). Every
 ///    allocation (`total_samples`, `total_bytes`) and prefill (`count - 1`)
 ///    derives dynamically from `this+0xE10`. Patching the imm32 resizes the
 ///    output ring buffer cleanly for low-spec CPUs / Bluetooth / USB DACs.
-/// 2. `FUN_1443a6420` sets `g_aud_async_mix_mode = 2`, offloading mixing onto
-///    normal-priority RAGE job workers with `Sleep(2)` + `WaitForSingleObject`
-///    (priority inversion). Patching `2 -> 0` activates the title's built-in
-///    inline mix path on the real-time audio thread.
-/// 3. `FUN_1443ae310` compares `frameCount * 4` vs buffered bytes with
-///    `cmp rcx, rax; jnc +0x14` (`48 39 C1 73 14`), dropping a block on exact
-///    equality. Patching `0x73 -> 0x77` (`ja +0x14`) fixes the off-by-one drop.
-/// 4. Title audio thread `FUN_141e95040` is detoured to enter MMCSS
-///    `"Pro Audio"` (`AVRT_PRIORITY_CRITICAL`) and disable EcoQoS throttling.
 #[derive(Debug, Clone, Copy)]
 pub struct AudioAntiCrackle {
     /// `mov dword ptr [rcx + 0xE10], 4` inside `aud_spatial_init_q`.
     pub buffer_count_rva: usize,
     pub buffer_count_bytes: [u8; 10],
-    /// `mov dword ptr [rip + ...], 2` inside `FUN_1443a6420`.
-    pub inline_mix_rva: usize,
-    pub inline_mix_bytes: [u8; 10],
-    /// `cmp rcx, rax; jnc +0x14` inside `FUN_1443ae310`.
-    pub underrun_cmp_rva: usize,
-    pub underrun_cmp_bytes: [u8; 5],
-    /// Title audio thread routine (`FUN_141e95040(engine)`).
-    pub audio_thread: Function,
 }
 
 /// The title's fence wait and its default comparison helper.
@@ -2174,18 +2157,6 @@ const HOOKS: &[Hooks] = &[Hooks {
         // mov dword ptr [rcx + 0xE10], 4
         buffer_count_rva: 0x1E7_F5BD,
         buffer_count_bytes: [0xC7, 0x81, 0x10, 0x0E, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00],
-        // mov dword ptr [rip + 0x57434A1], 2 (title+0x9AE_9988)
-        inline_mix_rva: 0x43A_64DD,
-        inline_mix_bytes: [0xC7, 0x05, 0xA1, 0x34, 0x74, 0x05, 0x02, 0x00, 0x00, 0x00],
-        // cmp rcx, rax; jnc +0x14
-        underrun_cmp_rva: 0x43A_E4A5,
-        underrun_cmp_bytes: [0x48, 0x39, 0xC1, 0x73, 0x14],
-        // push r15, r14, r13, r12, rsi, rdi, rbp, rbx (12 bytes, no RIP-relative operands).
-        audio_thread: Function {
-            rva: 0x1E9_5040,
-            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
-            rip_relative: &[],
-        },
     }),
     first_person: Some(FirstPerson {
         // push r15, r14, rsi, rdi, rbx.
@@ -2372,21 +2343,17 @@ mod tests {
     }
 
     #[test]
-    fn audio_anti_crackle_entries_meet_patch_and_detour_invariants() {
+    fn audio_ring_setting_only_describes_the_output_count() {
         for h in HOOKS {
             let Some(a) = h.audio_anti_crackle else { continue };
             assert_eq!(&a.buffer_count_bytes[6..10], &4u32.to_le_bytes());
-            assert_eq!(&a.inline_mix_bytes[6..10], &2u32.to_le_bytes());
-            assert_eq!(a.underrun_cmp_bytes[3], 0x73, "jnc short opcode");
-            assert!((5..=19).contains(&a.audio_thread.entry.len()));
-            assert!(a.audio_thread.rip_relative.is_empty());
+            let AudioAntiCrackle { buffer_count_rva, buffer_count_bytes } = a;
+            assert_ne!(buffer_count_rva, 0);
+            assert_eq!(buffer_count_bytes[..6], [0xc7, 0x81, 0x10, 0x0e, 0, 0]);
         }
         let a = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
             .and_then(|h| h.audio_anti_crackle)
             .expect("1.0.2.1 audio_anti_crackle entry");
         assert_eq!(a.buffer_count_rva, 0x1E7_F5BD);
-        assert_eq!(a.inline_mix_rva, 0x43A_64DD);
-        assert_eq!(a.underrun_cmp_rva, 0x43A_E4A5);
-        assert_eq!(a.audio_thread.rva, 0x1E9_5040);
     }
 }

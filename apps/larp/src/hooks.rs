@@ -262,19 +262,6 @@ pub fn spatial_audio_init(blake3_hex: &str, base: usize) {
     }
 }
 
-/// Displaced prologue trampoline for the title's real-time audio thread (`FUN_141e95040`).
-static AUDIO_THREAD_ORIG: AtomicUsize = AtomicUsize::new(0);
-
-extern "system" fn audio_thread_entry(engine: usize) {
-    // Enter Windows MMCSS "Pro Audio" (AVRT_PRIORITY_CRITICAL) and opt out of
-    // EcoQoS throttling for the lifetime of the title's real-time audio thread.
-    let _pro_audio = larp_hle::modules::audio::enter_pro_audio_thread(true);
-    // SAFETY: trampoline runs the displaced non-RIP-relative prologue of `FUN_141e95040`.
-    let original: extern "system" fn(usize) =
-        unsafe { std::mem::transmute(AUDIO_THREAD_ORIG.load(Ordering::Acquire)) };
-    original(engine);
-}
-
 /// Parses an explicit audio buffer token (`low`/`normal`/`high`/`safe`, `XXms`,
 /// or a numeric block/ms value) into a clamped 256-sample block count (`4..=36`,
 /// i.e. `21.3 ms .. 192.0 ms` at 48 kHz). Returns `None` for `default`/`auto`/invalid.
@@ -349,15 +336,8 @@ fn resolve_audio_buffer_blocks(
     }
 }
 
-/// Applies binary-verified audio anti-crackle patches (`larp_game::hooks::AudioAntiCrackle`):
-/// 1. Resizes the spatial audio ring buffer from hardcoded 4 blocks (21.3 ms) to the
-///    configured/auto-sized depth (`LARP_AUDIO_BUFFER` / `[layer] audio_buffer`).
-/// 2. Switches async audio job offload (`Sleep(2)` + normal-priority RAGE worker
-///    priority inversion) to the title's built-in inline mix path on the RT audio thread
-///    (unless `LARP_AUDIO_INLINE=0`).
-/// 3. Fixes the off-by-one `>=` underrun comparison (`jnc` -> `ja`) in `FUN_1443ae310`.
-/// 4. Detours the title's audio thread entry (`FUN_141e95040`) to register MMCSS
-///    `"Pro Audio"` (`AVRT_PRIORITY_CRITICAL`) and disable EcoQoS throttling.
+/// Legend[FAC] (FiXaFAiL): change only the requested spatial ring depth.
+/// Leave the title's mixer, underrun handling and thread entry intact.
 pub fn audio_anti_crackle(blake3_hex: &str, base: usize, settings: &std::path::Path) {
     let Some(spec) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.audio_anti_crackle) else {
         tracing::debug!("hook: none for this build (audio anti-crackle)");
@@ -390,70 +370,15 @@ pub fn audio_anti_crackle(blake3_hex: &str, base: usize, settings: &std::path::P
         }
     }
 
-    let inline_wanted = !std::env::var("LARP_AUDIO_INLINE").is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        )
-    });
-    let mut inline_patched = false;
-    if inline_wanted {
-        let mut new_bytes = spec.inline_mix_bytes;
-        new_bytes[6..10].copy_from_slice(&0u32.to_le_bytes());
-        // SAFETY: exact 10-byte `mov dword ptr [rip + ...], 2` -> `0`, checked before write.
-        match unsafe { larp_loader::patch(base + spec.inline_mix_rva, &spec.inline_mix_bytes, &new_bytes) } {
-            Ok(()) => inline_patched = true,
-            Err(e) => tracing::warn!(
-                "hook: audio inline mix at title+{:#x} not patched: {e}",
-                spec.inline_mix_rva
-            ),
-        }
-    }
-
-    let mut underrun_patched = false;
-    let mut new_cmp = spec.underrun_cmp_bytes;
-    new_cmp[3] = 0x77; // jnc (0x73) -> ja (0x77)
-    // SAFETY: exact 5-byte `cmp rcx, rax; jnc +0x14` -> `ja +0x14`, checked before write.
-    match unsafe { larp_loader::patch(base + spec.underrun_cmp_rva, &spec.underrun_cmp_bytes, &new_cmp) } {
-        Ok(()) => underrun_patched = true,
-        Err(e) => tracing::warn!(
-            "hook: audio underrun compare at title+{:#x} not patched: {e}",
-            spec.underrun_cmp_rva
-        ),
-    }
-
-    let f = &spec.audio_thread;
-    let pro_audio_hooked = match unsafe {
-        larp_loader::detour(
-            base + f.rva,
-            f.entry,
-            f.rip_relative,
-            audio_thread_entry as *const () as usize,
-            &AUDIO_THREAD_ORIG,
-        )
-    } {
-        Ok(()) => true,
-        Err(e) => {
-            tracing::warn!(
-                "hook: audio thread Pro Audio MMCSS detour at title+{:#x} not placed: {e}",
-                f.rva
-            );
-            false
-        }
-    };
-
     let applied_blocks = if buffer_patched { blocks } else { 4 };
     let buffer_ms = f64::from(applied_blocks) * 256.0 / 48.0;
     tracing::info!(
         blocks = applied_blocks,
         ms = format_args!("{buffer_ms:.1}"),
         source,
-        inline_mix = inline_patched,
-        underrun_fix = underrun_patched,
-        pro_audio_mmcss = pro_audio_hooked,
         title_cores,
         ram_gib = ram_bytes >> 30,
-        "audio anti-crackle active (LARP_AUDIO_BUFFER, LARP_AUDIO_INLINE)"
+        "spatial audio output ring (title mixer and underrun policy unchanged)"
     );
 }
 
