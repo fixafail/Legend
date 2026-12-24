@@ -1413,7 +1413,6 @@ pub struct Hooks {
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub audio_anti_crackle: Option<AudioAntiCrackle>,
-    pub camera_arc: Option<CameraArc>,
     pub first_person: Option<FirstPerson>,
     pub q3_guard: Option<Q3Guard>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
@@ -2188,7 +2187,6 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[],
         },
     }),
-    camera_arc: Some(CameraArc { branch: 0x87_52D4, interpolate: 0x87_5600, mask: 0x5FC_6F4C }),
     first_person: Some(FirstPerson {
         // push r15, r14, rsi, rdi, rbx.
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
@@ -2315,14 +2313,6 @@ pub struct ReflectionGrid {
     /// Where the opaque reflections pick their ray pre-pass with screen-space steps, made to pick
     /// the one without them.
     pub screen_space: Load,
-}
-
-/// Previous-frame camera limit, interpolation entry and float magnitude mask.
-#[derive(Debug, Clone, Copy)]
-pub struct CameraArc {
-    pub branch: usize,
-    pub interpolate: usize,
-    pub mask: usize,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
