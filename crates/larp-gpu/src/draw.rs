@@ -2353,6 +2353,46 @@ mod joined_in_place_tests {
     use super::joined;
 
     #[test]
+    fn watched_changes_match_exact_search_at_boundaries_and_folded_addresses() {
+        const PAGE: u64 = 1 << 20;
+        const TURN: u64 = 2048 * PAGE;
+        let points = [
+            0, 1, PAGE - 1, PAGE, PAGE + 1, TURN - 1, TURN, TURN + 1, TURN * 2, u64::MAX - 1, u64::MAX,
+        ];
+        for &a in &points {
+            for &b in &points {
+                let changes = joined(vec![(a.min(b), a.max(b)), (PAGE, PAGE + 1)]);
+                let hit = super::changed_watch(&changes);
+                for &x in &points {
+                    for &y in &points {
+                        let watch = (x.min(y), x.max(y));
+                        assert_eq!(hit(watch), super::meets(&changes, watch), "{changes:?} {watch:?}");
+                    }
+                }
+            }
+        }
+        assert!(!super::changed_watch(&[])((0, u64::MAX)));
+    }
+
+    #[test]
+    fn watched_changes_match_linear_intersection_under_churn() {
+        let mut state = 0x4ab3_0192_73a9_15ff_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let start = (state >> 29) << 2;
+            (start, start + 1 + (state & 0x001f_ffff))
+        };
+        for _ in 0..32 {
+            let raw: Vec<_> = (0..128).map(|_| next()).collect();
+            let changes = joined(raw.clone());
+            let hit = super::changed_watch(&changes);
+            for watch in raw.iter().copied().chain((0..256).map(|_| next())) {
+                assert_eq!(hit(watch), raw.iter().any(|&(a, b)| a < watch.1 && watch.0 < b));
+            }
+        }
+    }
+
+    #[test]
     fn joins_overlapping_adjacent_and_nested_ranges_in_place() {
         let mut ranges = Vec::with_capacity(16);
         ranges.extend([
@@ -2386,6 +2426,35 @@ fn meets(joined: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
     let k = joined.partition_point(|r| r.1 <= start);
     joined.get(k).is_some_and(|r| r.0 < end)
 }
+
+// Legend[FAC] (FiXaFAiL): rule out disjoint pages before searching the
+// changes for each watched buffer. Only the current batch is summarized.
+// Folding the address and including the last endpoint can add candidates,
+// never remove them. Cross-page watches still take the exact path.
+fn changed_watch(changes: &[(u64, u64)]) -> impl Fn((u64, u64)) -> bool + '_ {
+    const SHIFT: u32 = 20;
+    const PAGES: usize = 2048;
+    let mut dirty = [false; PAGES];
+    let mut remaining = PAGES as u64;
+    for &(from, to) in changes {
+        let first = from >> SHIFT;
+        let last = to >> SHIFT;
+        // Bound the work even for a whole-heap change.
+        if last < first || last - first >= remaining {
+            dirty.fill(true);
+            break;
+        }
+        remaining -= last - first + 1;
+        for page in first..=last {
+            dirty[page as usize % PAGES] = true;
+        }
+    }
+    move |watch: (u64, u64)| {
+        let page = watch.0 >> SHIFT;
+        (page != watch.1 >> SHIFT || dirty[page as usize % PAGES]) && meets(changes, watch)
+    }
+}
+
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 /// Every draw and dispatch counted in [`DROPPED`] since the start, never
 /// taken back (the performance panel's integrity row, [`dropped_total`]).
@@ -4684,8 +4753,9 @@ impl State {
                 let released = slots.len();
                 if !changes.is_empty() {
                     let changes = joined(changes);
+                    let hit = changed_watch(&changes);
                     for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
+                        if hit(*watch) {
                             slots.extend(at.iter().copied());
                         }
                     }
