@@ -3466,13 +3466,42 @@ fn layer_scratch(len: u64) -> Option<ID3D12Resource> {
     buffer(len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")
 }
 
+// Legend[FAC] (FiXaFAiL): if a disjoint batch does not fit, retry once
+// with just its largest layer range. The existing per-build overlap check
+// sees the shared address and orders reuse with a UAV barrier. Never
+// alias title memory, change inputs or publish partial offsets on failure.
+type ScratchSlot = (Result<u64, u64>, u64, u64);
+
+fn batch_scratch<T>(
+    len: u64,
+    slots: &mut [ScratchSlot],
+    mut allocate: impl FnMut(u64) -> Option<T>,
+    can_retry: impl FnOnce() -> bool,
+) -> Option<T> {
+    if let Some(full) = allocate(len) {
+        return Some(full);
+    }
+    let largest = slots.iter().filter(|s| s.0.is_err()).map(|s| s.1).max()?;
+    let smaller = largest.max(1).checked_next_multiple_of(256)?;
+    if smaller >= len || !can_retry() {
+        return None;
+    }
+    let buffer = allocate(smaller)?;
+    for (at, ..) in slots {
+        if at.is_err() {
+            *at = Err(0);
+        }
+    }
+    tracing::warn!(len, smaller, "ray tracing: sharing scratch after allocation failure");
+    Some(buffer)
+}
 /// Record jobs on the host list. The allocator lets the test exercise rollback without exhausting VRAM.
 fn record_jobs(
     ready: &Ready,
     l: &HostList,
     mut jobs: Vec<Job>,
     rehydrate: bool,
-    make_scratch: impl FnOnce(u64) -> Option<ID3D12Resource>,
+    make_scratch: impl FnMut(u64) -> Option<ID3D12Resource>,
 ) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.cmd().cast::<ID3D12GraphicsCommandList4>() else { return false };
@@ -3648,7 +3677,7 @@ fn record_jobs(
     // offset in it, for a rehydrate).
     // Each built structure's scratch position (Ok(title_gpu) or Err(layer_offset)),
     // scratch byte size, and destination byte size, paired with `descs`.
-    let mut scratch_at: Vec<(Result<u64, u64>, u64, u64)> = Vec::new();
+    let mut scratch_at: Vec<ScratchSlot> = Vec::new();
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
@@ -3923,7 +3952,10 @@ fn record_jobs(
     let scratch = if scratch_len == 0 {
         None
     } else {
-        let made = make_scratch(scratch_len);
+        let made = batch_scratch(scratch_len, &mut scratch_at, make_scratch, || {
+            // SAFETY: query only, with the live host device.
+            host().is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason().is_ok() })
+        });
         if made.is_none() {
             // The builds that need it are not recorded, nor any later build of the call on a
             // structure one of them builds ([`unbuilt`]). Their entries in the map go back to
@@ -4146,6 +4178,63 @@ fn instance_write_survives_rejected_builds() {
     assert_eq!(results, [true, true, true, true, false]);
 }
 
+#[test]
+#[ignore = "requires an isolated D3D12 process with DXR 1.1"]
+fn compact_scratch_records_both_builds_when_the_batch_does_not_fit() {
+    let host = host().unwrap();
+    let ready = make_ready().unwrap();
+    let source = buffer(256, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "test instances").unwrap();
+    // SAFETY: as above, only record and check ownership. Do not execute synthetic input.
+    let gpu = unsafe { source.GetGPUVirtualAddress() };
+    let list = host.new_list_for(true).unwrap();
+    let mut jobs = Vec::new();
+    for count in [1, 1] {
+        let mut job = Job {
+            dest: 0,
+            top: true,
+            flags: 0,
+            count,
+            geometries: vec![],
+            decodes: vec![],
+            positions: vec![],
+            transforms: vec![],
+            instances: (count != 0).then_some((gpu, 0)),
+            array: None,
+            info: Default::default(),
+            block: None,
+            placed_cap: None,
+            span: None,
+            scratch: None,
+            posts: vec![],
+            #[cfg(feature = "diagnostics")]
+            described: vec![],
+            #[cfg(feature = "diagnostics")]
+            sources: vec![],
+        };
+        size_job(&ready, &mut job);
+        let size = job.info.ResultDataMaxSizeInBytes;
+        assert!(size > 0);
+        let dest = buffer(size, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, "test AS").unwrap();
+        // SAFETY: the build owns the destination.
+        let address = unsafe { dest.GetGPUVirtualAddress() };
+        job.dest = address;
+        job.block = Some((dest, address));
+        jobs.push(job);
+    }
+    let before = C[C_TOPS].load(Ordering::Relaxed);
+    let lost = C[C_SCRATCH_LOST].load(Ordering::Relaxed);
+    let mut calls = Vec::new();
+    record_jobs(&ready, &list, jobs, false, |len| {
+        calls.push(len);
+        if calls.len() == 1 { None } else { layer_scratch(len) }
+    });
+    list.close();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], calls[1] * 2);
+    assert_eq!(C[C_TOPS].load(Ordering::Relaxed) - before, 2);
+    assert_eq!(C[C_SCRATCH_LOST].load(Ordering::Relaxed), lost);
+    assert!(crate::host::test_rt_order(&list));
+}
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
 
@@ -6168,6 +6257,29 @@ mod live_parts_tests {
         assert!(unsafe { blob.GetBufferSize() } > 0);
     }
 
+    #[test]
+    fn scratch_retry_is_atomic_and_orders_only_real_overlap() {
+        use super::{batch_needs_barrier, batch_scratch};
+        let original = [(Err(0), 513, 10), (Ok(8192), 4096, 10), (Err(768), 1, 10)];
+        let mut slots = original;
+        for live in [false, true] {
+            let mut attempts = vec![];
+            let failed = batch_scratch(1024, &mut slots, |n| { attempts.push(n); None::<()> }, || live);
+            assert!(failed.is_none());
+            assert_eq!(attempts, if live { vec![1024, 768] } else { vec![1024] });
+            assert_eq!(slots, original);
+        }
+        assert_eq!(batch_scratch(1024, &mut slots, Some, || panic!()), Some(1024));
+        assert_eq!(slots, original);
+        assert_eq!(batch_scratch(1024, &mut slots, |n| (n <= 768).then_some(n), || true), Some(768));
+        assert_eq!(slots, [original[0], original[1], (Err(0), 1, 10)]);
+        let (mut uses, mut dests) = (Vec::new(), Vec::new());
+        for (i, (at, need, size)) in slots.into_iter().enumerate() {
+            let start = at.unwrap_or_else(|off| 256 + off);
+            let dest = 16384 + i as u64 * 256;
+            assert_eq!(batch_needs_barrier(&mut uses, &mut dests, (start, start+need), (dest, dest+size)), i == 2);
+        }
+    }
     /// A build the title gave too little scratch takes the layer's and is counted; it is not lost.
     #[test]
     fn a_build_with_too_little_scratch_of_the_title_takes_the_layers() {
