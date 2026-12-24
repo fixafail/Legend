@@ -155,7 +155,7 @@ enum QuadN {
     Pixels2,
     Pixels3,
     Pixels4,
-    /// Per frame: of those, drawn with the variant, drawn whole, and with a
+    /// Per frame: of those, drawn with the variant, failed, and with a
     /// pixel of only some of its samples; draws not recorded (no pixel).
     Variant,
     Failed,
