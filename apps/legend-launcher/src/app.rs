@@ -756,8 +756,13 @@ impl LegendApp {
         }
     }
 
+    // Legend[FAC] (FiXaFAiL): the same guard protects direct calls and the reset button.
+    fn keeps_original_profile(&self) -> bool {
+        self.hw.is_low_vram_gpu() && self.cfg.original_on_small_card
+    }
+
     fn apply_selected_preset(&mut self, preset: HardwarePreset) {
-        if self.probe_pending() || !preset.available(&self.hw) {
+        if self.probe_pending() || self.keeps_original_profile() || !preset.available(&self.hw) {
             return;
         }
         apply_preset(preset, &self.hw, &mut self.cfg, &mut self.gfx);
@@ -1987,7 +1992,7 @@ impl LegendApp {
             ui.add_space(6.0);
 
             ui.spacing_mut().item_spacing.y = 4.0;
-            if self.hw.is_low_vram_gpu() && self.cfg.original_on_small_card {
+            if self.keeps_original_profile() {
                 ui.label(self.lang.original_small_card().1);
                 return;
             }
@@ -2193,7 +2198,7 @@ impl LegendApp {
                             });
                             ui.end_row();
 
-                            let original = self.hw.is_low_vram_gpu() && self.cfg.original_on_small_card;
+                            let original = self.keeps_original_profile();
                             let res_choices = if original {
                                 crate::settings_ini::RESOLUTION_CHOICES.to_vec()
                             } else {
@@ -2529,10 +2534,10 @@ impl LegendApp {
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             let target = format!("Target: {}", self.ini_path.display());
-            if steel_button(ui, s.gfx_reset_auto)
-                .on_hover_text(&target)
-                .clicked()
-            {
+            let reset = ui.add_enabled_ui(!self.keeps_original_profile(), |ui| {
+                steel_button(ui, s.gfx_reset_auto).on_hover_text(&target).clicked()
+            });
+            if reset.inner {
                 self.apply_selected_preset(HardwarePreset::AutoRecommended);
             }
             if steel_button(ui, s.gfx_reload)
@@ -5380,6 +5385,21 @@ mod layout_tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    #[test]
+    fn auto_reset_cannot_claim_a_preset_when_the_original_is_selected() {
+        let (mut app, root) = app_in("reset_original", nvidia_missing_dlls(8));
+        crate::settings_ini::select_small_card_profile(true, &app.hw, &mut app.cfg, &mut app.gfx);
+        assert!(app.save_all());
+        app.cfg.active_preset_revision = 0;
+        app.status_line = "previous".to_owned();
+        app.apply_selected_preset(HardwarePreset::AutoRecommended);
+        assert_eq!(app.status_line, "previous");
+        assert_eq!(app.cfg.active_preset_revision, 0);
+        assert!(app.preset_unsaved.is_none());
+        assert_eq!(app.cfg.console, ConsoleProfile::SeriesX);
+        assert!(saved_cfg(&app).original_on_small_card);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
     #[test]
     fn original_profile_and_f10_graphics_survive_two_saves() {
         let (mut app, root) = app_in("original_x", nvidia_missing_dlls(8));

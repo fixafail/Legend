@@ -516,8 +516,10 @@ pub(crate) fn pressure_tick(frame: u64) {
             room_refusals,
             card_over,
             protect_near,
-            "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE} (0: as the title \
-             chooses); the nearest keep their detail longest"
+            // Legend[FAC] (FiXaFAiL): pressure alone is not evidence of an actual mip drop.
+            adaptive_mips = PROTECT_SMALL.load(Relaxed),
+            manual_drop = texture_drop(),
+            "streaming pressure: level {level} of {MOST_PRESSURE}"
         );
     }
 }
