@@ -158,7 +158,7 @@ enum QuadN {
     /// Per frame: of those, drawn with the variant, drawn whole, and with a
     /// pixel of only some of its samples; draws not recorded (no pixel).
     Variant,
-    Whole,
+    Failed,
     Partial,
     Skipped,
     /// Since the start: pixel programs' variants translated, of programs the
@@ -234,14 +234,13 @@ fn quad_report(frames: f64) {
     let take = |n: QuadN| QUAD[n as usize].swap(0, Ordering::Relaxed) as f64 / frames;
     let [set, other, reset, used] = [Set, SetOther, ResetUnused, UsedSets].map(take);
     let [p0, p1, p2, p3, p4] = [Pixels0, Pixels1, Pixels2, Pixels3, Pixels4].map(take);
-    let [variant, whole, partial, skipped] = [Variant, Whole, Partial, Skipped].map(take);
+    let [variant, failed, partial, skipped] = [Variant, Failed, Partial, Skipped].map(take);
     let total = |n: QuadN| QUAD[n as usize].load(Ordering::Relaxed);
     tracing::debug!(
         "  quad sample mask, per frame: {set:.1} set ({other:.1} not all enabled, {used:.1} of those used by a draw, \
          {reset:.1} put back by a pipeline set before any draw used them); draws with a mask other than their \
          pipeline's: {:.1} by the pixels of the quad enabled: 1 {p1:.1}, 2 {p2:.1}, 3 {p3:.1}, 4 (fewer samples) \
-         {p4:.1}, none {p0:.1} (drawn for their stores); {variant:.1} drawn with the variant, {whole:.1} drawn whole \
-         (its variant not made yet, or none), {partial:.1} with a pixel of only some of its samples enabled (drawn as \
+         {p4:.1}, none {p0:.1} (drawn for their stores); {variant:.1} drawn with the variant, {failed:.1} failed variants, {partial:.1} with a pixel of only some of its samples enabled (drawn as \
          all of them); {skipped:.1} draws not recorded (no pixel enabled); since the start: {} pixel programs' \
          variants translated ({} of programs the console depth-tests before they run, {} of those storing through \
          views, which the variant runs for pixels the depth test rejects), {} variant pipelines made ({} given a pixel \
@@ -3204,15 +3203,14 @@ impl State {
     /// The host pipeline a draw with `p`, the bound pipeline's, runs with:
     /// its quad mask variant (`crate::pipeline::quad_pipeline`) when the quad
     /// sample mask leaves out pixels of the quad, with their bits for its
-    /// pixel stage; `p` itself otherwise, and while the variant is being made
-    /// or when it cannot be (drawn whole, as without the mask).
-    fn quad_pipeline<'p>(&mut self, p: &'p HostPipeline) -> &'p HostPipeline {
+    /// pixel stage. A failed PSO follows the same error path as a failed base.
+    fn quad_pipeline<'p>(&mut self, p: &'p HostPipeline) -> Option<&'p HostPipeline> {
         #[cfg(feature = "diagnostics")]
         if self.quad_mask.is_some() {
             self.quad_used();
         }
         let Quad::Pixels(pixels, _partial) = self.quad_class(p) else {
-            return p;
+            return Some(p);
         };
         #[cfg(feature = "diagnostics")]
         {
@@ -3227,12 +3225,14 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 quad_count(QuadN::Variant, 1);
                 self.quad_bits = pixels;
-                v
+                Some(v)
             }
             _ => {
                 #[cfg(feature = "diagnostics")]
-                quad_count(QuadN::Whole, 1);
-                p
+                quad_count(QuadN::Failed, 1);
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| tracing::error!("draw: required quad mask variant unavailable or incompatible"));
+                None
             }
         }
     }
@@ -3830,7 +3830,7 @@ impl State {
         if p.skin_resolve || self.skin.is_some() {
             self.skin_guide(list, p);
         }
-        let p = self.quad_pipeline(p);
+        let p = self.quad_pipeline(p)?;
         if !self.bind(list, p, false) {
             return None;
         }

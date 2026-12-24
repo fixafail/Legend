@@ -346,8 +346,7 @@ impl Shader {
     /// and is depth-tested after it runs
     /// (`larp_shader::emit::translate_quad_masked`). None for other stages, for
     /// a program that does not translate, and for one whose code is a
-    /// replacement's (a replacement has no variant): its draws with a quad
-    /// sample mask are drawn whole. Each is said once.
+    /// replacement's (a replacement has no variant). Report a failed PSO.
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
         timed(
             &self.quad,
@@ -356,8 +355,7 @@ impl Shader {
                     if self.stage == "pixel" {
                         tracing::warn!(
                             hash = %self.hash,
-                            "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
-                             mask are drawn whole"
+                            "quad mask variant: none for a replaced pixel program"
                         );
                     }
                     return None;
@@ -383,7 +381,7 @@ impl Shader {
                         tracing::warn!(
                             hash = %self.hash,
                             error = %e,
-                            "quad mask variant: does not translate, draws with a quad sample mask are drawn whole"
+                            "quad mask variant: does not translate"
                         );
                         None
                     }
@@ -740,14 +738,13 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
 /// program's variant in place of the program (`Shader::quad_translated`), or a
 /// pixel stage that kills by the mask where it has none, and the sample mask
-/// all enabled (the quad mask takes the pipeline's place). Queued on first use;
-/// `None` while it is being made, or if it cannot be made.
+/// all enabled. A draw needs the actual variant. None means creation failed.
 pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
     let p = pipeline(this);
-    make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+    make::masked(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
 }
 
 /// The direct variant of a compute pipeline's host pipeline (`crate::direct`): its program's

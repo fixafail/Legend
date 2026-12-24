@@ -230,9 +230,7 @@ impl Pending {
         // A quad mask variant is kept once made, under the same commit
         // guard as the drawn ones: the runs list a few hundred
         // (`super::created::note_quad`) and make them while the title is
-        // held; released there, each was made again at its first draw, and
-        // drawn whole with its base pipeline until then ([`ready`]), which
-        // shows (dithered clouds flickering).
+        // held. Releasing there would leave the first masked draw waiting.
         let keep_quad = !compute && keeps_quad_variant(self.quad(), commit_low);
         // One the title created during its world's load (`LARP_KEEP_WORLD_LOAD`)
         // is made and kept too, as if a draw had asked for it, under the same
@@ -1082,16 +1080,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             p.quad(),
             p.dropped_once.load(Ordering::Relaxed),
             pipeline_wait_budget(),
-            quad_variant_waits(),
         ) {
-            BudgetedWait::SkipQuadVariant => {
-                // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
-                // back to the already-compiled `base` pipeline while workers compile
-                // this variant in the background. Spend 0 ms of the frame's wait
-                // budget so normal pipelines keep the full budget.
-                // Count only an actual miss at this lookup. A worker can
-                // have finished between the first check and this one.
-                return quad_lookup(p.made.get(), &QUAD_PENDING);
+            BudgetedWait::Mask => {
+                // A draw can need a variant outside both sets of prior observations.
+                // Join only that pipeline. Never spend the optional drop budget on it.
+                if p.made.get().is_none() {
+                    QUAD_PENDING.fetch_add(1, Ordering::Relaxed);
+                    wait_for(p, frame);
+                }
             }
             BudgetedWait::Wait(budget) => {
                 wait_budgeted(p, frame, budget);
@@ -1137,55 +1133,26 @@ pub(crate) fn ready_direct(p: &Arc<Pending>) -> Option<&HostPipeline> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BudgetedWait {
-    SkipQuadVariant,
+    Mask,
     Wait(Duration),
     DefaultPath,
 }
 
-/// A quad mask variant that is not lasting is never waited for unless
-/// `LARP_QUAD_VARIANT_WAIT=1` ([`quad_variant_waits`]), with or without a
-/// wait budget: its draw has the base pipeline meanwhile
-/// (`draw::State::quad_pipeline`). A lasting one (its pixel program bakes
-/// into a target kept across frames) keeps the default wait: drawn whole
-/// there, the pixels the mask leaves out would stay.
+/// The mask is part of the draw. A completed base PSO cannot stand in for it.
 fn budgeted_wait(
     lasting: bool,
     is_quad_variant: bool,
     dropped_once: bool,
     budget: Option<Duration>,
-    quad_variant_waits: bool,
 ) -> BudgetedWait {
-    if lasting {
-        return BudgetedWait::DefaultPath;
-    }
-    if is_quad_variant && !quad_variant_waits {
-        return BudgetedWait::SkipQuadVariant;
+    if is_quad_variant {
+        return BudgetedWait::Mask;
     }
     match budget {
-        Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
         Some(d) if !lasting && !dropped_once => BudgetedWait::Wait(d),
         _ => BudgetedWait::DefaultPath,
     }
 }
-
-/// Whether a draw waits for its quad mask variant (`Pending::quad_of`)
-/// being made, `LARP_QUAD_VARIANT_WAIT=1` (the earlier behaviour). By
-/// default it does not: a variant not made yet is made on the thread that
-/// waits for it, the title's, a graphics compile of up to 2.7 s in one run
-/// at sea with the whole frame held. Drawn with its base pipeline meanwhile,
-/// the draw covers the pixels the mask would leave out, for the frames until
-/// the workers have made the variant.
-fn quad_variant_waits() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_QUAD_VARIANT_WAIT").as_deref() == Ok("1");
-        if on {
-            tracing::info!("pipelines: draws wait for their quad mask variant being made (LARP_QUAD_VARIANT_WAIT)");
-        }
-        on
-    })
-}
-
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     let ms = raw?.trim().parse::<u64>().ok()?;
     (ms > 0).then(|| Duration::from_millis(ms))
@@ -1279,15 +1246,17 @@ static QUAD_PENDING: AtomicU64 = AtomicU64::new(0);
 static QUAD_WAITS: AtomicU64 = AtomicU64::new(0);
 static QUAD_MAX_US: AtomicU64 = AtomicU64::new(0);
 
-/// Count only lookups still pending, not a failed build or a ready variant.
-fn quad_lookup<'a, T>(made: Option<&'a Option<T>>, pending: &AtomicU64) -> Option<&'a T> {
-    match made {
-        Some(result) => result.as_ref(),
-        None => {
-            pending.fetch_add(1, Ordering::Relaxed);
-            None
-        }
+static PROFILE_QUEUED: AtomicU64 = AtomicU64::new(0);
+static MASK_REQUESTS: AtomicU64 = AtomicU64::new(0);
+static MASK_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn masked(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    MASK_REQUESTS.fetch_add(1, Ordering::Relaxed);
+    let result = ready(p);
+    if result.is_none() && MASK_ERRORS.fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::error!(pipeline = %p.key, "quad mask PSO could not be created");
     }
+    result
 }
 static LAST_WINDOW_BLOCKED_US: AtomicU64 = AtomicU64::new(0);
 static LAST_WINDOW_BLOB: AtomicU64 = AtomicU64::new(0);
@@ -1306,6 +1275,9 @@ pub(crate) struct HitchWindow {
 /// Takes and resets the per-window pipeline hitch telemetry.
 pub(crate) fn take_hitch_window() -> HitchWindow {
     tracing::info!(
+        requests = MASK_REQUESTS.load(Ordering::Relaxed),
+        failed = MASK_ERRORS.load(Ordering::Relaxed),
+        profiled = PROFILE_QUEUED.load(Ordering::Relaxed),
         pending = QUAD_PENDING.load(Ordering::Relaxed),
         waits = QUAD_WAITS.load(Ordering::Relaxed),
         longest_us = QUAD_MAX_US.load(Ordering::Relaxed),
@@ -1772,6 +1744,17 @@ fn queue_skips_warmed(warmed: bool, world: bool) -> bool {
     warmed && !world
 }
 
+// Legend[FAC] (FiXaFAiL): measured base fingerprints, not guesses about
+// every depth-tested triangle. Start at the title's PSO creation, before
+// the first fade and even when this installation has no previous run.
+// Only a scheduling hint: no shader bytes, cache identities or draw decisions.
+fn observed_quad(key: &str) -> bool {
+    static PROFILE: OnceLock<Vec<&str>> = OnceLock::new();
+    PROFILE.get_or_init(|| {
+        include_str!("quad_profile.txt").lines()
+            .filter(|s| !s.starts_with('#') && !s.is_empty()).collect()
+    }).binary_search(&key).is_ok()
+}
 /// At the title's creation of a pipeline: the one with its key, queued for
 /// the workers. The first creation starts the listed ones ([`listed`]).
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
@@ -1807,24 +1790,21 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         }
     }
     queue(&p);
-    // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
-    // set, the world's load) has its quad mask variant queued with it, so
-    // that the hold and the load make both, and keep it (`keeps_quad_variant`,
-    // under the commit guard). Without it, on a start with no list of
-    // variants (a new install) each variant's first draw finds none: drawn
-    // whole with its base pipeline until the workers have made it
-    // (`BudgetedWait::SkipQuadVariant`, the dithered fade-in flickering), or
-    // made on the draw thread with `LARP_QUAD_VARIANT_WAIT=1`. `shared` and
-    // the queue hand back the one already queued or made, so a variant is
-    // never queued twice.
-    if quad_prewarm()
-        && !PHASES_DONE.load(Ordering::Relaxed)
-        && let Some(g) = p.graphics.as_deref()
+    if let Some(g) = p.graphics.as_deref()
         && g.takes_quad_mask()
     {
-        let q = shared(Pending::quad_of(&p));
-        if q.made.get().is_none() {
+        let profiled = KNOWN_TITLE.load(Ordering::Relaxed)
+            && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
+            && observed_quad(p.key());
+        if profiled || (quad_prewarm() && !PHASES_DONE.load(Ordering::Relaxed)) {
+            let q = shared(Pending::quad_of(&p));
+            if q.made.get().is_some() || q.queue_state.load(Ordering::Relaxed) != NOT_QUEUED {
+                return p;
+            }
             queue(&q);
+            if profiled {
+                PROFILE_QUEUED.fetch_add(1, Ordering::Relaxed);
+            }
             QUAD_AT_CREATION.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1969,19 +1949,7 @@ fn listed() {
             let p = shared(pending);
             queue(&p);
             queued += 1;
-            // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
-            // quad sample mask (the title's dithered fade-in), not only those
-            // an earlier run's draw asked a variant of. An unseen variant is
-            // not ready at its first fade-in draw: since v1.2.1 that draw is
-            // drawn whole with the base pipeline until the workers have made
-            // it (by default), or waits for it to be compiled on the draw
-            // thread, 0.3-1.8 s each (83 of one run's 93 in-play compiles),
-            // with `LARP_QUAD_VARIANT_WAIT=1`. Prewarmed, it is made here and
-            // kept (`keeps_quad_variant`), so it is ready. Guessing is why it
-            // is opt-in: #109 narrowed the startup prewarm to the variants
-            // used before, as guessed ones caused real creations on warm
-            // starts. `takes_quad_mask` keeps the guess to pipelines that can
-            // take the mask at all.
+            // On a restart, use actual history. Blanket prediction remains opt-in.
             if let Some(g) = p.graphics.as_deref()
                 && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
             {
@@ -4104,28 +4072,17 @@ mod tests {
     }
 
     #[test]
-    fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_keep_dropped_once_guard() {
-        let b = Some(Duration::from_millis(8));
-        // With LARP_QUAD_VARIANT_WAIT=1, an unset budget keeps the default path.
-        for lasting in [false, true] {
-            for is_quad in [false, true] {
-                for dropped_once in [false, true] {
-                    assert_eq!(budgeted_wait(lasting, is_quad, dropped_once, None, true), BudgetedWait::DefaultPath);
-                }
-            }
+    fn only_observed_base_keys_are_prepared_at_creation() {
+        let mut last = "";
+        for key in include_str!("quad_profile.txt").lines().filter(|s| !s.starts_with('#') && !s.is_empty()) {
+            assert_eq!(key.len(), 32);
+            assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert!(key > last && observed_quad(key));
+            assert!(!observed_quad(&quad_key(key)));
+            last = key;
         }
-        // Lasting pipelines keep the default wait path.
-        assert_eq!(budgeted_wait(true, false, false, b, true), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, true, false, b, true), BudgetedWait::DefaultPath);
-        // Non-lasting quad_mask variants skip spending wait budget (base fallback).
-        assert_eq!(budgeted_wait(false, true, false, b, true), BudgetedWait::SkipQuadVariant);
-        assert_eq!(budgeted_wait(false, true, true, b, true), BudgetedWait::SkipQuadVariant);
-        // Normal non-lasting pipelines spend budget once, then fall back to DefaultPath.
-        assert_eq!(
-            budgeted_wait(false, false, false, b, true),
-            BudgetedWait::Wait(Duration::from_millis(8))
-        );
-        assert_eq!(budgeted_wait(false, false, true, b, true), BudgetedWait::DefaultPath);
+        assert!(!last.is_empty());
+        assert!(!observed_quad("00000000000000000000000000000000"));
     }
 
     #[test]
@@ -4138,33 +4095,17 @@ mod tests {
     }
 
     #[test]
-    fn only_a_still_pending_quad_lookup_counts_as_a_compile_fallback() {
-        let pending = AtomicU64::new(0);
-        let variant = Some(42);
-        assert_eq!(quad_lookup(Some(&variant), &pending), Some(&42));
-        assert_eq!(quad_lookup::<u32>(Some(&None), &pending), None);
-        assert_eq!(pending.load(Ordering::Relaxed), 0);
-        assert_eq!(quad_lookup::<u32>(None, &pending), None);
-        assert_eq!(pending.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn quad_mask_variants_are_not_waited_for_by_default() {
-        let b = Some(Duration::from_millis(8));
-        for budget in [None, b] {
-            for dropped_once in [false, true] {
-                assert_eq!(budgeted_wait(false, true, dropped_once, budget, false), BudgetedWait::SkipQuadVariant);
-                // A lasting variant (a bake target) keeps the default wait.
-                assert_eq!(budgeted_wait(true, true, dropped_once, budget, false), BudgetedWait::DefaultPath);
+    fn quad_mask_is_required_with_and_without_draw_budget() {
+        for budget in [None, Some(Duration::from_millis(8))] {
+            for lasting in [false, true] {
+                for dropped in [false, true] {
+                    assert_eq!(budgeted_wait(lasting, true, dropped, budget), BudgetedWait::Mask);
+                    let other = if lasting || dropped { None } else { budget };
+                    assert_eq!(budgeted_wait(lasting, false, dropped, budget),
+                        other.map_or(BudgetedWait::DefaultPath, BudgetedWait::Wait));
+                }
             }
         }
-        // Other pipelines are unchanged by it.
-        assert_eq!(budgeted_wait(false, false, false, None, false), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, false, false, None, false), BudgetedWait::DefaultPath);
-        assert_eq!(
-            budgeted_wait(false, false, false, b, false),
-            BudgetedWait::Wait(Duration::from_millis(8))
-        );
     }
 
     #[test]
