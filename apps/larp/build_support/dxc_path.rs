@@ -50,3 +50,39 @@ pub(crate) fn on_path<'a>(
         .flat_map(|folder| names.iter().map(move |name| folder.join(name)))
         .find(|candidate| is_file(candidate))
 }
+
+// Legend[FAC] (FiXaFAiL): resolve the same compiler for the build and its DXIL tests.
+/// The compiler: a file's path wherever one can be told, so that it is
+/// watched (`replacements`) and the file watched is the file run.
+pub(crate) fn dxc() -> PathBuf {
+    let named = std::env::var_os("DXC").filter(|d| !d.is_empty());
+    if let Some(named) = &named
+        && !is_bare(named)
+    {
+        return named.into();
+    }
+    if cfg!(windows) && named.is_none() {
+        let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+        let mut found: Vec<PathBuf> = std::fs::read_dir(kits)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|version| version.path().join("x64").join("dxc.exe"))
+            .filter(|exe| exe.is_file())
+            .collect();
+        found.sort();
+        if let Some(newest) = found.pop() {
+            return newest;
+        }
+    }
+    // A bare name (`DXC=dxc`, or no `DXC` and no Windows Kits) is looked for
+    // on the path here, not left to the system when dxc is started: cargo
+    // watches files, so only a file found now can be watched, and a path
+    // that changes gives another one.
+    println!("cargo:rerun-if-env-changed=PATH");
+    println!("cargo:rerun-if-env-changed=PATHEXT");
+    let name = named.unwrap_or_else(|| "dxc".into());
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let pathext = cfg!(windows).then(|| std::env::var("PATHEXT").unwrap_or_default());
+    on_path(&name, &path, pathext.as_deref(), Path::is_file).unwrap_or_else(|| name.into())
+}

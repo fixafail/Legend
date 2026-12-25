@@ -120,3 +120,41 @@ fn the_file_system_answers_for_a_real_folder() {
     assert_eq!(found, Some(tools.join("dxc.exe")));
     assert_eq!(missing, None);
 }
+
+// Legend[FAC] (FiXaFAiL): check the built containers, including the independent
+// -Od path and an instrumented variant. A precise result alone leaves earlier
+// comparisons and intermediate products eligible for fast math.
+#[test]
+fn replacements_keep_strict_float_operations() {
+    let compiler = dxc_path::dxc();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace");
+    for name in [
+        "191ecaed66eea3b1.compute.dxil",
+        "nvidia-od/heap-2097152/191ecaed66eea3b1.compute.dxil",
+        "rt-counts/08e50a381bf0a55d.compute.dxil",
+        "7c649c422f6208e4.pixel.dxil",
+    ] {
+        let dump = std::process::Command::new(&compiler)
+            .arg("-dumpbin")
+            .arg(dir.join(name))
+            .output()
+            .expect("disassemble with the build compiler");
+        assert!(
+            dump.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&dump.stderr)
+        );
+        let text = std::str::from_utf8(&dump.stdout).expect("DXIL assembly");
+        assert!(text.contains("fcmp "), "{name}: missing float comparisons");
+        for line in text.lines() {
+            let code = line.split(';').next().unwrap_or_default();
+            let relaxed = code.split_ascii_whitespace().any(|token| {
+                matches!(
+                    token,
+                    "fast" | "nnan" | "ninf" | "nsz" | "arcp" | "contract" | "afn" | "reassoc"
+                )
+            });
+            assert!(!relaxed, "{name}: {line}");
+        }
+    }
+}

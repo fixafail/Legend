@@ -28,6 +28,7 @@
 //! (`build_support/dxc_path.rs`). Flags: `-O3` (dxc's
 //! default, stated); validation on, which also writes the container's hash
 //! (native D3D12 refuses a container without one outside developer mode);
+//! `-Gis` for precise floating-point operations throughout each program;
 //! `-Qstrip_reflect` drops the reflection part, which no runtime reads;
 //! `-Qstrip_debug` defensively ensures no debug container section is emitted
 //! (without `-Zi`/`-Zs`, current SDK 10.0.26100 emits none, keeping `.dxil`
@@ -140,41 +141,6 @@ fn shader_inputs(dir: &Path, newest: &mut Option<SystemTime>) {
     }
 }
 
-/// The compiler: a file's path wherever one can be told, so that it is
-/// watched (`replacements`) and the file watched is the file run.
-fn dxc() -> PathBuf {
-    let named = std::env::var_os("DXC").filter(|d| !d.is_empty());
-    if let Some(named) = &named
-        && !dxc_path::is_bare(named)
-    {
-        return named.into();
-    }
-    if cfg!(windows) && named.is_none() {
-        let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
-        let mut found: Vec<PathBuf> = std::fs::read_dir(kits)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|version| version.path().join("x64").join("dxc.exe"))
-            .filter(|exe| exe.is_file())
-            .collect();
-        found.sort();
-        if let Some(newest) = found.pop() {
-            return newest;
-        }
-    }
-    // A bare name (`DXC=dxc`, or no `DXC` and no Windows Kits) is looked for
-    // on the path here, not left to the system when dxc is started: cargo
-    // watches files, so only a file found now can be watched, and a path
-    // that changes gives another one.
-    println!("cargo:rerun-if-env-changed=PATH");
-    println!("cargo:rerun-if-env-changed=PATHEXT");
-    let name = named.unwrap_or_else(|| "dxc".into());
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let pathext = cfg!(windows).then(|| std::env::var("PATHEXT").unwrap_or_default());
-    dxc_path::on_path(&name, &path, pathext.as_deref(), Path::is_file).unwrap_or_else(|| name.into())
-}
-
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
 fn compile(
@@ -197,6 +163,9 @@ fn compile(
         "-HV",
         "2021",
         "-enable-16bit-types",
+        // Legend[FAC] (FiXaFAiL): precise locals do not cover every feeding
+        // comparison. Apply strictness to all variants, including -Od.
+        "-Gis",
         opt_flag,
         "-Qstrip_reflect",
         "-Qstrip_debug",
@@ -269,7 +238,7 @@ fn replacements() {
     // watches `PATH` then); `DXC` itself is watched above. One that is no
     // file cannot be watched: say so, since its outputs are not rebuilt when
     // it is replaced.
-    let compiler = dxc();
+    let compiler = dxc_path::dxc();
     if compiler.is_file() {
         println!("cargo:rerun-if-changed={}", compiler.display());
     } else {
