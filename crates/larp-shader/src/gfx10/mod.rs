@@ -274,7 +274,16 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
         // Literal constant, SDWA, DPP16, DPP8, DPP8 with fetch-inactive.
         let extra = usize::from(matches!(src0, 0xFF | 0xF9 | 0xFA | 0xE9 | 0xEA));
         match w >> 25 {
-            0x3F => (Encoding::Vop1, (w >> 9) & 0xFF, 1 + extra),
+            0x3F => {
+                let op = (w >> 9) & 0xFF;
+                // Legend[FAC] (FiXaFAiL): on operandless VOP1s low bits
+                // do not encode a source, even when they spell a source extension.
+                let operands = !matches!(
+                    name(Encoding::Vop1, op as u16),
+                    Some("v_nop" | "v_pipeflush" | "v_clrexcp")
+                );
+                (Encoding::Vop1, op, if operands { 1 + extra } else { 1 })
+            }
             0x3E => (Encoding::Vopc, (w >> 17) & 0xFF, 1 + extra),
             op => {
                 let mk_ak = name(Encoding::Vop2, op as u16).is_some_and(|n| {
@@ -430,6 +439,51 @@ fn isa(offset: usize, reason: &'static str) -> ShaderError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Legend[FAC] (FiXaFAiL): keep the next opcode aligned for every low-bit pattern.
+    #[test]
+    fn operandless_vop1_does_not_consume_the_following_instruction() {
+        for op in [0x00, 0x1b, 0x41] {
+            for raw in 0..=0x1ff {
+                let w: u32 = 0x7e00_0000 | (op << 9) | raw;
+                let one = instruction(&w.to_le_bytes(), 0).unwrap();
+                assert_eq!(one.words, [w]);
+                let Fields::Valu(v) = one.fields(true) else {
+                    panic!()
+                };
+                assert!(v.src.is_empty() && v.dst.is_none());
+                let code = [w, 0xbf81_0000].map(u32::to_le_bytes).concat();
+                assert_eq!(instruction(&code, 0).unwrap().words, [w]);
+                assert_eq!(instruction(&code, 4).unwrap().name(), Some("s_endpgm"));
+            }
+        }
+        let mov = [0x7e00_02ffu32, 0xdead_beef].map(u32::to_le_bytes).concat();
+        assert_eq!(instruction(&mov, 0).unwrap().words.len(), 2);
+        assert!(instruction(&mov[..4], 0).is_err());
+    }
+
+    #[test]
+    fn vop3_cmpx_reports_exec_even_with_noncanonical_vdst() {
+        for (opcode, code) in [(0x12u32, 126), (0x02, 4)] {
+            let bytes = [0xd400_0004 | (opcode << 16), 0x0002_0300]
+                .map(u32::to_le_bytes)
+                .concat();
+            let op = instruction(&bytes, 0).unwrap();
+            let expected = if code == 126 {
+                "v_cmpx_eq_f32"
+            } else {
+                "v_cmp_eq_f32"
+            };
+            assert_eq!(op.name(), Some(expected));
+            for wave64 in [false, true] {
+                let Fields::Valu(v) = op.fields(wave64) else {
+                    panic!()
+                };
+                let dwords = if wave64 { 2 } else { 1 };
+                assert_eq!(v.dst, Some(Operand::Scalar { code, dwords }));
+            }
+        }
+    }
 
     #[test]
     fn opcode_lut_matches_binary_search_for_all_encodings() {

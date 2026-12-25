@@ -590,7 +590,10 @@ impl Instruction {
                     }
                 }
                 let vdst = w0 & 0xFF;
-                v.dst = Some(if compare {
+                // Legend[FAC] (FiXaFAiL): GFX10 CMPX writes EXEC alone, as in ir.rs.
+                v.dst = Some(if compare && name.starts_with("v_cmpx") {
+                    scalar(EXEC, lanes)
+                } else if compare {
                     scalar(vdst as u8, lanes)
                 } else {
                     valu_dst(name, vdst, dst_n)
