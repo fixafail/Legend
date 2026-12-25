@@ -70,6 +70,11 @@ fn scoped<T>(link: Link, run: impl FnOnce() -> T) -> T {
     run()
 }
 
+// Legend[FAC] (FiXaFAiL): compute capture requires the original thread indices.
+pub(super) fn is_compute_request() -> bool {
+    REQUEST.with_borrow(|r| matches!(r, Some(Link::Compute(_))))
+}
+
 pub(super) fn with_compute<T>(capture: super::mesh_compute::Capture, run: impl FnOnce() -> T) -> T {
     scoped(Link::Compute(capture), run)
 }

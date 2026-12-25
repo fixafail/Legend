@@ -1026,6 +1026,19 @@ impl Shader {
             {
                 self.m.optimise(passes);
             }
+            // Legend[FAC] (FiXaFAiL): only native, independent mesh output.
+            // A linked compute capture retains its one slot per original lane.
+            if self.mesh.is_some()
+                && self.wave_size.is_none()
+                && self.lds_dwords == 0
+                && super::host_nvidia()
+                && super::host_uses_wave32()
+                && !super::mesh_link::is_compute_request()
+                && let Some([n @ (64 | 96 | 128), 1, 1]) = self.threads
+                && self.m.mesh32(n).is_ok()
+            {
+                self.threads = Some([32, 1, 1]);
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),

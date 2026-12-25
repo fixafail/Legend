@@ -44,6 +44,7 @@
 use std::hash::{Hash, Hasher};
 
 mod legend_passes;
+mod mesh32;
 mod waterfall;
 
 use super::{
