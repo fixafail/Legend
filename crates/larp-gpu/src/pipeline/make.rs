@@ -1936,6 +1936,52 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
     hooked && !hold && !phases_done && hold_ended_ms != 0 && now_ms.saturating_sub(hold_ended_ms) < WORLD_LOAD_WINDOW_MS
 }
 
+// Legend[FAC] (FiXaFAiL): a small startup-only prediction for a previously
+// drawn mesh pipeline. A sibling must have actually needed a quad mask
+// with *both* this pixel shader and this graphics state. Its mesh shader,
+// PSO, binding and variant remain distinct. Only scheduling is shared.
+type MaskPair = (String, String);
+
+#[derive(Default)]
+struct MaskSiblings {
+    masked: std::collections::HashSet<MaskPair>,
+    drawn: std::collections::BTreeMap<String, (MaskPair, Arc<Pending>)>,
+}
+
+impl MaskSiblings {
+    fn enabled(history: usize) -> bool {
+        // Bound both the extra history work and the number of predictions.
+        (1..=1024).contains(&history) && KNOWN_TITLE.load(Ordering::Relaxed)
+            && !quad_prewarm() && keep_drawn_pipelines_enabled()
+            && !crate::host::on_wine()
+            && crate::host::host_if_initialized().is_some_and(|h| h.is_discrete_nvidia() && h.adapter_memory() > (12 << 30))
+    }
+
+    fn observe(&mut self, p: &Arc<Pending>, masked: bool) {
+        let [mesh, pixel] = &p.shaders[..] else { return };
+        if mesh.stage != "mesh" || pixel.stage != "pixel" { return; }
+        let Some(g) = p.graphics.as_ref().filter(|g| g.takes_quad_mask()) else { return };
+        if masked {
+            self.masked.insert((pixel.hash.clone(), g.describe()));
+        } else if drawn_before(p.key()) && !observed_quad(p.key()) {
+            self.drawn.entry(p.key.clone()).or_insert_with(|| ((pixel.hash.clone(), g.describe()), p.clone()));
+        }
+    }
+
+    fn candidates(self) -> Vec<Arc<Pending>> {
+        const LIMIT: usize = 16;
+        let mut selected = Vec::new();
+        for (pair, p) in self.drawn.into_values() {
+            if self.masked.contains(&pair) {
+                // Do not choose an arbitrary prefix when the history is too broad.
+                if selected.len() == LIMIT { return Vec::new(); }
+                selected.push(p);
+            }
+        }
+        selected
+    }
+}
+
 /// Queues every pipeline the list of earlier runs names
 /// (`super::created`), on a thread of its own, and starts the progress
 /// ([`progress`]). The title creates its first pipelines in its first
@@ -1943,8 +1989,8 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
 /// second batch included, which the title itself creates only when its
 /// world loads.
 ///
-/// Prewarm quad mask variants ([`Pending::quad_of`]) only for pipeline
-/// keys a previous draw requested. Many pipelines share render targets
+/// Prewarm requested variants ([`Pending::quad_of`]) and, under a separate
+/// limit, the siblings of previously masked mesh draws. Many pipelines share render targets
 /// with fading draws but never use the mask. A first request for a new
 /// variant is handled by [`ready`], including its usual cache lookup.
 /// `LARP_QUAD_PREWARM=1` ([`quad_prewarm`]) adds the variant of every
@@ -1957,6 +2003,7 @@ fn listed() {
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
         let with_variant = super::created::quads();
+        let mut siblings = MaskSiblings::enabled(with_variant.len()).then(MaskSiblings::default);
         let [mut queued, mut variants] = [0u64; 2];
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
@@ -1965,7 +2012,9 @@ fn listed() {
             let p = shared(pending);
             queue(&p);
             queued += 1;
-            // On a restart, use actual history. Blanket prediction remains opt-in.
+            if let Some(group) = &mut siblings {
+                group.observe(&p, with_variant.contains(p.key()));
+            }
             if let Some(g) = p.graphics.as_deref()
                 && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
             {
@@ -1974,9 +2023,27 @@ fn listed() {
             }
             p
         }));
+        let mut extra_masks = 0u64;
         let without_shader = match read {
             Some(Ok(read)) => {
                 let n = read.without_shader;
+                // Only after normal prewarming has been scheduled. Never record
+                // speculative draws in history or alter how a draw waits.
+                if let Some(group) = siblings
+                    && read.offline_digest().is_some()
+                {
+                    refresh_drawn_commit_guard();
+                    for p in group.candidates() {
+                        if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) || PHASES_DONE.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let q = shared(Pending::quad_of(&p));
+                        if q.made.get().is_none() && q.queue_state.load(Ordering::Relaxed) == NOT_QUEUED {
+                            queue(&q);
+                            extra_masks += 1;
+                        }
+                    }
+                }
                 super::created::seed(read);
                 n
             }
@@ -1990,6 +2057,7 @@ fn listed() {
             listed = queued + without_shader,
             queued,
             quad_mask_variants = variants,
+            sibling_mask_hints = extra_masks,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
@@ -4086,6 +4154,40 @@ mod tests {
             seen.push(paused);
         }
         assert_eq!(seen, [false, true, true, true, false, false, false, true]);
+    }
+
+    #[test]
+    fn masked_siblings_require_the_same_pair_and_never_change_identity() {
+        let mut group = MaskSiblings::default();
+        for (ps, state) in [("p", "s"), ("other", "other")] {
+            group.masked.insert((ps.into(), state.into()));
+        }
+        let base = Arc::new(Pending::new_described(Vec::new(), None, "matched"));
+        let crossed = Arc::new(Pending::new_described(Vec::new(), None, "crossed"));
+        group.drawn.insert(crossed.key.clone(), (("p".into(), "other".into()), crossed));
+        group.drawn.insert(base.key.clone(), (("p".into(), "s".into()), base.clone()));
+        let picked = group.candidates();
+        assert_eq!(picked.len(), 1);
+        assert!(Arc::ptr_eq(&picked[0], &base));
+        assert_eq!(Pending::quad_of(&picked[0]).key(), quad_key(base.key()));
+        assert!(base.made.get().is_none());
+        assert_eq!(base.asked.load(Ordering::Relaxed), u64::MAX);
+    }
+
+    #[test]
+    fn masked_siblings_never_pick_a_prefix_above_the_cap() {
+        for (count, expected) in [(0, 0), (1, 1), (16, 16), (17, 0), (128, 0)] {
+            let pair = ("p".to_owned(), "s".to_owned());
+            let mut group = MaskSiblings::default();
+            group.masked.insert(pair.clone());
+            for n in 0..count {
+                let p = Arc::new(Pending::new_described(Vec::new(), None, &n.to_string()));
+                group.drawn.insert(p.key.clone(), (pair.clone(), p));
+            }
+            assert_eq!(group.candidates().len(), expected);
+        }
+        assert!(!MaskSiblings::enabled(0));
+        assert!(!MaskSiblings::enabled(1025));
     }
 
     #[test]
