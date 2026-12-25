@@ -11466,6 +11466,22 @@ impl<'a> Lower<'a> {
         v.is_some_and(|v| self.x.st.masks.contains_key(&v))
     }
 
+    // Legend[FAC] (FiXaFAiL): SOP2 add/sub and SOPK addk set SCC on signed overflow.
+    // The result must change sign from a. For addition it must differ from b too;
+    // subtraction instead requires unlike operand signs. Only emit a read flag.
+    fn signed_overflow(&mut self, scc: Option<Value>, a: V, b: V, r: V, sub: bool) -> Option<V> {
+        let v = scc?;
+        if !self.readers.insts.contains_key(&v) && !self.readers.phis.contains_key(&v) {
+            return None;
+        }
+        let m = &mut self.s.m;
+        let change = m.bin(self.cur, Bin::Xor, a, r);
+        let other = m.bin(self.cur, Bin::Xor, b, if sub { a } else { r });
+        let both = m.bin(self.cur, Bin::And, change, other);
+        let zero = m.i32(0);
+        Some(m.cmp(self.cur, pred::SLT, both, zero))
+    }
+
     fn sop(&mut self, inst: &Inst) -> Result<(), Why> {
         let Fields::Sop { dst, src, imm } = &inst.fields else {
             unreachable!()
@@ -11777,14 +11793,18 @@ impl<'a> Lower<'a> {
                 let carry = if name == "s_add_u32" {
                     Some(self.s.m.cmp(c, pred::IULT, r, a))
                 } else {
-                    None
+                    self.signed_overflow(scc, a, b, r, false)
                 };
                 (r, carry)
             }
             "s_sub_u32" | "s_sub_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 let r = self.s.m.bin(c, Bin::Sub, a, b);
-                let carry = (name == "s_sub_u32").then(|| self.s.m.cmp(c, pred::IULT, a, b));
+                let carry = if name == "s_sub_u32" {
+                    Some(self.s.m.cmp(c, pred::IULT, a, b))
+                } else {
+                    self.signed_overflow(scc, a, b, r, true)
+                };
                 (r, carry)
             }
             "s_addc_u32" | "s_subb_u32" => {
@@ -14949,10 +14969,16 @@ impl<'a> Lower<'a> {
             "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
                 let mut a = f(self, 0)?;
                 if name == "v_cvt_rpi_i32_f32" {
-                    let h = self.s.m.f32(0.5f32.to_bits());
-                    a = self.s.m.bin(c, Bin::Add, a, h);
-                }
-                if name != "v_cvt_i32_f32" && name != "v_cvt_u32_f32" {
+                    // Legend[FAC] (FiXaFAiL): ties go toward positive infinity.
+                    // Adding 0.5 first rounds 0x3effffff up and moves odd integers
+                    // above 2^23. Select the neighbouring integer without that sum.
+                    let lo = self.unary(27, a);
+                    let hi = self.unary(28, a);
+                    let frac = self.s.m.bin(c, Bin::Sub, a, lo);
+                    let half = self.s.m.f32(0.5f32.to_bits());
+                    let up = self.s.m.cmp(c, pred::OGE, frac, half);
+                    a = self.s.m.select(c, up, hi, lo);
+                } else if name == "v_cvt_flr_i32_f32" {
                     a = self.unary(27, a);
                 }
                 // D3D's conversions saturate and give 0 for NaN, as the
@@ -15187,7 +15213,8 @@ impl<'a> Lower<'a> {
                     }
                     None => return Err(UNTRACKED),
                 };
-                if v.abs != 0 || v.neg != 0 {
+                // Legend[FAC] (FiXaFAiL): output modifiers alone also require write_f.
+                if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 {
                     let (a, bb) = (f(self, 0)?, f(self, 1)?);
                     let r = self.s.m.select(c, cond, bb, a);
                     return float(self, r);

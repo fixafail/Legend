@@ -804,3 +804,110 @@ fn the_upper_half_of_a_shared_product_survives_a_choice() {
         }
     }
 }
+
+// Legend[FAC] (FiXaFAiL): compare with host arithmetic independently of the interpreter.
+fn check_arithmetic(body: &[u32], uniforms: [u32; 4], inputs: &[[u32; 4]], expected: &[[u32; 4]]) {
+    let n = inputs.len();
+    let code = rdna2_oracle::asm::assemble_compute_program(body, n == 64, n as u32, 4);
+    let result = rdna2_oracle::gpu::run_on_gpu(&code, n, 4, uniforms, inputs).unwrap();
+    if let Some(rows) = result.outputs {
+        assert_eq!(rows, expected, "lanes {n}, uniforms {uniforms:x?}");
+    } else {
+        assert!(result.is_warp, "hardware must return all lanes");
+    }
+}
+
+#[test]
+fn signed_scc_is_overflow_for_add_sub_and_addk() {
+    use rdna2_oracle::asm::{s_mov_b32, sop2, sopk};
+    let body = [
+        sop2(2, 12, 0, 1),
+        s_cselect_b32(13, 129, 128),
+        v_mov_b32(8, 13),
+        sop2(3, 14, 0, 1),
+        s_cselect_b32(15, 129, 128),
+        v_mov_b32(9, 15),
+        s_mov_b32(16, 0),
+        sopk(15, 16, 1),
+        s_cselect_b32(17, 129, 128),
+        v_mov_b32(10, 17),
+        s_mov_b32(18, 0),
+        sopk(15, 18, -1),
+        s_cselect_b32(19, 129, 128),
+        v_mov_b32(11, 19),
+    ];
+    for (x, y) in [
+        (i32::MIN, -1),
+        (i32::MAX, 1),
+        (i32::MIN, 1),
+        (i32::MAX, -1),
+        (9, -3),
+    ] {
+        let row = [
+            x.overflowing_add(y).1,
+            x.overflowing_sub(y).1,
+            x.overflowing_add(1).1,
+            x.overflowing_add(-1).1,
+        ]
+        .map(u32::from);
+        for n in [32, 64] {
+            check_arithmetic(
+                &body,
+                [x as u32, y as u32, 0, 0],
+                &vec![[0; 4]; n],
+                &vec![row; n],
+            );
+        }
+    }
+}
+
+#[test]
+fn rpi_half_neighbors_and_cndmask_output_modifiers() {
+    use rdna2_oracle::asm::{vop1, vop3a_mod};
+    let mut body = vec![vop1(12, 8, vgpr(1)), v_cmp_lt_u32(imm_u(0), 3)];
+    body.extend(vop3a_mod(
+        0x101,
+        9,
+        vgpr(2),
+        vgpr(4),
+        SRC_VCC_LO,
+        0,
+        0,
+        0,
+        true,
+        0,
+    ));
+    body.extend(vop3a_mod(
+        0x101,
+        10,
+        vgpr(2),
+        vgpr(4),
+        SRC_VCC_LO,
+        0,
+        0,
+        0,
+        false,
+        1,
+    ));
+    body.push(v_mov_b32(11, vgpr(1)));
+    for n in [32, 64] {
+        let mut input = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..n {
+            let raw = [0x3effffff, 0x3f000000, 0x3f000001, 0x4b000001][i % 4];
+            let x = raw | (((i as u32 >> 2) & 1) << 31);
+            let y = [0.25f32, 2.0][(i >> 3) & 1];
+            let flag = (i as u32 >> 4) & 1;
+            input.push([x, y.to_bits(), flag, (-y).to_bits()]);
+            let selected = if flag == 0 { y } else { -y };
+            let rounded = (f64::from(f32::from_bits(x)) + 0.5).floor() as i32;
+            expected.push([
+                rounded as u32,
+                selected.clamp(0.0, 1.0).to_bits(),
+                (2.0 * selected).to_bits(),
+                x,
+            ]);
+        }
+        check_arithmetic(&body, [0; 4], &input, &expected);
+    }
+}
