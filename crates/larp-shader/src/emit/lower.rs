@@ -33,6 +33,7 @@ mod halves;
 /// `v_perm_b32` and `v_movrels_b32` lowering, a child module likewise.
 #[path = "lower/perm.rs"]
 mod perm;
+mod prefix;
 mod probe;
 
 type Why = &'static str;
@@ -4519,6 +4520,9 @@ struct Meetings {
 /// ([`lds_left_out`]).
 #[derive(Default)]
 struct LdsLeft {
+    /// Legend[FAC] (FiXaFAiL): one group-private scan. Only the two inner
+    /// accesses are local. Keep the meeting on the publication store.
+    prefix: Option<usize>,
     /// LDS reads in blocks every lane runs, by (IR block, instruction).
     reads: HashSet<(usize, usize)>,
     /// Per IR block: the meetings of [`lds_meetings`] at its start and before its exit.
@@ -4632,7 +4636,12 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
             break;
         }
     }
-    let mut left = LdsLeft { reads: HashSet::new(), start: vec![false; n], exit: vec![false; n] };
+    let mut left = LdsLeft {
+        prefix: None,
+        reads: HashSet::new(),
+        start: vec![false; n],
+        exit: vec![false; n],
+    };
     for b in 0..n {
         walk(b, dirty_in[b], Some(&mut left));
     }
@@ -5741,6 +5750,17 @@ impl<'a> Lower<'a> {
                                     None => (&all[..], None),
                                 };
                                 lds_left = lds_left_out(p, x.st, blocks, meet);
+                                if cs.threads == [1024, 1, 1]
+                                    && p.wave64
+                                    && !local
+                                    && console_lanes
+                                    && host_nvidia()
+                                    && host_uses_wave32()
+                                    && matches!(x.native.io, StageIo::Cs(_))
+                                {
+                                    lds_left.prefix =
+                                        prefix::find(p, x.st, &x.io.inputs, blocks);
+                                }
                             }
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
@@ -10922,8 +10942,19 @@ impl<'a> Lower<'a> {
             let mut n = 0;
             for (off, w) in elements {
                 for k in 0..w {
-                    let p = dword(self, off + 4 * k);
-                    let x = self.s.m.load(self.cur, p);
+                    let x = if self.lds_left.prefix == Some(b) && i == 6 {
+                        // Only the owner may load. Predicating just the register write
+                        // would let other threads race it using stale addresses.
+                        let gate = guard.ok_or("a private scan without its lane guard")?;
+                        let at = self.begin_guarded(Some(gate));
+                        let ptr = dword(self, off + 4 * k);
+                        let val = self.s.m.load(self.cur, ptr);
+                        let zero = self.s.m.i32(0);
+                        self.end_guarded(at, &[(val, zero)])[0]
+                    } else {
+                        let p = dword(self, off + 4 * k);
+                        self.s.m.load(self.cur, p)
+                    };
                     self.write(inst, Reg::V(reg + n), x, guard);
                     n += 1;
                 }
@@ -11186,7 +11217,8 @@ impl<'a> Lower<'a> {
             && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]);
         if lds_barrier {
             // (not before a read where no write lies since they met, `lds_left_out`)
-            let left = self.lds_left.reads.contains(&(b, i));
+            let left = self.lds_left.reads.contains(&(b, i))
+                || (self.lds_left.prefix == Some(b) && matches!(i, 6 | 7));
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
         }
@@ -15398,6 +15430,13 @@ impl<'a> Lower<'a> {
             {
                 // Proven wave64-uniform across all active lanes with no inactive-lane
                 // observation: neither LDS exchange (wave32) nor `waveReadLaneFirst` (wave64).
+                let a = s(self, 0)?;
+                int(self, a)
+            }
+            "v_readfirstlane_b32" if self.lds_left.prefix == Some(self.cur_ir + 1)
+                && self.cur_inst == 0 =>
+            {
+                // Only the sole participant can observe the scalar recurrence.
                 let a = s(self, 0)?;
                 int(self, a)
             }
