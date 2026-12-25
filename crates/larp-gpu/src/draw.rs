@@ -2065,164 +2065,6 @@ impl<T> Picked<T> {
     }
 }
 
-// Legend[FAC] (FiXaFAiL): index watched slots by start. The sorted set
-// includes the slot so that two views of the same bytes remain distinct.
-#[derive(Default)]
-struct WatchedSlots {
-    small: std::collections::BTreeSet<(u64, u64, u32)>,
-    other: std::collections::BTreeSet<(u64, u64, u32)>,
-}
-
-impl WatchedSlots {
-    const LIMIT: u64 = 64 * 1024;
-
-    fn group(
-        &mut self,
-        (from, to): (u64, u64),
-    ) -> &mut std::collections::BTreeSet<(u64, u64, u32)> {
-        if to.checked_sub(from).is_some_and(|len| len <= Self::LIMIT) {
-            &mut self.small
-        } else {
-            &mut self.other
-        }
-    }
-
-    fn put(&mut self, watch: (u64, u64), slot: u32) {
-        self.group(watch).insert((watch.0, watch.1, slot));
-    }
-
-    fn remove(&mut self, watch: (u64, u64), slot: u32) {
-        self.group(watch).remove(&(watch.0, watch.1, slot));
-    }
-
-    // 'changes' has been joined. A small watch overlapping [a,b) starts
-    // in [a-LIMIT,b). Merge the expanded search windows so every slot is
-    // tested at most once. Keep the exact test even inside these windows.
-    fn append(&self, changes: &[(u64, u64)], slots: &mut Vec<u32>) {
-        let hit = changed_watch(changes);
-        let mut test = |&(from, to, slot): &(u64, u64, u32)| {
-            if hit((from, to)) {
-                slots.push(slot);
-            }
-        };
-        self.other.iter().for_each(&mut test);
-        let mut it = changes.iter().copied().peekable();
-        while let Some((a, mut b)) = it.next() {
-            let from = a.saturating_sub(Self::LIMIT);
-            while let Some((_, end)) =
-                it.next_if(|&(start, _)| start.saturating_sub(Self::LIMIT) <= b)
-            {
-                b = b.max(end);
-            }
-            if from < b {
-                self.small
-                    .range((from, 0, 0)..(b, 0, 0))
-                    .for_each(&mut test);
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod watched_slots_tests {
-    use super::{WatchedSlots, joined, meets};
-
-    #[test]
-    fn exact_edges_duplicates_and_relocated_slot() {
-        let d = WatchedSlots::LIMIT;
-        let mut index = WatchedSlots::default();
-        for slot in [2, 5, 6] {
-            index.put((0, d), slot);
-        }
-        index.put((d, 2 * d), 7);
-        index.put((0, 3 * d), 8);
-        index.remove((0, d), 6);
-        index.put((u64::MAX - d, u64::MAX), 6);
-        let mut out = vec![];
-        index.append(
-            &[
-                (1, 2),
-                (d - 1, d),
-                (2 * d, 2 * d + 1),
-                (u64::MAX - 1, u64::MAX),
-            ],
-            &mut out,
-        );
-        out.sort_unstable();
-        assert_eq!(out, [2, 5, 6, 8]);
-    }
-
-    #[test]
-    fn bounded_windows_match_the_full_search_after_churn() {
-        let d = WatchedSlots::LIMIT;
-        let points = [
-            0,
-            1,
-            d - 1,
-            d,
-            d + 1,
-            2 * d,
-            1 << 20,
-            1 << 31,
-            1 << 44,
-            u64::MAX - d,
-            u64::MAX - 1,
-            u64::MAX,
-        ];
-        let mut index = WatchedSlots::default();
-        let mut reference = std::collections::BTreeMap::new();
-        for a in points {
-            for b in points {
-                for _ in 0..2 {
-                    let slot = reference.len() as u32;
-                    let watch = (a.min(b), a.max(b));
-                    index.put(watch, slot);
-                    reference.insert(slot, watch);
-                }
-            }
-        }
-        let mut seed = 0x5812_bd7e_8d8a_1213_u64;
-        let mut next = || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-            seed >> 12
-        };
-        for round in 0..3000 {
-            let slot = (next() % 600) as u32;
-            if let Some(old) = reference.remove(&slot) {
-                index.remove(old, slot);
-            }
-            if round % 5 != 3 {
-                let x = next() % (1 << 24);
-                let watch = (x, x + next() % (d + d / 4));
-                index.put(watch, slot);
-                reference.insert(slot, watch);
-            }
-            let mut changes = vec![];
-            if round < points.len().pow(2) {
-                let (a, b) = (points[round / points.len()], points[round % points.len()]);
-                changes.push((a.min(b), a.max(b)));
-            } else {
-                for _ in 0..(next() % 36) {
-                    let x = next() % (1 << 24);
-                    changes.push((x, x + next() % (2 * d)));
-                }
-            }
-            let changes = joined(changes);
-            let mut found = vec![u32::MAX];
-            index.append(&changes, &mut found);
-            let mut expected = vec![u32::MAX];
-            expected.extend(
-                reference
-                    .iter()
-                    .filter(|(_, w)| meets(&changes, **w))
-                    .map(|(&s, _)| s),
-            );
-            found[1..].sort_unstable();
-            assert_eq!(found, expected, "round {round}");
-        }
-    }
-}
-
 /// The pass's slots of one host heap, with what names the ones to look at
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
@@ -2239,7 +2081,7 @@ struct Picks<T = crate::shadow::Shadow> {
     /// (entry, slot) of the slots whose record names a table entry.
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
-    by_watch: WatchedSlots,
+    by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -2399,7 +2241,12 @@ impl<T> Picks<T> {
                 self.views -= 1;
             }
         }
-        self.by_watch.remove(was.watch, slot);
+        if let Some(at) = self.by_watch.get_mut(&was.watch) {
+            at.remove(&slot);
+            if at.is_empty() {
+                self.by_watch.remove(&was.watch);
+            }
+        }
         Some(was)
     }
 
@@ -2433,7 +2280,7 @@ impl<T> Picks<T> {
             }
             self.views += 1;
         }
-        self.by_watch.put(picked.watch, slot);
+        self.by_watch.entry(picked.watch).or_default().insert(slot);
         self.slots.insert(slot, picked);
     }
 
@@ -4906,7 +4753,12 @@ impl State {
                 let released = slots.len();
                 if !changes.is_empty() {
                     let changes = joined(changes);
-                    picks.by_watch.append(&changes, &mut slots);
+                    let hit = changed_watch(&changes);
+                    for (watch, at) in &picks.by_watch {
+                        if hit(*watch) {
+                            slots.extend(at.iter().copied());
+                        }
+                    }
                 }
                 why[0] = written as u64;
                 why[1] = (released - written) as u64;
@@ -9960,8 +9812,7 @@ mod picks_tests {
         assert_eq!(snap_sorted(&mut picks), Vec::<(u32, u64, u64)>::new());
         assert_eq!(picks.views, 0);
         assert!(picks.by_entry.is_empty());
-        assert!(picks.by_watch.small.is_empty());
-        assert!(picks.by_watch.other.is_empty());
+        assert!(picks.by_watch.is_empty());
     }
 
     #[test]
