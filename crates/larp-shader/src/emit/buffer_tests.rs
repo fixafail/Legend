@@ -1875,6 +1875,28 @@ pub(super) mod gpu {
             }
         }
 
+        // Legend[FAC] (FiXaFAiL): all operand orders, not just med3(x, lo, hi).
+        #[test]
+        fn med3_keeps_the_general_path_for_sign_sensitive_bounds() {
+            let [x, y, z] = [vgpr(1), vgpr(2), vgpr(3)];
+            for (lo, hi) in [
+                (0x8000_0000, 0),
+                (0x8000_0000, 0x3f80_0000),
+                (0x8000_0001, 1),
+                (0x807f_ffff, 0x3f80_0000),
+                (0, 0x007f_ffff),
+            ] {
+                for [i, j, k] in [[x, y, z], [x, z, y], [y, x, z], [y, z, x], [z, x, y], [z, y, x]] {
+                    let mut code = v_mov_lit(2, lo).to_vec();
+                    code.extend(v_mov_lit(3, hi));
+                    code.extend(vop3_med3(0, i, j, k));
+                    let baseline = with_float_bits(3, || build_valu_cs(&code).dxil);
+                    let guarded = with_float_bits(7, || build_valu_cs(&code).dxil);
+                    assert!(baseline == guarded, "bounds {lo:08x}, {hi:08x}, {i}, {j}, {k}");
+                }
+            }
+        }
+
         #[test]
         fn bitmask_isolates_each_fast_path_in_emitted_dxil() {
             // 1. FMax/FMin: only bit 0 changes emitted DXIL.

@@ -8397,6 +8397,13 @@ impl<'a> Lower<'a> {
             if let Some((v, k1, k2, x, y)) = ordered
                 && !x.is_nan()
                 && !y.is_nan()
+                // Legend[FAC] (FiXaFAiL): native clamps can turn -0 into +0.
+                // Keep the original operation order for negative zero and for
+                // subnormal bounds, which may flush to either signed zero.
+                && x.to_bits() != 0x8000_0000
+                && !x.is_subnormal()
+                && y.to_bits() != 0x8000_0000
+                && !y.is_subnormal()
             {
                 let (lo, hi) = if x.total_cmp(&y).is_le() { (k1, k2) } else { (k2, k1) };
                 let raised = self.binary(35, v, lo);
