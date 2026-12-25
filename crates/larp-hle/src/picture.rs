@@ -649,14 +649,17 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     // (Both or none: the second says where the first ends.)
     let table = call(TABLE_DONE, after_table).and_then(|()| call(TABLE_CALL, before_table));
     place(LOOK, "the tone table", table);
-    // (The benchmark's hook is at the same place and then calls `camera_frame` itself.)
-    let camera = if crate::benchflight::frame_hooked() {
-        Ok(())
-    } else {
-        // SAFETY: the caller's promise; the prologue is compared first.
-        unsafe { crate::benchflight::hook_camera_frame(base, before_camera_frame) }
-    };
-    place(NO_DOF, "the camera's frame", camera);
+    // Legend[FAC] (FiXaFAiL): leave only the DOF control unavailable when VIrage owns the camera.
+    if !crate::benchflight::virage_owns_camera() {
+        let camera = if crate::benchflight::frame_hooked() {
+            // The benchmark already calls `camera_frame` itself.
+            Ok(())
+        } else {
+            // SAFETY: the caller's promise; the prologue is compared first.
+            unsafe { crate::benchflight::hook_camera_frame(base, before_camera_frame) }
+        };
+        place(NO_DOF, "the camera's frame", camera);
+    }
     println!(
         "picture        colour, exposure and lens controls ready ({} of 5 places), at the title's own until changed (F10)",
         [WEATHER, GRADE, PACKET, NO_DOF, LOOK].iter().filter(|&&b| PLACED.load(Ordering::Relaxed) & b != 0).count()

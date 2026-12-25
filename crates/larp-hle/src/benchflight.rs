@@ -2172,8 +2172,33 @@ fn disable_dof_requested(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true")
 }
 
+// Legend[FAC] (FiXaFAiL): VIrage needs the same camera entry as both installers.
+fn virage_loaded(loaded: impl Fn(&str) -> bool) -> bool {
+    loaded("VIrage.asi") || loaded("virage.dll")
+}
+
+pub(crate) fn virage_owns_camera() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+
+    // Recheck at each installer. A file on disk or a failed load must not disable the camera.
+    let present = virage_loaded(|name| {
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: NUL-terminated name. Only test for presence, never keep or release the handle.
+        unsafe { !GetModuleHandleW(wide.as_ptr()).is_null() }
+    });
+    if present {
+        static NOTICE: std::sync::Once = std::sync::Once::new();
+        NOTICE.call_once(|| {
+            tracing::info!(
+                "camera: VIrage owns CommitRenderedFrame, Legend DOF control, flight and scout unavailable"
+            );
+        });
+    }
+    present
+}
+
 /// One consumer-independent entry point for the rendered frame of build 1.0.2.1.
-/// Normal gameplay with stock depth of field installs no hook.
+/// With no benchmark or depth-of-field override, the picture controls decide whether to use it.
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
@@ -2188,6 +2213,9 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     }
     if !verified {
         tracing::warn!("camera: unsupported image for CommitRenderedFrame, hook skipped");
+        return;
+    }
+    if virage_owns_camera() {
         return;
     }
 
@@ -2485,6 +2513,15 @@ unsafe fn install_frame_hook(base: usize, disable_dof: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_loaded_virage_module_reserves_the_camera() {
+        let only = |module: &str| virage_loaded(|name| module.eq_ignore_ascii_case(name));
+        assert!(only("VIrage.asi"));
+        assert!(only("VIRAGE.DLL"));
+        assert!(!only("not-virage.dll"));
+        assert!(!virage_loaded(|_| false));
+    }
 
     fn live_world() -> WorldFlags {
         WorldFlags {
