@@ -2065,6 +2065,16 @@ impl<T> Picked<T> {
     }
 }
 
+// Legend[FAC] (FiXaFAiL): visit each distinct range once in a dense
+// scan. Keep the first slot inline so a single view needs no tree allocation.
+// The order within a group is immaterial: all selected slots are sorted
+// together before any view is examined.
+struct WatchedRange {
+    watch: (u64, u64),
+    first: u32,
+    more: std::collections::BTreeSet<u32>,
+}
+
 /// The pass's slots of one host heap, with what names the ones to look at
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
@@ -2080,8 +2090,9 @@ struct Picks<T = crate::shadow::Shadow> {
     slots: crate::host::FastMap<u32, Picked<T>>,
     /// (entry, slot) of the slots whose record names a table entry.
     by_entry: std::collections::BTreeSet<(u32, u32)>,
-    /// The slots of each watched range.
-    by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    /// Position of each group in the dense list.
+    by_watch: crate::host::FastMap<(u64, u64), usize>,
+    ranges: Vec<Vec<WatchedRange>>,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -2107,6 +2118,7 @@ impl<T> Default for Picks<T> {
             slots: Default::default(),
             by_entry: Default::default(),
             by_watch: Default::default(),
+            ranges: (0..=WATCH_PAGES).map(|_| Vec::new()).collect(),
             spans: Default::default(),
             views: 0,
             published: None,
@@ -2241,10 +2253,24 @@ impl<T> Picks<T> {
                 self.views -= 1;
             }
         }
-        if let Some(at) = self.by_watch.get_mut(&was.watch) {
-            at.remove(&slot);
-            if at.is_empty() {
-                self.by_watch.remove(&was.watch);
+        let pos = self.by_watch[&was.watch];
+        let ranges = &mut self.ranges[watch_page(was.watch)];
+        let group = &mut ranges[pos];
+        if group.first != slot {
+            let removed = group.more.remove(&slot);
+            debug_assert!(removed);
+        } else if let Some(next) = group.more.pop_first() {
+            group.first = next;
+        } else {
+            self.by_watch.remove(&was.watch);
+            let range = ranges.swap_remove(pos);
+            debug_assert_eq!(range.watch, was.watch);
+            if let Some(moved) = ranges.get(pos) {
+                *self.by_watch.get_mut(&moved.watch).expect("moved watch without slots") = pos;
+            }
+            // Do not retain a heap-sized high-water mark in every bucket.
+            if ranges.capacity() >= 128 && ranges.len() < ranges.capacity() / 4 {
+                ranges.shrink_to(ranges.capacity() / 2);
             }
         }
         Some(was)
@@ -2280,8 +2306,33 @@ impl<T> Picks<T> {
             }
             self.views += 1;
         }
-        self.by_watch.entry(picked.watch).or_default().insert(slot);
+        use std::collections::hash_map::Entry;
+        let ranges = &mut self.ranges[watch_page(picked.watch)];
+        match self.by_watch.entry(picked.watch) {
+            Entry::Occupied(pos) => {
+                ranges[*pos.get()].more.insert(slot);
+            }
+            Entry::Vacant(pos) => {
+                pos.insert(ranges.len());
+                ranges.push(WatchedRange { watch: picked.watch, first: slot, more: Default::default() });
+            }
+        }
         self.slots.insert(slot, picked);
+    }
+
+    fn changed_slots(&self, changes: &[(u64, u64)], slots: &mut Vec<u32>) {
+        let dirty = dirty_pages(changes);
+        for (page, groups) in self.ranges.iter().enumerate() {
+            if !dirty[page] {
+                continue;
+            }
+            for group in groups {
+                if meets(changes, group.watch) {
+                    slots.push(group.first);
+                    slots.extend(group.more.iter().copied());
+                }
+            }
+        }
     }
 
     /// Updates `slot` to `now`, skipping all index/span mutations when nothing
@@ -2427,18 +2478,25 @@ fn meets(joined: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
     joined.get(k).is_some_and(|r| r.0 < end)
 }
 
-// Legend[FAC] (FiXaFAiL): rule out disjoint pages before searching the
-// changes for each watched buffer. Only the current batch is summarized.
-// Folding the address and including the last endpoint can add candidates,
-// never remove them. Cross-page watches still take the exact path.
-fn changed_watch(changes: &[(u64, u64)]) -> impl Fn((u64, u64)) -> bool + '_ {
-    const SHIFT: u32 = 20;
-    const PAGES: usize = 2048;
-    let mut dirty = [false; PAGES];
-    let mut remaining = PAGES as u64;
+// Legend[FAC] (FiXaFAiL): visit only buckets named by this batch of
+// changes. Folding and including the last endpoint can add candidates,
+// never remove them. Cross-page watches use the always-visited last
+// bucket. A bucket match never replaces the exact intersection check.
+const WATCH_SHIFT: u32 = 20;
+const WATCH_PAGES: usize = 2048;
+
+fn watch_page((from, to): (u64, u64)) -> usize {
+    let page = from >> WATCH_SHIFT;
+    if page == to >> WATCH_SHIFT { page as usize % WATCH_PAGES } else { WATCH_PAGES }
+}
+
+fn dirty_pages(changes: &[(u64, u64)]) -> [bool; WATCH_PAGES + 1] {
+    let mut dirty = [false; WATCH_PAGES + 1];
+    dirty[WATCH_PAGES] = true;
+    let mut remaining = WATCH_PAGES as u64;
     for &(from, to) in changes {
-        let first = from >> SHIFT;
-        let last = to >> SHIFT;
+        let first = from >> WATCH_SHIFT;
+        let last = to >> WATCH_SHIFT;
         // Bound the work even for a whole-heap change.
         if last < first || last - first >= remaining {
             dirty.fill(true);
@@ -2446,13 +2504,16 @@ fn changed_watch(changes: &[(u64, u64)]) -> impl Fn((u64, u64)) -> bool + '_ {
         }
         remaining -= last - first + 1;
         for page in first..=last {
-            dirty[page as usize % PAGES] = true;
+            dirty[page as usize % WATCH_PAGES] = true;
         }
     }
-    move |watch: (u64, u64)| {
-        let page = watch.0 >> SHIFT;
-        (page != watch.1 >> SHIFT || dirty[page as usize % PAGES]) && meets(changes, watch)
-    }
+    dirty
+}
+
+#[cfg(test)]
+fn changed_watch(changes: &[(u64, u64)]) -> impl Fn((u64, u64)) -> bool + '_ {
+    let dirty = dirty_pages(changes);
+    move |watch| dirty[watch_page(watch)] && meets(changes, watch)
 }
 
 static DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -4753,12 +4814,7 @@ impl State {
                 let released = slots.len();
                 if !changes.is_empty() {
                     let changes = joined(changes);
-                    let hit = changed_watch(&changes);
-                    for (watch, at) in &picks.by_watch {
-                        if hit(*watch) {
-                            slots.extend(at.iter().copied());
-                        }
-                    }
+                    picks.changed_slots(&changes, &mut slots);
                 }
                 why[0] = written as u64;
                 why[1] = (released - written) as u64;
@@ -9761,6 +9817,114 @@ mod picks_tests {
             }
         }
         by_id.into_iter().map(|(id, (f, t))| (id, f, t)).collect()
+    }
+
+    #[test]
+    fn dense_watches_keep_exact_intersections_after_a_bucket_shrinks() {
+        let mut picks = Picks::<u32>::default();
+        const PAGE: u64 = 1 << 20;
+        const TURN: u64 = 2048 * PAGE;
+        // Move slots within the first bucket and across a fold of the address.
+        for slot in 0..1024 {
+            let from = u64::from(slot) * 1024;
+            picks.update(slot, Some(Picked { copy: None, watch: (from, from + 1024), entry: None }));
+        }
+        let initial = picks.ranges[0].capacity();
+        for slot in 1..1010 {
+            picks.update(slot, None);
+        }
+        assert!(picks.ranges[0].capacity() < initial);
+        for (slot, watch) in [
+            (1024, (TURN + 1, TURN + 4)),
+            (1025, (PAGE - 1, PAGE + 3)),
+            (1026, (0, 1024)),
+            (1027, (u64::MAX - 2, u64::MAX)),
+        ] {
+            picks.update(slot, Some(Picked { copy: None, watch, entry: None }));
+        }
+        picks.update(0, None);
+        let mut result = Vec::new();
+        picks.changed_slots(&[(1, 4), (PAGE, PAGE + 1), (u64::MAX - 1, u64::MAX)], &mut result);
+        result.sort_unstable();
+        assert_eq!(result, [1025, 1026, 1027]);
+        result.clear();
+        picks.changed_slots(&[(PAGE - 1, PAGE), (TURN, TURN + 2)], &mut result);
+        result.sort_unstable();
+        assert_eq!(result, [1023, 1024, 1025]);
+    }
+
+    #[test]
+    fn dense_watches_preserve_every_slot_through_moves_and_replacements() {
+        let mut picks = Picks::<u32>::default();
+        let mut expected = std::collections::BTreeMap::new();
+        let mut seed = 0x7ace_009a_415c_7871_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed >> 21
+        };
+        for round in 0..512 {
+            for _ in 0..64 {
+                let slot = (next() % 1024) as u32;
+                let start = next();
+                let watch = match next() % 8 {
+                    0 => None,
+                    1 => Some((0, 0)),
+                    2 => Some((3, 5)),
+                    3 => Some((u64::MAX - 2, u64::MAX)),
+                    4 => Some(((1 << 31) + 3, (1 << 31) + 5)),
+                    _ => Some((start, start + next() % (1 << 25))),
+                };
+                if let Some(range) = watch {
+                    expected.insert(slot, range);
+                } else {
+                    expected.remove(&slot);
+                }
+                picks.update(slot, watch.map(|watch| Picked { watch, entry: None, copy: None }));
+            }
+            assert_eq!(picks.ranges.iter().map(Vec::len).sum::<usize>(), picks.by_watch.len());
+            assert_eq!(picks.slots.len(), expected.len());
+            let mut members = 0;
+            for (page, ranges) in picks.ranges.iter().enumerate() {
+                for (pos, group) in ranges.iter().enumerate() {
+                    assert_eq!(super::watch_page(group.watch), page);
+                    assert_eq!(picks.by_watch[&group.watch], pos);
+                    assert!(!group.more.contains(&group.first));
+                    for slot in std::iter::once(&group.first).chain(&group.more) {
+                        assert_eq!(expected[slot], group.watch);
+                        members += 1;
+                    }
+                }
+            }
+            assert_eq!(members, expected.len());
+            let raw = match round % 6 {
+                0 => vec![(3, 4), (4, 6), (0, 3)],
+                1 => vec![(u64::MAX - 1, u64::MAX)],
+                2 => vec![(0, u64::MAX)],
+                3 => vec![],
+                _ => (0..100).map(|_| (next(), next())).map(|(x, y)| (x.min(y), x.max(y))).collect(),
+            };
+            let changes = super::joined(raw);
+            let mut found = vec![u32::MAX];
+            picks.changed_slots(&changes, &mut found);
+            assert_eq!(found.remove(0), u32::MAX);
+            found.sort_unstable();
+            let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+            for (&slot, &watch) in &expected {
+                groups.entry(watch).or_default().push(slot);
+            }
+            let mut reference = Vec::new();
+            for (watch, slots) in groups {
+                if super::meets(&changes, watch) {
+                    reference.extend(slots);
+                }
+            }
+            reference.sort_unstable();
+            assert_eq!(found, reference);
+        }
+        for slot in expected.into_keys() {
+            picks.update(slot, None);
+        }
+        assert!(picks.slots.is_empty() && picks.by_watch.is_empty() && picks.ranges.iter().all(Vec::is_empty));
     }
 
     #[test]
