@@ -4133,19 +4133,13 @@ pub(crate) struct OwnedSend {
     pub(crate) offset: u64,
     pub(crate) len: u64,
     /// All of it, or of a buffer object the pages that changed.
-    parts: crate::changed::Parts,
-    zeros: Option<crate::host::zero_copy::Selection>,
+    pub(crate) parts: crate::changed::Parts,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
     arena: Option<usize>,
 }
 
 impl OwnedSend {
-    // Legend[FAC] (FiXaFAiL) - all three Copy paths use the same source offsets.
-    pub(crate) fn sources(&self) -> impl Iterator<Item = (&ID3D12Resource, u64, u64, u64)> {
-        crate::host::zero_copy::sources(&self.upload, self.offset, &self.parts, self.zeros.as_ref())
-    }
-
     /// Whether `upload` is a buffer of its own (retired by the caller).
     pub(crate) fn own_buffer(&self) -> bool {
         self.arena.is_none()
@@ -4355,7 +4349,6 @@ fn owned_upload_unlocked(
     // SAFETY: the upload memory's mapping, `len` bytes at least.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
     let mut parts = vec![(0, len)];
-    let mut zeros = None;
     match &shadow.uploaded {
         Some(object) => {
             let why = match why {
@@ -4394,8 +4387,9 @@ fn owned_upload_unlocked(
                 }
                 into.copy_from_slice(&beside);
                 crate::copyback::readbacks::sent_up(rb, &beside);
-            } else {
-                zeros = crate::host::zero_copy::take(shadow.start as *const u8, into, &mut parts);
+            } else if !crate::host::read_title(shadow.start as *const u8, into) {
+                // A page not readable reads as zeros.
+                into.fill(0);
             }
             if !matches!(why, Upload::Readback) {
                 let i = why as usize * 2;
@@ -4408,7 +4402,7 @@ fn owned_upload_unlocked(
         ticket.nothing(arena);
         return;
     }
-    ticket.finish(OwnedSend { copy: shadow.clone(), upload, offset, len, parts, zeros, arena });
+    ticket.finish(OwnedSend { copy: shadow.clone(), upload, offset, len, parts, arena });
 }
 
 /// Whether uploads of taken buffers or buffer objects wait for a

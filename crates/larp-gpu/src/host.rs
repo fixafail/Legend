@@ -119,7 +119,6 @@ pub(crate) struct Host {
     /// The last value signalled on `copy_fence` (sent under the submission
     /// lock).
     copy_sent: std::sync::atomic::AtomicU64,
-    copy_zero: OnceLock<Option<zero_copy::Seed>>,
     /// Per host queue, the value of `copy_fence` it was told to wait for
     /// last, or found reached ([`Host::behind_copies`]).
     copy_waited: Mutex<[u64; 2]>,
@@ -746,8 +745,6 @@ impl CopyRef<'_> {
 
 mod cardwait;
 mod copy_stream;
-// Legend[FAC] (FiXaFAiL) - local source for verified zero spans on the Copy queue.
-pub(crate) mod zero_copy;
 
 /// One upload's surviving destination bytes, `[from, to)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3240,7 +3237,6 @@ fn create() -> windows::core::Result<Host> {
             copy_queue,
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
-            copy_zero: OnceLock::new(),
             copy_waited: Mutex::new([0; 2]),
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
@@ -9166,11 +9162,11 @@ impl Host {
         if split_for_tiles {
             let mut independent: Vec<CopyRef<'_>> = Vec::with_capacity(independent_n);
             for send in &up {
-                independent.extend(send.sources().map(|(from, offset, at, len)| CopyRef {
+                independent.extend(send.parts.iter().map(|&(at, len)| CopyRef {
                     class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
                     to: &send.copy.buffer,
-                    from,
-                    offset,
+                    from: &send.upload,
+                    offset: send.offset + at,
                     at,
                     len,
                 }));
@@ -9220,11 +9216,11 @@ impl Host {
                 });
             }
             for send in &up {
-                copies.extend(send.sources().map(|(from, offset, at, len)| CopyRef {
+                copies.extend(send.parts.iter().map(|&(at, len)| CopyRef {
                     class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
                     to: &send.copy.buffer,
-                    from,
-                    offset,
+                    from: &send.upload,
+                    offset: send.offset + at,
                     at,
                     len,
                 }));
@@ -9360,12 +9356,12 @@ impl Host {
         if !up.is_empty() {
             let copies: Vec<CopyUp> = up
                 .iter()
-                .flat_map(|send| send.sources().map(move |part| (send, part)))
-                .map(|(send, (from, offset, at, len))| CopyUp {
+                .flat_map(|send| send.parts.iter().map(move |part| (send, part)))
+                .map(|(send, &(at, len))| CopyUp {
                     class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
                     to: send.copy.buffer.clone(),
-                    from: from.clone(),
-                    offset,
+                    from: send.upload.clone(),
+                    offset: send.offset + at,
                     at,
                     len,
                 })
@@ -9511,7 +9507,6 @@ impl Host {
         let Some((lease, list)) = self.copy_list() else {
             fail(format_args!("no list for the copy queue"));
         };
-        self.copy_zero.get_or_init(|| zero_copy::Seed::record(self, &list));
         let mut local = [0u64; 2 * COPY_CLASSES];
         // SAFETY: `list` is open on this thread's copy allocator; the caller
         // keeps source and destination buffers alive until `number` finishes.
@@ -17734,8 +17729,6 @@ impl Meter {
             let (prep_sub_peaks_us, extra_peaks_us) = headline.detail_peaks();
             let (fps, ms, [cpu, gpu, copy_ms, copy_mb, back_ms, back_mb, draws, dropped, indirect], busy) =
                 headline.figures();
-            // Legend[FAC] (FiXaFAiL) - only scan when both queue clocks covered the window.
-            zero_copy::select(busy, headline.busy_secs, headline.secs);
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
