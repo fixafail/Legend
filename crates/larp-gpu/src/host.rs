@@ -17734,6 +17734,8 @@ impl Meter {
             let (prep_sub_peaks_us, extra_peaks_us) = headline.detail_peaks();
             let (fps, ms, [cpu, gpu, copy_ms, copy_mb, back_ms, back_mb, draws, dropped, indirect], busy) =
                 headline.figures();
+            // Legend[FAC] (FiXaFAiL) - only scan when both queue clocks covered the window.
+            zero_copy::select(busy, headline.busy_secs, headline.secs);
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \

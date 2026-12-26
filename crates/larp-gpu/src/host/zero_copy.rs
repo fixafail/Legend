@@ -11,7 +11,10 @@
 
 use super::{Host, Pool, host_if_initialized, on_wine};
 use crate::changed::Parts;
-use std::sync::{Mutex, atomic::Ordering};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
 
 const BLOCK: usize = 64 << 10;
@@ -19,6 +22,7 @@ const LOCAL: usize = 1 << 20;
 const LIMIT: usize = 16 << 20;
 
 pub(super) struct Seed {
+    enabled: AtomicBool,
     before: u64,
     local: ID3D12Resource,
     _upload: ID3D12Resource,
@@ -48,6 +52,7 @@ impl Seed {
             }
         }
         Some(Self {
+            enabled: AtomicBool::new(false),
             before: host.copy_sent.load(Ordering::Acquire),
             local,
             _upload: upload,
@@ -118,11 +123,42 @@ fn stage(snapshot: &[u8], upload: &mut [u8], parts: &mut Parts) -> u64 {
     mask
 }
 
+/// Queue activity is a cost hint, never a synchronization condition.
+/// Do not tax CPU-bound frames with a snapshot scan. Decide once per
+/// existing reporting window, using the unrounded time-weighted fraction.
+fn saturated(busy: Option<f64>, covered: f64, elapsed: f64) -> bool {
+    elapsed > 0.0
+        && elapsed.is_finite()
+        && covered == elapsed
+        && busy.is_some_and(|pct| (97.0..=100.0).contains(&pct))
+}
+
+pub(super) fn select(busy: Option<f64>, covered: f64, elapsed: f64) {
+    let Some(seed) = host_if_initialized()
+        .and_then(|h| h.copy_zero.get())
+        .and_then(Option::as_ref)
+    else {
+        return;
+    };
+    let enabled = saturated(busy, covered, elapsed);
+    seed.enabled.store(enabled, Ordering::Relaxed);
+    if crate::cardzones::times() {
+        tracing::info!(
+            enabled,
+            busy,
+            covered,
+            elapsed,
+            "copy source: scan Taken snapshots"
+        );
+    }
+}
+
 fn available() -> Option<&'static Seed> {
     let host = host_if_initialized()?;
     let seed = host.copy_zero.get()?.as_ref()?;
     // A geometry unmap can advance this fence before the first upload list.
-    (host.copy_sent.load(Ordering::Acquire) > seed.before).then_some(seed)
+    (seed.enabled.load(Ordering::Relaxed) && host.copy_sent.load(Ordering::Acquire) > seed.before)
+        .then_some(seed)
 }
 
 /// The caller has already excluded anything with readback or a persistent
@@ -188,6 +224,18 @@ mod tests {
     }
 
     #[test]
+    fn only_a_fully_observed_gpu_bound_window_pays_for_scanning() {
+        for busy in [None, Some(f64::NAN), Some(-1.0), Some(96.999), Some(101.0)] {
+            assert!(!saturated(busy, 5.0, 5.0));
+        }
+        for pct in [97.0, 99.3, 100.0] {
+            assert!(saturated(Some(pct), 5.08, 5.08));
+            assert!(!saturated(Some(pct), 4.2, 5.08));
+            assert!(!saturated(Some(pct), 0.0, 0.0));
+        }
+    }
+
+    #[test]
     fn exact_bytes_and_local_bounds() {
         let mut image = vec![0; 2 * LOCAL + 19];
         assert_eq!(check(&image, 3), 7);
@@ -236,8 +284,18 @@ mod tests {
         };
         h.copy_send_refs(1, &[fill(0, N as u64)]);
         assert!(available().is_none());
+        select(Some(99.0), 5.0, 5.0);
+        assert!(available().is_none());
         h.signal_copies();
+        assert!(available().is_some());
+        select(Some(92.0), 5.0, 5.0);
         let mut parts = vec![(0, N as u64)];
+        let inactive = vec![0u8; N];
+        let mut direct = vec![0xaau8; N];
+        assert!(take(inactive.as_ptr(), &mut direct, &mut parts).is_none());
+        assert_eq!(inactive, direct);
+        assert_eq!(parts, [(0, N as u64)]);
+        select(Some(98.0), 5.0, 5.0);
         assert!(take(std::ptr::null(), staged, &mut parts).is_none());
         assert_eq!(parts, [(0, N as u64)]);
         let mut expected = vec![0u8; N];
@@ -246,6 +304,9 @@ mod tests {
         expected[N - 1] = 0x82;
         let selection = take(expected.as_ptr(), staged, &mut parts).unwrap();
         assert_ne!(selection.mask, 0);
+        // A later window cannot change the contents of a pending send.
+        select(None, 0.0, 5.0);
+        assert!(available().is_none());
         let mut copies: Vec<_> = sources(&input, OFF as u64, &parts, Some(&selection))
             .map(|(from, offset, at, len)| CopyRef {
                 class: CopyClass::Taken,
