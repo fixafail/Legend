@@ -1800,6 +1800,597 @@ pub(super) mod gpu {
         assert!(wrong.is_empty(), "{} failures\n{}", wrong.len(), wrong.join("\n"));
     }
 
+    /// A console compute program of one group of 8 threads (lanes 0..7 of one wave) that
+    /// samples a one-row texture with implicit derivatives (`image_sample`, a point sampler
+    /// over levels 0..6) in code only lanes 0..3 run (`s_and_saveexec` of `v_cmp_gt_u32 4, v0`,
+    /// `s_cbranch_execz`), at u = `s0` + n * `s1` and v = 0.5, n the lane's low bit (plus 1
+    /// with `looped`): the quad's coordinates differ across and not down, so that their
+    /// level is the same however a host weighs the two. Only the lane `s2` names stores what
+    /// it read (the others are out of EXEC at the store).
+    ///
+    /// Plain: u is made in the code of lanes 0..3 and the sample is in a branch that only the
+    /// lane `s2` names takes, so its neighbours in the quad are at the block that made u and
+    /// not at the sample.
+    ///
+    /// `looped`: u is made in a loop that a lane leaves after n rounds (`s1` added in each),
+    /// and the four lanes sample together behind it, so the lanes are at the sample together
+    /// and in the loop's block only while they go round.
+    fn quad_sample_among_some_lanes(looped: bool) -> HostShader {
+        let vop2 = host_float_tests::vop2;
+        let s_and_exec_vcc = 0x8000_0000 | 0x0E << 23 | EXEC_LO << 16 | VCC_LO << 8 | EXEC_LO;
+        // s7 = 0 (the heap's high dword); the image's descriptor from the heap at byte s3.
+        let mut body = vec![s_mov_b32(7, 0x80)];
+        body.extend([0x3D << 26 | 0x03 << 18 | 12 << 6 | 6 >> 1, 3 << 25]);
+        for (reg, word) in [(20, 0x92), (21, 6 << 20), (22, 1 << 26)] {
+            body.extend([s_mov_b32(reg, 0xFF), word]);
+        }
+        body.push(s_mov_b32(23, 0x80));
+        if looped {
+            body.extend([
+                vop1(0x001, 5, vgpr(1)),                 // v_mov_b32 v5, v1 (u before the loop: s0)
+                vop1(0x001, 6, 255),                     // v_mov_b32 v6, 0.5
+                0.5f32.to_bits(),
+                vop2(0x1B, 7, 0, 128 + 1),               // v_and_b32 v7, 1, v0
+                vop2(0x25, 7, 7, 128 + 1),               // v_add_nc_u32 v7, 1, v7 (the lane's rounds)
+                0x7C00_0000 | 0xC4 << 17 | (128 + 4),    // v_cmp_gt_u32 vcc_lo, 4, v0
+                s_and_saveexec_vcc(24),
+                s_cbranch_execz(12),                     // (the other lanes: to the store)
+                s_mov_b32(26, EXEC_LO as u8),            // s_mov_b32 s26, exec_lo
+                // the loop: a lane leaves EXEC when its rounds are done
+                vop2(0x03, 5, 5, vgpr(2)),               // v_add_f32 v5, v2, v5
+                vop2(0x25, 7, 7, 193),                   // v_add_nc_u32 v7, -1, v7
+                0x7C00_0000 | 0xC5 << 17 | 7 << 9 | 128, // v_cmp_ne_u32 vcc_lo, 0, v7
+                s_and_exec_vcc,                          // s_and_b32 exec_lo, exec_lo, vcc_lo
+                0xBF80_0000 | 9 << 16 | 0xFFFB,          // s_cbranch_execnz -5 (the loop's first)
+                s_mov_b32(EXEC_LO as u8, 26),            // s_mov_b32 exec_lo, s26
+                // image_sample v3, v[5:6], s[12:19], s[20:23] (2D, one channel)
+                0x3C << 26 | 0x20 << 18 | 0x108,
+                5 | 3 << 8 | 3 << 16 | 5 << 21,
+                0x7C00_0000 | 0xC2 << 17 | 2,            // v_cmp_eq_u32 vcc_lo, s2, v0
+                s_and_exec_vcc,                          // s_and_b32 exec_lo, exec_lo, vcc_lo
+                vop1(0x001, 0, vgpr(3)),                 // v_mov_b32 v0, v3
+            ]);
+        } else {
+            body.extend([
+                vop2(0x1B, 5, 0, 128 + 1),               // v_and_b32 v5, 1, v0
+                vop1(0x06, 5, vgpr(5)),                  // v_cvt_f32_u32 v5, v5
+                0x7C00_0000 | 0xC4 << 17 | (128 + 4),    // v_cmp_gt_u32 vcc_lo, 4, v0
+                s_and_saveexec_vcc(24),
+                s_cbranch_execz(9),                      // (the other lanes: to the store)
+                vop2(0x08, 5, 5, vgpr(2)),               // v_mul_f32 v5, v2, v5
+                vop2(0x03, 5, 5, vgpr(1)),               // v_add_f32 v5, v1, v5
+                vop1(0x001, 6, 255),                     // v_mov_b32 v6, 0.5
+                0.5f32.to_bits(),
+                0x7C00_0000 | 0xC2 << 17 | 2,            // v_cmp_eq_u32 vcc_lo, s2, v0
+                s_and_saveexec_vcc(25),
+                s_cbranch_execz(2),                      // (the other lanes: to the store)
+                // image_sample v0, v[5:6], s[12:19], s[20:23] (2D, one channel)
+                0x3C << 26 | 0x20 << 18 | 0x108,
+                5 | 3 << 16 | 5 << 21,
+            ]);
+        }
+        build_cs_full(&body, true, [8, 1, 1], false, true, None, |_| {})
+    }
+
+    /// [`quad_sample_among_some_lanes`] on each backend that takes its pipeline (WARP refuses
+    /// one that keeps the console's wave of 32 lanes), once for each of lanes 0..3 as the
+    /// lane that stores: what does not read level 2 of the 64 texels, the level of the
+    /// quad's coordinates (four texels apart across, none down). The texel read tells the
+    /// level: texel x holds x at every level.
+    fn quad_sample_levels(looped: bool) -> (Vec<&'static str>, Vec<String>) {
+        let shader = quad_sample_among_some_lanes(looped);
+        let typed = Typed {
+            slot: 1,
+            format: DXGI_FORMAT_R32_FLOAT,
+            stride: 0,
+            view: TestView::Texture { width: 64, levels: 7 },
+        };
+        // u of a lane: 33/128, and 1/16 more in the odd ones; clear of the texel edges of
+        // levels 0..4.
+        let (first, step) = (33.0f32 / 128.0, 1.0f32 / 16.0);
+        let base = if looped { first - step } else { first };
+        let cases: Vec<[u32; 4]> = (0..4).map(|lane| [base.to_bits(), step.to_bits(), lane, 32]).collect();
+        let (mut ran, mut wrong) = (Vec::new(), Vec::new());
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let host = match device(warp) {
+                Ok(host) => host,
+                Err(e) => {
+                    eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                    continue;
+                }
+            };
+            if let Err(e) = host.compute_pipeline(&shader) {
+                eprintln!("{label}: no pipeline ({e}); skipped");
+                continue;
+            }
+            let got = run(&host, &shader, &cases, Some(typed)).unwrap_or_else(|e| panic!("{label}: {e}"));
+            for (lane, got) in got.into_iter().enumerate() {
+                let u = first + (lane & 1) as f32 * step;
+                let want = (u * 16.0).floor();
+                if got != want.to_bits() {
+                    let got = f32::from_bits(got);
+                    let level = (0..7).find(|&l| (u * (64 >> l) as f32).floor() == got);
+                    wrong.push(format!(
+                        "{label}: lane {lane} at u = {u} read texel {got} (of level {level:?}), expected {want} of level 2"
+                    ));
+                }
+            }
+            ran.push(label);
+        }
+        (ran, wrong)
+    }
+
+    /// A compute program's sample with implicit derivatives in a branch that one lane of a
+    /// quad takes alone, of a coordinate made where only some lanes of the wave are: the
+    /// quad's lanes are read in the block that made the coordinate, where the neighbours are
+    /// (`quad_lanes`), and the sample reads the level of their differences. Read at the
+    /// sample, the neighbours are as the host gives a lane that is elsewhere: on an NVIDIA
+    /// RTX 3060 Ti zero, which made the gradients the coordinate's own size, or nothing where
+    /// the three lanes read were all elsewhere (levels 5, 4, 4 and 0 for lanes 0..3 here
+    /// instead of 2).
+    #[test]
+    fn a_compute_sample_in_a_lane_branch_reads_its_quad_where_the_coordinate_was_made() {
+        lower::QUAD_READS.set([0; 3]);
+        let (ran, mut wrong) = quad_sample_levels(false);
+        // (u and v, in each lowering of the program)
+        let [whole, made, here] = lower::QUAD_READS.get();
+        if !(made > 0 && whole == 0 && here == 0) {
+            wrong.push(format!("the quad's lanes were read {whole} times whole, {made} where made, {here} here"));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        if ran.is_empty() {
+            eprintln!("no backend ran the program: only where its lanes are read was checked");
+        }
+    }
+
+    /// The same sample behind a loop that made its coordinate and that each lane left on its
+    /// own, where only some lanes of the wave are: the quad's lanes are read at the sample,
+    /// where the four are together again, not in the loop's block (there a lane in its last
+    /// round has only the lanes that still go round). The other coordinate, made before the
+    /// loop where every lane is, is read there.
+    #[test]
+    fn a_compute_sample_behind_a_lane_loop_reads_its_quad_at_the_sample() {
+        lower::QUAD_READS.set([0; 3]);
+        let (ran, mut wrong) = quad_sample_levels(true);
+        // (u here, v where made, in each lowering of the program)
+        let [whole, made, here] = lower::QUAD_READS.get();
+        if !(here > 0 && made == here && whole == 0) {
+            wrong.push(format!("the quad's lanes were read {whole} times whole, {made} where made, {here} here"));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        if ran.is_empty() {
+            eprintln!("no backend ran the program: only where its lanes are read was checked");
+        }
+    }
+
+    /// What the register of the coordinate u holds in the lanes of the quad that do not run
+    /// the code that makes u ([`quad_sample_beside_some_lanes`]).
+    #[derive(Clone, Copy, PartialEq)]
+    enum Before {
+        /// `s0`, written in every lane before.
+        Block,
+        /// `s0`, written in every lane before, and `s1` more in the odd lanes, added in a
+        /// branch of their own that joins again before.
+        Join,
+        /// [`Self::Join`] with that branch and all after it in a branch that only lanes 0..3
+        /// take: the join is no block every lane runs, and the odd lanes' write lies between
+        /// the last such block that wrote the register and the sample.
+        Branch,
+        /// [`Self::Join`] with `s0` written in every lane in a piece laid out of line: the
+        /// wave runs it before the odd lanes' branch, to which it jumps back, but it lies
+        /// behind the join, between the last block every lane runs that has the register's
+        /// value and the sample.
+        Aside,
+        /// [`Self::Branch`] with the odd lanes' branch twice: they hold `s1` twice more, from
+        /// the second join.
+        Twice,
+        /// `s0`, written in every lane before, and a piece laid out of line behind the sample
+        /// that the wave runs first and jumps back from.
+        Behind,
+        /// `s0`, written in every lane before, and `s1` more on the other way of a branch the
+        /// wave takes together, which ends without coming by the sample.
+        Apart,
+        /// `s0`, written in every lane before, and `s1` more in the odd lanes in a branch of
+        /// their own, from which the wave may go on without joining the even lanes.
+        Astray,
+        /// `s0`, written in lanes 0..3 only, in a branch that only they take: no block every
+        /// lane runs wrote the register, nor did the hardware set it up on entry.
+        Part,
+        /// Nothing the program wrote, and nothing the hardware set up on entry.
+        Nothing,
+        /// The thread's number in its group, which the hardware set up on entry: u is made in
+        /// that register.
+        Entry,
+    }
+
+    /// A console compute program of one group of 8 threads (lanes 0..7 of one wave) that
+    /// samples the one-row texture of [`quad_sample_among_some_lanes`] with implicit
+    /// derivatives in a branch that only the lane `s2` names takes, at v = 0.5 (made in every
+    /// lane) and a u made in code only lanes 0 and 2 run (`v_cmp_eq_u32 0, v0 & 5`): `s0` +
+    /// `s1`. Lanes 1 and 3 of the quad are not there: on the console their register holds what
+    /// it held `before`, and the sampler takes that for the derivative across (lane 1's u less
+    /// lane 0's; down, lane 2's u is lane 0's).
+    fn quad_sample_beside_some_lanes(before: Before) -> HostShader {
+        let vop2 = host_float_tests::vop2;
+        // s7 = 0 (the heap's high dword); the image's descriptor from the heap at byte s3.
+        let mut body = vec![s_mov_b32(7, 0x80)];
+        body.extend([0x3D << 26 | 0x03 << 18 | 12 << 6 | 6 >> 1, 3 << 25]);
+        for (reg, word) in [(20, 0x92), (21, 6 << 20), (22, 1 << 26)] {
+            body.extend([s_mov_b32(reg, 0xFF), word]);
+        }
+        body.push(s_mov_b32(23, 0x80));
+        if before == Before::Nothing {
+            body.extend([
+                vop1(0x001, 7, 255),                     // v_mov_b32 v7, 0.5
+                0.5f32.to_bits(),
+                vop2(0x1B, 5, 0, 128 + 5),               // v_and_b32 v5, 5, v0
+                0x7C00_0000 | 0xC2 << 17 | 5 << 9 | 128, // v_cmp_eq_u32 vcc_lo, 0, v5
+                s_and_saveexec_vcc(24),
+                s_cbranch_execz(6),                      // (the other lanes: to the store)
+                vop2(0x03, 6, 1, vgpr(2)),               // v_add_f32 v6, v2, v1 (u, in a register not written before)
+                0x7C00_0000 | 0xC2 << 17 | 2,            // v_cmp_eq_u32 vcc_lo, s2, v0
+                s_and_saveexec_vcc(25),
+                s_cbranch_execz(2),                      // (the other lanes: to the store)
+                // image_sample v0, v[6:7], s[12:19], s[20:23] (2D, one channel)
+                0x3C << 26 | 0x20 << 18 | 0x108,
+                6 | 3 << 16 | 5 << 21,
+            ]);
+            return build_cs_full(&body, true, [8, 1, 1], false, true, None, |_| {});
+        }
+        if before == Before::Entry {
+            body.extend([
+                vop1(0x001, 5, vgpr(1)),                 // v_mov_b32 v5, v1 (s0)
+                vop1(0x001, 1, 255),                     // v_mov_b32 v1, 0.5 (v, in every lane)
+                0.5f32.to_bits(),
+                vop2(0x1B, 7, 0, 128 + 5),               // v_and_b32 v7, 5, v0
+                0x7C00_0000 | 0xC2 << 17 | 7 << 9 | 128, // v_cmp_eq_u32 vcc_lo, 0, v7
+                s_and_saveexec_vcc(24),
+                s_cbranch_execz(6),                      // (the other lanes: to the store)
+                0x7C00_0000 | 0xC2 << 17 | 2,            // v_cmp_eq_u32 vcc_lo, s2, v0 (the lane that samples)
+                vop2(0x03, 0, 5, vgpr(2)),               // v_add_f32 v0, v2, v5 (u, in the thread number's register)
+                s_and_saveexec_vcc(25),
+                s_cbranch_execz(2),                      // (the other lanes: to the store)
+                // image_sample v0, v[0:1], s[12:19], s[20:23] (2D, one channel)
+                0x3C << 26 | 0x20 << 18 | 0x108,
+                3 << 16 | 5 << 21,
+            ]);
+            return build_cs_full(&body, true, [8, 1, 1], false, true, None, |_| {});
+        }
+        if before != Before::Part {
+            body.push(vop1(0x001, 5, vgpr(1)));          // v_mov_b32 v5, v1 (every lane: s0)
+        }
+        body.extend([
+            vop1(0x001, 6, 255),                         // v_mov_b32 v6, 0.5
+            0.5f32.to_bits(),
+        ]);
+        let rest = match before {
+            Before::Branch => 16,
+            Before::Twice => 22,
+            Before::Part => 11,
+            _ => 0,
+        };
+        if rest > 0 {
+            body.extend([
+                vop2(0x1B, 7, 0, 128 + 4),               // v_and_b32 v7, 4, v0
+                0x7C00_0000 | 0xC2 << 17 | 7 << 9 | 128, // v_cmp_eq_u32 vcc_lo, 0, v7
+                s_and_saveexec_vcc(27),
+                s_cbranch_execz(rest),                   // (lanes 4..7: to the store)
+            ]);
+        }
+        if before == Before::Part {
+            body.push(vop1(0x001, 5, vgpr(1)));          // v_mov_b32 v5, v1 (lanes 0..3: s0)
+        }
+        if before == Before::Behind {
+            body.extend([
+                0xBF06_0000 | 160 << 8 | 3,              // s_cmp_eq_u32 s3, 32 (so it is in every case)
+                0xBF80_0000 | 5 << 16 | 11,              // s_cbranch_scc1 (the wave: to the piece)
+            ]);
+        }
+        if before == Before::Apart {
+            body.extend([
+                0xBF06_0000 | 160 << 8 | 3,              // s_cmp_eq_u32 s3, 32 (so it is in every case)
+                0xBF80_0000 | 5 << 16 | 2,               // s_cbranch_scc1 (the wave: over the other way)
+                vop2(0x03, 5, 5, vgpr(2)),               // v_add_f32 v5, v2, v5 (every lane: s0 + s1)
+                0xBF80_0000 | 2 << 16 | 10,              // s_branch (to the store)
+            ]);
+        }
+        if before == Before::Astray {
+            body.extend([
+                vop2(0x1B, 7, 0, 128 + 1),               // v_and_b32 v7, 1, v0
+                0x7C00_0000 | 0xC5 << 17 | 7 << 9 | 128, // v_cmp_ne_u32 vcc_lo, 0, v7
+                s_and_saveexec_vcc(26),
+                s_cbranch_execz(3),                      // (the even lanes: on)
+                vop2(0x03, 5, 5, vgpr(2)),               // v_add_f32 v5, v2, v5 (the odd lanes: s0 + s1)
+                0xBF06_0000 | 160 << 8 | 3,              // s_cmp_eq_u32 s3, 32 (so it is in every case)
+                0xBF80_0000 | 4 << 16 | 11,              // s_cbranch_scc0 (never: to the store)
+                s_mov_b32(EXEC_LO as u8, 26),            // s_mov_b32 exec_lo, s26
+            ]);
+        }
+        if before == Before::Aside {
+            body.extend([
+                vop1(0x001, 5, vgpr(6)),                 // v_mov_b32 v5, v6 (every lane: 0.5, not s0)
+                0xBF06_0000 | 160 << 8 | 3,              // s_cmp_eq_u32 s3, 32 (so it is in every case)
+                0xBF80_0000 | 5 << 16 | 7,               // s_cbranch_scc1 (the wave: to the piece)
+            ]);
+        }
+        let joins = match before {
+            Before::Join | Before::Branch | Before::Aside => 1,
+            Before::Twice => 2,
+            _ => 0,
+        };
+        for _ in 0..joins {
+            body.extend([
+                vop2(0x1B, 7, 0, 128 + 1),               // v_and_b32 v7, 1, v0
+                0x7C00_0000 | 0xC5 << 17 | 7 << 9 | 128, // v_cmp_ne_u32 vcc_lo, 0, v7
+                s_and_saveexec_vcc(26),
+                s_cbranch_execz(1),                      // (the even lanes: on)
+                vop2(0x03, 5, 5, vgpr(2)),               // v_add_f32 v5, v2, v5 (the odd lanes: s0 + s1)
+                s_mov_b32(EXEC_LO as u8, 26),            // s_mov_b32 exec_lo, s26
+            ]);
+        }
+        if before == Before::Aside {
+            body.extend([
+                0xBF80_0000 | 2 << 16 | 2,               // s_branch (over the piece)
+                vop1(0x001, 5, vgpr(1)),                 // v_mov_b32 v5, v1 (the piece: every lane, s0)
+                0xBF80_0000 | 2 << 16 | 0xFFF7,          // s_branch -9 (back to the odd lanes' branch)
+            ]);
+        }
+        body.extend([
+            vop2(0x1B, 7, 0, 128 + 5),                   // v_and_b32 v7, 5, v0
+            0x7C00_0000 | 0xC2 << 17 | 7 << 9 | 128,     // v_cmp_eq_u32 vcc_lo, 0, v7
+            s_and_saveexec_vcc(24),
+            s_cbranch_execz(6),                          // (the other lanes: to the store)
+            vop2(0x03, 5, 5, vgpr(2)),                   // v_add_f32 v5, v2, v5 (lanes 0 and 2: s0 + s1)
+            0x7C00_0000 | 0xC2 << 17 | 2,                // v_cmp_eq_u32 vcc_lo, s2, v0
+            s_and_saveexec_vcc(25),
+            s_cbranch_execz(2),                          // (the other lanes: to the store)
+            // image_sample v0, v[5:6], s[12:19], s[20:23] (2D, one channel)
+            0x3C << 26 | 0x20 << 18 | 0x108,
+            5 | 3 << 16 | 5 << 21,
+        ]);
+        if before == Before::Behind {
+            body.extend([
+                0xBF80_0000 | 2 << 16 | 2,               // s_branch (over the piece)
+                vop1(0x001, 7, vgpr(1)),                 // v_mov_b32 v7, v1 (the piece: another register)
+                0xBF80_0000 | 2 << 16 | 0xFFF3,          // s_branch -13 (back to behind the wave's branch)
+            ]);
+        }
+        build_cs_full(&body, true, [8, 1, 1], false, true, None, |_| {})
+    }
+
+    /// [`quad_sample_beside_some_lanes`] on each backend that takes its pipeline (WARP refuses
+    /// one that keeps the console's wave of 32 lanes), once with lane 0 and once with lane 2 as
+    /// the lane that samples and stores: what does not read `level` of the 64 texels. The texel
+    /// read tells the level: texel x holds x at every level.
+    fn quad_sample_beside_levels(before: Before, level: u32) -> (Vec<&'static str>, Vec<String>) {
+        let shader = quad_sample_beside_some_lanes(before);
+        let typed = Typed {
+            slot: 1,
+            format: DXGI_FORMAT_R32_FLOAT,
+            stride: 0,
+            view: TestView::Texture { width: 64, levels: 7 },
+        };
+        // u of lanes 0 and 2: 33/128 (s0 + s1), clear of the texel edges of levels 0..4; s1 is
+        // four texels of level 0.
+        let (u, step) = (33.0f32 / 128.0, 1.0f32 / 16.0);
+        let lanes = [0u32, 2];
+        let cases: Vec<[u32; 4]> = lanes.iter().map(|&lane| [(u - step).to_bits(), step.to_bits(), lane, 32]).collect();
+        let (mut ran, mut wrong) = (Vec::new(), Vec::new());
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let host = match device(warp) {
+                Ok(host) => host,
+                Err(e) => {
+                    eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                    continue;
+                }
+            };
+            if let Err(e) = host.compute_pipeline(&shader) {
+                eprintln!("{label}: no pipeline ({e}); skipped");
+                continue;
+            }
+            let got = run(&host, &shader, &cases, Some(typed)).unwrap_or_else(|e| panic!("{label}: {e}"));
+            for (lane, got) in lanes.into_iter().zip(got) {
+                let want = (u * (64 >> level) as f32).floor();
+                if got != want.to_bits() {
+                    let got = f32::from_bits(got);
+                    let found = (0..7).find(|&l| (u * (64 >> l) as f32).floor() == got);
+                    wrong.push(format!(
+                        "{label}: lane {lane} at u = {u} read texel {got} (of level {found:?}), expected {want} of level {level}"
+                    ));
+                }
+            }
+            ran.push(label);
+        }
+        (ran, wrong)
+    }
+
+    /// A compute program's sample with implicit derivatives whose quad has lanes that did not
+    /// run the code that made its coordinate: those lanes give what their register holds on
+    /// the console, the value every lane wrote to it before (`quad_stale`), not what the host
+    /// gives for a lane that is elsewhere. Lane 1 holds a u four texels from lane 0's: level 2.
+    /// (With the host's zero for lane 1, as an NVIDIA RTX 3060 Ti gives it, the derivative is
+    /// the coordinate itself: level 4.)
+    #[test]
+    fn a_compute_sample_beside_absent_quad_lanes_reads_what_their_register_holds() {
+        lower::QUAD_STALE.set(0);
+        let (ran, mut wrong) = quad_sample_beside_levels(Before::Block, 2);
+        if lower::QUAD_STALE.get() == 0 {
+            wrong.push("the register of the lanes that are elsewhere was not read".to_string());
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        if ran.is_empty() {
+            eprintln!("no backend ran the program: only that their register is read was checked");
+        }
+    }
+
+    /// The same where the odd lanes added to that register in a branch of their own that joins
+    /// again before the coordinate is made: the lanes that are elsewhere give what that join
+    /// left in their register. Lane 1 then holds lane 0's u: no derivative, level 0.
+    #[test]
+    fn a_compute_sample_beside_absent_quad_lanes_reads_what_a_join_left_in_their_register() {
+        lower::QUAD_STALE.set(0);
+        let (ran, mut wrong) = quad_sample_beside_levels(Before::Join, 0);
+        if lower::QUAD_STALE.get() == 0 {
+            wrong.push("the register of the lanes that are elsewhere was not read".to_string());
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        if ran.is_empty() {
+            eprintln!("no backend ran the program: only that their register is read was checked");
+        }
+    }
+
+    /// The same where that join is in a branch that only lanes 0..3 take. The odd lanes'
+    /// write is then in a block beside the way to the coordinate, after the last block every
+    /// lane runs: every lane that ran it comes by the join, whose value has that write in it,
+    /// so the lanes that are elsewhere still give what the join left in their register. Lane 1
+    /// holds lane 0's u: no derivative, level 0.
+    #[test]
+    fn a_compute_sample_beside_absent_quad_lanes_reads_a_join_that_only_some_lanes_run() {
+        lower::QUAD_STALE.set(0);
+        let (ran, mut wrong) = quad_sample_beside_levels(Before::Branch, 0);
+        if lower::QUAD_STALE.get() == 0 {
+            wrong.push("the register of the lanes that are elsewhere was not read".to_string());
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        if ran.is_empty() {
+            eprintln!("no backend ran the program: only that their register is read was checked");
+        }
+    }
+
+    /// The same where the write of every lane before that join is in a piece laid out of line:
+    /// the wave runs it first and jumps back from it, but it lies behind the join in the
+    /// program. No lane can come to it after the join, so its write and its jump back do not
+    /// count, and the lanes that are elsewhere give what the join left in their register,
+    /// which has that write in it. Lane 1 holds lane 0's u: no derivative, level 0.
+    #[test]
+    fn a_compute_sample_beside_absent_quad_lanes_reads_a_join_before_a_piece_out_of_line() {
+        lower::QUAD_STALE.set(0);
+        let (ran, mut wrong) = quad_sample_beside_levels(Before::Aside, 0);
+        if lower::QUAD_STALE.get() == 0 {
+            wrong.push("the register of the lanes that are elsewhere was not read".to_string());
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        if ran.is_empty() {
+            eprintln!("no backend ran the program: only that their register is read was checked");
+        }
+    }
+
+    /// The same with two such joins, one after the other, in the branch that only lanes 0..3
+    /// take: the same lanes run both, so only the second is read, and the block before the
+    /// branch, where every lane is. Lane 1 holds a u four texels from lane 0's: level 2.
+    #[test]
+    fn a_compute_sample_beside_absent_quad_lanes_reads_the_last_of_two_joins() {
+        lower::QUAD_STALE.set(0);
+        lower::QUAD_LEVELS.set(0);
+        let (ran, mut wrong) = quad_sample_beside_levels(Before::Twice, 2);
+        let (calls, levels) = (lower::QUAD_STALE.get(), lower::QUAD_LEVELS.get());
+        if calls == 0 || levels != 2 * calls {
+            wrong.push(format!("the register of the lanes that are elsewhere was read in {levels} blocks for {calls} values"));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        if ran.is_empty() {
+            eprintln!("no backend ran the program: only that their register is read was checked");
+        }
+    }
+
+    /// The same with a piece laid out of line behind the sample, which the wave runs before the
+    /// coordinate is made and jumps back from: no way leads from the sample back to it, so the
+    /// wave runs the sample once, after the piece, which does not write the register. Lane 1
+    /// holds a u four texels from lane 0's: level 2.
+    #[test]
+    fn a_compute_sample_beside_absent_quad_lanes_reads_their_register_past_a_piece_behind_it() {
+        lower::QUAD_STALE.set(0);
+        let (ran, mut wrong) = quad_sample_beside_levels(Before::Behind, 2);
+        if lower::QUAD_STALE.get() == 0 {
+            wrong.push("the register of the lanes that are elsewhere was not read".to_string());
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        if ran.is_empty() {
+            eprintln!("no backend ran the program: only that their register is read was checked");
+        }
+    }
+
+    /// The same with another write of the register after the last block every lane runs, on a
+    /// way that does not lead to the sample: a wave that samples did not run it. Lane 1 holds
+    /// a u four texels from lane 0's: level 2.
+    #[test]
+    fn a_compute_sample_beside_absent_quad_lanes_reads_their_register_past_a_write_on_another_way() {
+        lower::QUAD_STALE.set(0);
+        let (ran, mut wrong) = quad_sample_beside_levels(Before::Apart, 2);
+        if lower::QUAD_STALE.get() == 0 {
+            wrong.push("the register of the lanes that are elsewhere was not read".to_string());
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        if ran.is_empty() {
+            eprintln!("no backend ran the program: only that their register is read was checked");
+        }
+    }
+
+    /// The same with a write that the wave may run before the sample in lanes that then need
+    /// not come by a block whose value has it: what those lanes hold is not known, and the
+    /// lanes are read as before, where the coordinate was made.
+    #[test]
+    fn a_compute_sample_beside_absent_quad_lanes_that_may_have_written_since_reads_as_before() {
+        lower::QUAD_STALE.set(0);
+        lower::QUAD_READS.set([0; 3]);
+        let _ = quad_sample_beside_some_lanes(Before::Astray);
+        let [whole, made, here] = lower::QUAD_READS.get();
+        assert_eq!(lower::QUAD_STALE.get(), 0, "a register without a known value was read");
+        assert!(made > 0 && here == 0, "read {whole} times whole, {made} where made, {here} here");
+    }
+
+    /// The same with the register written by lanes 0..3 only before the coordinate is made:
+    /// what the other lanes hold is not known (what the wave before left in it), but the quad's
+    /// lanes that are elsewhere wrote it, and give what they wrote. Lane 1 holds a u four
+    /// texels from lane 0's: level 2.
+    #[test]
+    fn a_compute_sample_beside_absent_quad_lanes_reads_a_register_that_only_some_lanes_wrote() {
+        lower::QUAD_STALE.set(0);
+        let (ran, mut wrong) = quad_sample_beside_levels(Before::Part, 2);
+        if lower::QUAD_STALE.get() == 0 {
+            wrong.push("the register of the lanes that are elsewhere was not read".to_string());
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        if ran.is_empty() {
+            eprintln!("no backend ran the program: only that their register is read was checked");
+        }
+    }
+
+    /// The same with the coordinate made in the register of the thread's number, which the
+    /// hardware sets up on entry and nothing wrote before: the lanes that are elsewhere give
+    /// that number, as their register holds it on the console. Lane 1 holds 1, as a float next
+    /// to nothing: the derivative is the coordinate itself, level 4. (So is it with the zero
+    /// an NVIDIA RTX 3060 Ti gives for a lane that is elsewhere: on such a host this tells that
+    /// the register is read and that the program runs, not what was read.)
+    #[test]
+    fn a_compute_sample_beside_absent_quad_lanes_reads_what_the_hardware_set_up_on_entry() {
+        lower::QUAD_STALE.set(0);
+        let (ran, mut wrong) = quad_sample_beside_levels(Before::Entry, 4);
+        if lower::QUAD_STALE.get() == 0 {
+            wrong.push("the register of the lanes that are elsewhere was not read".to_string());
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        if ran.is_empty() {
+            eprintln!("no backend ran the program: only that their register is read was checked");
+        }
+    }
+
+    /// The same with the coordinate in a register that nothing wrote before and that the
+    /// hardware did not set up on entry: what the console's register holds is not known (what
+    /// the wave before left in it), and the lanes are read as before, where the coordinate was
+    /// made.
+    #[test]
+    fn a_compute_sample_beside_absent_quad_lanes_of_an_unwritten_register_reads_as_before() {
+        lower::QUAD_STALE.set(0);
+        lower::QUAD_READS.set([0; 3]);
+        let _ = quad_sample_beside_some_lanes(Before::Nothing);
+        let [whole, made, here] = lower::QUAD_READS.get();
+        assert_eq!(lower::QUAD_STALE.get(), 0, "a register without a known value was read");
+        assert!(made > 0 && whole == 0 && here == 0, "read {whole} times whole, {made} where made, {here} here");
+    }
+
     mod host_float_tests {
         use super::*;
 

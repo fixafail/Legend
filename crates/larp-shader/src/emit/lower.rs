@@ -355,6 +355,8 @@ struct Fixed<'a> {
     /// [`all_lane_blocks`], made at the first attempt that needs it ([`Fixed::whole_blocks`]):
     /// a program with no descriptor join and no left-out branch never pays for it.
     whole_blocks: std::cell::OnceCell<Option<Vec<bool>>>,
+    /// [`lane_loops`], made at the first attempt that needs it ([`Lower::same_rounds`]).
+    lane_loops: std::cell::OnceCell<Option<LaneLoops>>,
     every: Option<Vec<bool>>,
     /// Blocks controlled by a lane read in multi-wave compute.
     diverges: Option<Vec<bool>>,
@@ -475,6 +477,7 @@ impl<'a> Fixed<'a> {
             },
             diverges,
             whole_blocks,
+            lane_loops: std::cell::OnceCell::new(),
             left: if crate::ir::gone_on() { left } else { Vec::new() },
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             writes_uavs: p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
@@ -970,6 +973,20 @@ struct Lower<'a> {
     /// [`all_lane_blocks`], made at a compute program's first sample with derivatives
     /// ([`Self::quad_lanes`]).
     quad_every: Option<Option<Vec<bool>>>,
+    /// Each IR block's immediate dominator ([`crate::ir::idoms`]), made at the first such
+    /// sample whose quad may have lanes that did not run the block that made its coordinate
+    /// ([`Self::quad_stale`]).
+    quad_idom: Option<Vec<usize>>,
+    /// [`lane_regions`] and [`wave_ways`], made at the first sample that asks for them there.
+    quad_regions: Option<Vec<(usize, Vec<bool>)>>,
+    quad_ways: Option<WaveWays>,
+    /// Per DXIL block asked ([`Self::quad_sources`], [`Self::quad_present`]): the lane
+    /// indices of lanes 0, 1 and 2 of this lane's quad, and whether each is there.
+    quad_sources: HashMap<usize, [V; 3]>,
+    quad_present: HashMap<usize, [V; 3]>,
+    /// [`lane_loops`], made at the first such sample whose coordinate was made in another block
+    /// that only some lanes run ([`Self::same_rounds`]), once for every attempt.
+    lane_loops: &'a std::cell::OnceCell<Option<LaneLoops>>,
     /// Loads being lowered behind `gone`: see [`Span`].
     span: Option<Span>,
     /// A guard and "the wave is not gone" together, by DXIL block and guard.
@@ -1263,6 +1280,177 @@ pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize,
         regions.push((d, seen));
     }
     Some(regions)
+}
+
+/// The ways of the console's wave through the program: see [`wave_ways`].
+struct WaveWays {
+    /// Per block: the first block of the same code (a block and its copies have one offset).
+    code: Vec<usize>,
+    /// Per such first block: those the wave comes to it from.
+    from: Vec<Vec<usize>>,
+}
+
+/// The ways of the console's wave through the program: it runs one way through the program's
+/// branches, with the lanes that have no part in a block masked, so a block runs before another
+/// only if a way leads from it to that other one. A block and its copies are one stretch of
+/// code there, which the wave runs once for the lanes of all of them.
+fn wave_ways(p: &Program) -> WaveWays {
+    let mut first = HashMap::new();
+    let code: Vec<usize> =
+        p.blocks.iter().enumerate().map(|(k, b)| *first.entry(b.offset).or_insert(k)).collect();
+    let mut from = vec![Vec::new(); p.blocks.len()];
+    for (k, block) in p.blocks.iter().enumerate() {
+        for t in block.exit.successors() {
+            from[code[t]].push(code[k]);
+        }
+    }
+    WaveWays { code, from }
+}
+
+impl WaveWays {
+    /// Writes that can affect other lanes at this sample. A clone shares the
+    /// sample's instruction address even without a path between the IR blocks.
+    /// A loop around any contributing value would require per-iteration history.
+    fn possible_writers(&self, here: usize, made: usize, chain: &[(usize, Value)]) -> Option<Vec<bool>> {
+        let mut writers = self.before(here);
+        if writers[here]
+            || (made != here && self.before(made)[made])
+            || chain.iter().any(|&(b, _)| self.before(b)[b])
+        {
+            return None;
+        }
+        for (k, &code) in self.code.iter().enumerate() {
+            if k != here && code == self.code[here] {
+                writers[k] = true;
+            }
+        }
+        Some(writers)
+    }
+
+    /// Per block: whether the wave may run it before block `to` (or again, for `to` and its
+    /// copies: `to` lies in a loop of the wave).
+    fn before(&self, to: usize) -> Vec<bool> {
+        let mut seen = vec![false; self.code.len()];
+        let mut open = self.from[self.code[to]].clone();
+        while let Some(b) = open.pop() {
+            if !std::mem::replace(&mut seen[b], true) {
+                open.extend(&self.from[b]);
+            }
+        }
+        self.code.iter().map(|&c| seen[c]).collect()
+    }
+}
+
+// Legend[FAC] (FiXaFAiL) - Fixi and Astri: preserve quad inputs across divergent samples.
+/// The loops of the graph the lanes run: see [`lane_loops`].
+#[derive(Debug)]
+pub(super) struct LaneLoops {
+    /// Per block: its innermost loop (an index into `bodies`), if it lies in one.
+    inner: Vec<Option<usize>>,
+    /// Per loop: its blocks.
+    bodies: Vec<Vec<bool>>,
+}
+
+impl LaneLoops {
+    /// Whether every loop around block `made` holds block `at` too, for a block `made` that
+    /// every lane passes on its way to `at` (as the block that makes a value read at `at`
+    /// is). A lane at `at` then came from its last pass of `made` in the same round of each
+    /// loop around `made`: on the way it neither left one, nor passed one's header (the header
+    /// is on every way to `made`, so a way from it to `at` that misses `made` would be one
+    /// from the entry). So the lanes that are at `at` together were at `made` together.
+    pub(super) fn same_rounds(&self, made: usize, at: usize) -> bool {
+        match self.inner.get(made) {
+            Some(&Some(l)) => self.bodies[l].get(at).copied().unwrap_or(false),
+            Some(None) => true,
+            None => false,
+        }
+    }
+}
+
+/// The loops of the graph the lanes run ([`Structured::exits`]; reducible, as the program's
+/// is: [`crate::structure`]). An edge back to a block that is still open on the way from the
+/// entry closes a loop: that block, its header, and every block that reaches the edge without
+/// passing the header; the edges back to one header share a loop. Two loops are apart or one
+/// lies in the other. None with an indirect exit (not followed), or where such a walk reaches
+/// the entry (the header is not on every way to the edge: no loop of a reducible graph).
+pub(super) fn lane_loops(st: &Structured) -> Option<LaneLoops> {
+    let mut succ: Vec<([usize; 2], u8)> = Vec::with_capacity(st.exits.len());
+    for e in &st.exits {
+        succ.push(match *e {
+            LaneExit::Jump(t) => ([t, 0], 1),
+            LaneExit::Branch { taken, not_taken, .. } => ([taken, not_taken], 2),
+            LaneExit::End => ([0, 0], 0),
+            LaneExit::Indirect => return None,
+        });
+    }
+    loops_of(&succ)
+}
+
+/// [`lane_loops`] of the graph with these successors per block (how many of the two there
+/// are); block 0 is the entry.
+fn loops_of(succ: &[([usize; 2], u8)]) -> Option<LaneLoops> {
+    let n = succ.len();
+    // depth first from the entry: an edge to a block that is still open leads back
+    let mut state = vec![0u8; n]; // 0: not reached, 1: open, 2: closed
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut back: Vec<(usize, usize)> = Vec::new();
+    let mut stack: Vec<(usize, u8)> = Vec::new();
+    if n > 0 {
+        state[0] = 1;
+        stack.push((0, 0));
+    }
+    while let Some(top) = stack.last_mut() {
+        let (b, k) = *top;
+        let (ts, cnt) = succ[b];
+        if k == cnt {
+            state[b] = 2;
+            stack.pop();
+            continue;
+        }
+        top.1 += 1;
+        let t = ts[k as usize];
+        preds[t].push(b);
+        match state[t] {
+            0 => {
+                state[t] = 1;
+                stack.push((t, 0));
+            }
+            1 => back.push((b, t)),
+            _ => {}
+        }
+    }
+    let mut headers: Vec<usize> = Vec::new();
+    let mut bodies: Vec<Vec<bool>> = Vec::new();
+    let mut walk: Vec<usize> = Vec::new();
+    for (q, h) in back {
+        let l = match headers.iter().position(|&x| x == h) {
+            Some(l) => l,
+            None => {
+                let mut body = vec![false; n];
+                body[h] = true;
+                headers.push(h);
+                bodies.push(body);
+                headers.len() - 1
+            }
+        };
+        let body = &mut bodies[l];
+        walk.clear();
+        walk.push(q);
+        while let Some(x) = walk.pop() {
+            if std::mem::replace(&mut body[x], true) {
+                continue;
+            }
+            if x == 0 {
+                return None;
+            }
+            walk.extend_from_slice(&preds[x]);
+        }
+    }
+    let size: Vec<usize> = bodies.iter().map(|body| body.iter().filter(|&&x| x).count()).collect();
+    let inner = (0..n)
+        .map(|b| (0..bodies.len()).filter(|&l| bodies[l][b]).min_by_key(|&l| size[l]))
+        .collect();
+    Some(LaneLoops { inner, bodies })
 }
 
 struct MeshUniformCtx<'a> {
@@ -4916,6 +5104,16 @@ thread_local! {
     /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
     /// lanes (`Some(true)`) or 64 (`Some(false)`), whatever [`set_host_max_wave`] said.
     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests: the values [`Lower::quad_lanes`] read in the lowerings on this thread, by
+    /// where: in the sample's block with every lane there, in an earlier block (where the
+    /// value was made), in the sample's block with only some lanes there.
+    pub(super) static QUAD_READS: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+    /// For tests: how often [`Lower::quad_lanes`] gave the lanes of the quad that were not at
+    /// the read what their register holds ([`Lower::quad_stale`]), in the lowerings on this
+    /// thread.
+    pub(super) static QUAD_STALE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// For tests: the blocks those lanes' registers were read in, in all.
+    pub(super) static QUAD_LEVELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether the host GPU is NVIDIA's; see [`set_host_nvidia`].
@@ -6050,6 +6248,12 @@ impl<'a> Lower<'a> {
             quad_whole: None,
             quad_pos: None,
             quad_every: None,
+            quad_idom: None,
+            quad_regions: None,
+            quad_ways: None,
+            quad_sources: HashMap::new(),
+            quad_present: HashMap::new(),
+            lane_loops: &fixed.lane_loops,
             left: &fixed.left,
             inner: vec![None; p.blocks.len()],
             ways: Vec::new(),
@@ -10256,13 +10460,27 @@ impl<'a> Lower<'a> {
     ///
     /// The console's sampler takes them from the registers of the quad's lanes, those outside
     /// EXEC there included, which hold what they last wrote; a host lane that is not at the
-    /// read has no value to give. So the lanes are read where every lane of the host wave is:
-    /// here if every lane runs this block, else where `v` was made if every lane runs that
-    /// block (a lane outside EXEC here holds `v` from there, as on the console, unless what it
-    /// ran since wrote that register).
-    /// shortcut: where neither holds they are read here, a lane that is not here as the host
-    /// gives it.
-    fn quad_lanes(&mut self, v: Value, x: V) -> [V; 3] {
+    /// read has no value to give. So the lanes are read where the most of them are: here if
+    /// every lane of the host wave runs this block, else where `v` was made (a lane outside
+    /// EXEC here holds `v` from there, as on the console, unless what it ran since wrote that
+    /// register). Every lane that is here came from there, so even where only some lanes run
+    /// that block, the read there has every lane the read here would have, and those of the
+    /// quad that have left since: a sample in a branch that one lane of a quad takes alone
+    /// gets its neighbours' coordinates there. (Read here it got what the host gives for a
+    /// lane that is elsewhere, zero on NVIDIA: gradients as large as the coordinate itself,
+    /// and so another level.)
+    /// shortcut: where a loop around the block that made `v` is left on the way here, and not
+    /// every lane runs that block, they are read here ([`Self::same_rounds`]: the lanes leave
+    /// such a loop in different rounds, and one that left before this lane's last round is
+    /// not at the read in it, but may be here); so too where `v` has no value there. A lane
+    /// that is not here is then as the host gives it.
+    ///
+    /// A lane of the quad that did not run the block that made `v` is not at the read there
+    /// either. On the console its register `reg` holds what that lane last wrote to it, or
+    /// what it held on entry. Where that is known ([`Self::quad_stale`]) such a lane gives
+    /// that value, read where it was written, and the lanes that are at the read give `v`
+    /// ([`Self::quad_present`] tells them apart); else it is as the host gives it.
+    fn quad_lanes(&mut self, reg: Reg, v: Value, x: V) -> [V; 3] {
         self.s.flags |= flags::WAVE_OPS;
         let every = self.quad_every.get_or_insert_with(|| all_lane_blocks(self.x.st)).clone();
         let runs = |b: usize| every.as_ref().is_some_and(|e| e.get(b).copied().unwrap_or(false));
@@ -10272,10 +10490,12 @@ impl<'a> Lower<'a> {
             match self.def_block.get(&v) {
                 // (a program input: there on entry)
                 None => self.s.entry,
-                Some(&d) if runs(d) => self.tail[d].unwrap_or(self.cur),
+                Some(&d) if runs(d) || self.same_rounds(d) => self.tail[d].unwrap_or(self.cur),
                 Some(_) => self.cur,
             }
         };
+        #[cfg(test)]
+        let whole = runs(self.cur_ir);
         let i32t = self.s.t.i32;
         // read earlier: the value as made there (`x` may be made here of it)
         let x = if at == self.cur {
@@ -10290,6 +10510,24 @@ impl<'a> Lower<'a> {
                 }
             }
         };
+        #[cfg(test)]
+        QUAD_READS.with(|n| {
+            let mut by = n.get();
+            by[if whole { 0 } else if at != self.cur { 1 } else { 2 }] += 1;
+            n.set(by);
+        });
+        // the lanes of the quad that did not run the block the read is in (the one that made
+        // `v`): what their register holds
+        let made = self.def_block.get(&v).copied();
+        let part = made.filter(|&d| !runs(d) && (at != self.cur || d == self.cur_ir));
+        if let Some((nearer, top)) = part.and_then(|d| self.quad_stale(reg, v, d)) {
+            #[cfg(test)]
+            {
+                QUAD_STALE.with(|n| n.set(n.get() + 1));
+                QUAD_LEVELS.with(|n| n.set(n.get() + nearer.len() + 1));
+            }
+            return self.quad_lanes_with(at, x, &nearer, top);
+        }
         let lane = self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let not3 = self.s.m.i32(!3);
         let first = self.s.m.bin(at, Bin::And, lane, not3);
@@ -10304,6 +10542,233 @@ impl<'a> Lower<'a> {
             *slot = self.s.op(at, "waveReadLaneAt.i32", Attr::NoUnwind, i32t, 117, &[x, src]);
         }
         r
+    }
+
+    /// What the VGPR `reg` holds in the lanes that did not run block `made`, which made its
+    /// value `v` that a sample in this block reads: for each block before `made` on every way
+    /// to it that wrote `reg` or joins what the ways to it wrote (the nearest first), the DXIL
+    /// block where it ends and the value `reg` has there; and apart from them the last, a
+    /// block every lane runs, or the program's entry with the value `reg` starts with. A lane
+    /// holds the value of the nearest of them that it ran: the console's sampler takes the
+    /// registers of the quad's lanes, those outside EXEC included, which hold what they last
+    /// wrote. A block whose lanes all run the nearer one too, or `made`, is left out.
+    ///
+    /// Where a lane may not have written `reg` before and the hardware did not set it up on
+    /// entry, the last is the farthest of those blocks: a lane that ran none of them holds
+    /// what the wave before left in the register, and is as the host gives it.
+    ///
+    /// None where that is not known to be what the console's register holds at the sample:
+    /// - `reg` did not get `v` in `made` (a copy made elsewhere), or nothing the lanes that are
+    ///   elsewhere hold is known;
+    /// - another block writes `reg`, the wave may run it before the sample
+    ///   ([`WaveWays::before`]), and a lane that ran it may go on without coming by one of
+    ///   those blocks or by `made`: it holds what it wrote there (a lane that does come by one
+    ///   holds the value that block has, which has that write in it). Where the last of those
+    ///   blocks is one every lane runs, only a block the wave can come to after it counts:
+    ///   what a block before it wrote is in that block's value;
+    /// - one of those blocks, `made` or this block lies in a loop of the wave (a lane then
+    ///   holds what it wrote in its own last round), or the program has an indirect exit;
+    /// - one of the values is not there where its block ends.
+    fn quad_stale(&mut self, reg: Reg, v: Value, made: usize) -> Option<(Vec<(usize, V)>, (usize, V))> {
+        let p = self.x.p;
+        let here = self.cur_ir;
+        let every = self.quad_every.clone().flatten()?;
+        let runs = |b: usize| every.get(b).copied().unwrap_or(false);
+        // what `reg` has where block `b` ends, if the block gives it: its last write, else what
+        // it joins of its predecessors
+        let wrote = |b: usize| p.blocks[b].insts.iter().rev().find_map(|i| i.write(reg));
+        let joined = |b: usize| p.blocks[b].phis.iter().find(|ph| ph.reg == reg).map(|ph| ph.value);
+        let left = |b: usize| wrote(b).or_else(|| joined(b));
+        let holds = if made == here {
+            // (the sample is in the block: what it reads is what the block wrote or joined last
+            // before it)
+            p.blocks[made].insts.iter().any(|i| i.write(reg) == Some(v)) || joined(made) == Some(v)
+        } else {
+            left(made) == Some(v)
+        };
+        if !holds {
+            return None;
+        }
+        let mut chain: Vec<(usize, Value)> = {
+            let idom = self.quad_idom.get_or_insert_with(|| {
+                let order = crate::ir::reverse_postorder(&p.blocks);
+                let mut index = vec![usize::MAX; p.blocks.len()];
+                for (n, &b) in order.iter().enumerate() {
+                    index[b] = n;
+                }
+                crate::ir::idoms(&p.blocks, &order, &index)
+            });
+            let mut chain = Vec::new();
+            let mut b = made;
+            loop {
+                let up = idom.get(b).copied().unwrap_or(usize::MAX);
+                if up == b || up == usize::MAX {
+                    break;
+                }
+                b = up;
+                if let Some(x) = left(b) {
+                    chain.push((b, x));
+                    if runs(b) {
+                        break;
+                    }
+                }
+            }
+            chain
+        };
+        let whole = chain.last().is_some_and(|c| runs(c.0));
+        // (on entry: only what the hardware set up; any other register holds what the wave
+        // before left in it)
+        let entry = if whole {
+            None
+        } else {
+            let x = p.inputs.iter().find(|i| i.0 == reg).map(|i| i.1);
+            x.filter(|x| self.x.io.inputs.iter().any(|i| i.0 == *x))
+        };
+        let ways = self.quad_ways.get_or_insert_with(|| wave_ways(p));
+        let writers = ways.possible_writers(here, made, &chain)?;
+        // whether some way from block `from` to the program's end comes by none of those
+        // blocks, nor by `made`
+        let strays = |from: usize| {
+            let mut seen = vec![false; p.blocks.len()];
+            let mut open = vec![from];
+            while let Some(b) = open.pop() {
+                if std::mem::replace(&mut seen[b], true) {
+                    continue;
+                }
+                let next = p.blocks[b].exit.successors();
+                if next.is_empty() {
+                    return true;
+                }
+                open.extend(next.iter().copied().filter(|&t| t != made && !chain.iter().any(|c| c.0 == t)));
+            }
+            false
+        };
+        // the blocks the wave can come to after the last of those blocks, where every lane runs
+        // it (else all: from the entry)
+        let after = {
+            let mut seen = vec![!whole; p.blocks.len()];
+            let mut open: Vec<usize> = chain.last().filter(|_| whole).map(|c| c.0).into_iter().collect();
+            while let Some(b) = open.pop() {
+                if !std::mem::replace(&mut seen[b], true) {
+                    open.extend(p.blocks[b].exit.successors().iter().copied());
+                }
+            }
+            seen
+        };
+        let other = |k: usize| k != made && k != here && !chain.iter().any(|c| c.0 == k);
+        if (0..p.blocks.len()).any(|k| {
+            // (a copy of this block runs with it)
+            after[k] && writers[k] && other(k) && wrote(k).is_some() && strays(k)
+        }) {
+            return None;
+        }
+        // of the blocks the same lanes run, only the nearest: one is left out if every branch
+        // that only some lanes take to the nearer one was taken before it
+        let regions = self.quad_regions.get_or_insert_with(|| lane_regions(self.x.st).unwrap_or_default());
+        let mut near = made;
+        chain.retain(|&(b, _)| {
+            let apart = regions.iter().any(|(_, r)| r[near] && !r[b]);
+            near = b;
+            apart
+        });
+        // each value where its block ends (all of them, before any is made)
+        let there = |l: &Self, x: Value| matches!(l.vals.get(&x), Some(Val::I32(_) | Val::Bit(_)));
+        if !chain.iter().all(|&(b, x)| self.tail.get(b).copied().flatten().is_some() && there(self, x))
+            || entry.is_some_and(|x| !there(self, x))
+        {
+            return None;
+        }
+        let i32t = self.s.t.i32;
+        let mut levels = Vec::with_capacity(chain.len() + 1);
+        let places: Vec<(usize, Value)> =
+            chain.iter().map(|&(b, x)| (self.tail[b].unwrap_or(self.s.entry), x)).collect();
+        for (at, x) in places.into_iter().chain(entry.map(|x| (self.s.entry, x))) {
+            let y = match self.vals.get(&x) {
+                Some(&Val::I32(y)) => y,
+                Some(&Val::Bit(b)) => self.s.m.cast(at, Cast::ZExt, b, i32t),
+                _ => return None,
+            };
+            levels.push((at, y));
+        }
+        let top = levels.pop()?;
+        Some((levels, top))
+    }
+
+    /// [`Self::quad_lanes`] with the lanes that are not at the read: `x` of the lanes of the
+    /// quad that are in DXIL block `at`, and of the others the value of the nearest of
+    /// `nearer` they are at, else that of `top` (of a lane that is not there either, what the
+    /// host gives); see [`Self::quad_stale`]: DXIL block and value, the nearest first.
+    fn quad_lanes_with(&mut self, at: usize, x: V, nearer: &[(usize, V)], top: (usize, V)) -> [V; 3] {
+        let i32t = self.s.t.i32;
+        let (top, top_x) = top;
+        let src = self.quad_sources(top);
+        let mut r = [top_x; 3];
+        for (slot, &lane) in r.iter_mut().zip(&src) {
+            *slot = self.s.op(top, "waveReadLaneAt.i32", Attr::NoUnwind, i32t, 117, &[top_x, lane]);
+        }
+        for &(at, x) in nearer.iter().rev().chain(std::iter::once(&(at, x))) {
+            let there = self.quad_present(at, src);
+            for k in 0..3 {
+                let own = self.s.op(at, "waveReadLaneAt.i32", Attr::NoUnwind, i32t, 117, &[x, src[k]]);
+                r[k] = self.s.m.select(at, there[k], own, r[k]);
+            }
+        }
+        r
+    }
+
+    /// The lane indices of lanes 0, 1 and 2 of this lane's quad, made in DXIL block `at`.
+    fn quad_sources(&mut self, at: usize) -> [V; 3] {
+        if let Some(&src) = self.quad_sources.get(&at) {
+            return src;
+        }
+        let i32t = self.s.t.i32;
+        let lane = self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let not3 = self.s.m.i32(!3);
+        let first = self.s.m.bin(at, Bin::And, lane, not3);
+        let (k1, k2) = (self.s.m.i32(1), self.s.m.i32(2));
+        let src = [first, self.s.m.bin(at, Bin::Or, first, k1), self.s.m.bin(at, Bin::Or, first, k2)];
+        self.quad_sources.insert(at, src);
+        src
+    }
+
+    /// Whether each of the lanes `src` (lanes 0, 1 and 2 of this lane's quad) is in DXIL block
+    /// `at` with this lane: its bit of the host wave's ballot there. A wave of 64 lanes has the
+    /// quad's bits in one dword of the two.
+    fn quad_present(&mut self, at: usize, src: [V; 3]) -> [V; 3] {
+        if let Some(&there) = self.quad_present.get(&at) {
+            return there;
+        }
+        let i32t = self.s.t.i32;
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let t = self.s.m.bool(true);
+        let ballot = self.s.op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[t]);
+        let mut word = self.s.m.extract(at, ballot, 0);
+        if self.x.native.wave64 {
+            let high = self.s.m.extract(at, ballot, 1);
+            let k32 = self.s.m.i32(32);
+            let low = self.s.m.cmp(at, pred::IULT, src[0], k32);
+            word = self.s.m.select(at, low, word, high);
+        }
+        let (k31, one, z) = (self.s.m.i32(31), self.s.m.i32(1), self.s.m.i32(0));
+        let mut there = [t; 3];
+        for (slot, &lane) in there.iter_mut().zip(&src) {
+            let sh = self.s.m.bin(at, Bin::And, lane, k31);
+            let bit = self.s.m.bin(at, Bin::LShr, word, sh);
+            let bit = self.s.m.bin(at, Bin::And, bit, one);
+            *slot = self.s.m.cmp(at, pred::NE, bit, z);
+        }
+        self.quad_present.insert(at, there);
+        there
+    }
+
+    /// Whether the lanes that are in the current block together were together in block
+    /// `made` (which every one of them passed) when they last ran it: no loop around it is
+    /// left on the way here ([`LaneLoops::same_rounds`]). Not known with an indirect exit.
+    fn same_rounds(&self, made: usize) -> bool {
+        self.lane_loops
+            .get_or_init(|| lane_loops(self.x.st))
+            .as_ref()
+            .is_some_and(|loops| loops.same_rounds(made, self.cur_ir))
     }
 
     /// This pixel lane's position in its quad (0 top left, 1 top right, 2 bottom left, 3
@@ -17814,7 +18279,7 @@ impl<'a> Lower<'a> {
                     for (j, &x) in raw.iter().enumerate() {
                         let r = *regs.get(coord_base + j).ok_or("an image address")?;
                         let v = inst.read(Reg::V(r)).ok_or("an image address")?;
-                        let q = self.quad_lanes(v, x);
+                        let q = self.quad_lanes(Reg::V(r), v, x);
                         for (l, x) in lanes.iter_mut().zip(q) {
                             l.push(x);
                         }
@@ -21453,5 +21918,151 @@ mod meeting_tests {
                 assert_eq!(l.exchange.is_some() && l.all_lanes(b), uniform);
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod lane_loop_tests {
+    use super::{loops_of, wave_ways};
+    use crate::ir::{Block, Exit, Program, Value};
+
+    fn program(blocks: &[(usize, Exit)]) -> Program {
+        let mut blocks: Vec<_> = blocks
+            .iter()
+            .map(|&(offset, exit)| Block { offset, preds: vec![], phis: vec![], insts: vec![], exit })
+            .collect();
+        for b in 0..blocks.len() {
+            for next in blocks[b].exit.successors() {
+                blocks[next].preds.push(b);
+            }
+        }
+        Program { wave64: false, vgprs: 4, blocks, inputs: vec![] }
+    }
+
+    #[test]
+    fn a_copy_of_the_sample_block_can_write_without_an_edge_back_to_the_sample() {
+        let fork = Exit::Branch { taken: 1, not_taken: 2 };
+        for (other, possible) in [(16, true), (32, false)] {
+            let p = program(&[(0, fork), (16, Exit::End), (other, Exit::End)]);
+            let ways = wave_ways(&p);
+            for (here, sibling) in [(1, 2), (2, 1)] {
+                assert!(!ways.before(here)[sibling]);
+                let writers = ways.possible_writers(here, here, &[]).expect("no loop");
+                assert_eq!(writers[sibling], possible);
+                assert!(writers[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_repeated_sample_coordinate_or_earlier_write_needs_iteration_history() {
+        // The loop is distinct from the final sample. Only the history through it is unsafe.
+        let back = Exit::Branch { taken: 1, not_taken: 2 };
+        let p = program(&[(0, Exit::Jump(1)), (4, back), (8, Exit::End)]);
+        let ways = wave_ways(&p);
+        assert!(ways.possible_writers(1, 0, &[]).is_none());
+        assert!(ways.possible_writers(2, 1, &[]).is_none());
+        assert!(ways.possible_writers(2, 2, &[(1, Value(0))]).is_none());
+        assert!(ways.possible_writers(2, 2, &[(0, Value(0))]).is_some());
+    }
+
+    #[test]
+    fn a_cycle_through_a_copy_is_still_a_wave_loop() {
+        let p = program(&[(0, Exit::Jump(1)), (4, Exit::Jump(2)), (8, Exit::Jump(3)), (4, Exit::End)]);
+        let ways = wave_ways(&p);
+        for b in 1..=3 {
+            assert!(ways.possible_writers(b, b, &[]).is_none());
+        }
+    }
+
+    /// The graph whose block `b` jumps to `edges[b]` (none: it ends the program).
+    fn graph(edges: &[&[usize]]) -> Vec<([usize; 2], u8)> {
+        edges
+            .iter()
+            .map(|e| match **e {
+                [] => ([0, 0], 0),
+                [t] => ([t, 0], 1),
+                [t, f] => ([t, f], 2),
+                _ => unreachable!("at most two ways out of a block"),
+            })
+            .collect()
+    }
+
+    /// Without a loop the lanes at any block were together wherever they came from.
+    #[test]
+    fn blocks_outside_every_loop_keep_their_lanes_together() {
+        // 0 -> {1, 2} -> 3
+        let loops = loops_of(&graph(&[&[1, 2], &[3], &[3], &[]])).expect("reducible");
+        for made in 0..4 {
+            for at in 0..4 {
+                assert!(loops.same_rounds(made, at), "{made} -> {at}");
+            }
+        }
+    }
+
+    /// A value made in a loop is read there for a block of the same loop, and not for one
+    /// behind the loop: its lanes left in different rounds.
+    #[test]
+    fn a_block_behind_a_loop_is_not_in_the_rounds_of_a_block_inside() {
+        // 0 -> 1 (header) -> 2 -> {1, 3}; 3 -> 4
+        let loops = loops_of(&graph(&[&[1], &[2], &[1, 3], &[4], &[]])).expect("reducible");
+        assert!(loops.same_rounds(1, 2));
+        assert!(loops.same_rounds(2, 2));
+        assert!(!loops.same_rounds(1, 3));
+        assert!(!loops.same_rounds(2, 4));
+        // made before the loop: one read for every round
+        assert!(loops.same_rounds(0, 1));
+        assert!(loops.same_rounds(0, 2));
+        assert!(loops.same_rounds(0, 4));
+        // a loop of one block
+        let loops = loops_of(&graph(&[&[1], &[1, 2], &[]])).expect("reducible");
+        assert!(loops.same_rounds(1, 1));
+        assert!(!loops.same_rounds(1, 2));
+        assert!(loops.same_rounds(0, 2));
+    }
+
+    /// The innermost loop around the block that made the value decides: a block of the outer
+    /// loop only is behind the inner one.
+    #[test]
+    fn the_innermost_loop_around_the_making_block_decides() {
+        // 0 -> 1 (outer header) -> 2 (inner header) -> 3 -> {2, 4}; 4 -> {1, 5}
+        let loops = loops_of(&graph(&[&[1], &[2], &[3], &[2, 4], &[1, 5], &[]])).expect("reducible");
+        assert!(loops.same_rounds(2, 3));
+        assert!(!loops.same_rounds(3, 4), "4 is behind the inner loop");
+        assert!(!loops.same_rounds(3, 5));
+        assert!(loops.same_rounds(1, 3), "made in the outer loop, read in the inner one");
+        assert!(loops.same_rounds(1, 4));
+        assert!(!loops.same_rounds(4, 5));
+        assert!(!loops.same_rounds(1, 5));
+    }
+
+    /// Edges back to one header share a loop (a `continue` beside the loop's end), and a loop
+    /// whose header is the entry is one too.
+    #[test]
+    fn edges_back_to_one_header_share_a_loop() {
+        // 0 -> 1 (header) -> {2, 3}; 2 -> 1; 3 -> {1, 4}
+        let loops = loops_of(&graph(&[&[1], &[2, 3], &[1], &[1, 4], &[]])).expect("reducible");
+        assert!(loops.same_rounds(2, 3));
+        assert!(loops.same_rounds(3, 2));
+        assert!(!loops.same_rounds(2, 4));
+        // 0 (header) -> 1 -> {0, 2}
+        let loops = loops_of(&graph(&[&[1], &[0, 2], &[]])).expect("reducible");
+        assert!(loops.same_rounds(0, 1));
+        assert!(!loops.same_rounds(1, 2));
+        assert!(!loops.same_rounds(0, 2));
+    }
+
+    /// A cycle entered at two blocks is no loop of a reducible graph: nothing is said of it
+    /// (the caller then reads where the sample is, as before). Blocks nothing reaches are
+    /// left out.
+    #[test]
+    fn a_cycle_with_two_entries_gives_no_loops() {
+        // 0 -> {1, 2}; 1 -> 2; 2 -> {1, 3}
+        assert!(loops_of(&graph(&[&[1, 2], &[2], &[1, 3], &[]])).is_none());
+        // 0 -> 1 -> 2; 3 (not reached) -> {1, 3}
+        let loops = loops_of(&graph(&[&[1], &[2], &[], &[1, 3]])).expect("reducible");
+        assert!(loops.same_rounds(1, 2));
+        // (a block past the end of the list is in no round of anything)
+        assert!(!loops.same_rounds(9, 0));
     }
 }
