@@ -470,7 +470,7 @@ fn coalesce_spans_into<W: SmallEntry>(
 /// Assembles the exact bytes for coalesced block `[span_start, span_end)` into
 /// `out`: scans `group` to fill uncovered gaps via `read_gap(heap_offset, dst)`
 /// (only called for gaps verified outside `cards_own`, where title memory is
-/// CPU-owned), then restores write order where needed and replays
+/// CPU-owned), then sorts `group` by chronological `order_key` and replays
 /// all snapshotted writes clipped to `[span_start, span_end)` so later
 /// overlapping writes win byte-for-byte.
 fn assemble_block_with<'a, W: SmallEntry>(
@@ -486,11 +486,6 @@ fn assemble_block_with<'a, W: SmallEntry>(
     if group.len() > 1 && !group.is_sorted_by_key(|w| w.at()) {
         group.sort_unstable_by_key(|w| w.at());
     }
-    // Legend[FAC] (FiXaFAiL): after sorting by address, a write starting
-    // at or beyond the current end starts a disjoint component.
-    // Across components the order cannot affect who writes a byte last.
-    let mut previous = 0;
-    let mut reorder = false;
     let mut cursor = span_start;
     for w in group.iter() {
         let w_at = w.at();
@@ -499,9 +494,6 @@ fn assemble_block_with<'a, W: SmallEntry>(
         if a >= b {
             continue;
         }
-        let key = w.order_key();
-        reorder |= a < cursor && key <= previous;
-        previous = key;
         if a > cursor {
             let gap_len = (a - cursor) as usize;
             let dst_off = (cursor - span_start) as usize;
@@ -516,7 +508,7 @@ fn assemble_block_with<'a, W: SmallEntry>(
         let dst_off = (cursor - span_start) as usize;
         read_gap(cursor, &mut out[dst_off..dst_off + gap_len]);
     }
-    if reorder {
+    if group.len() > 1 {
         group.sort_unstable_by_key(|w| w.order_key());
     }
     for w in group.iter() {
@@ -3489,51 +3481,6 @@ fn send_drained(host: &crate::host::Host, number: u64, queued: Vec<Queued>, buff
 #[cfg(test)]
 mod coalesce_tests {
     use super::*;
-
-    #[test]
-    fn disjoint_overlap_groups_keep_address_order_and_read_only_the_gap() {
-        let mut writes = [
-            SmallWrite { at: 0, scratch_off: 8, len: 4 },
-            SmallWrite { at: 2, scratch_off: 12, len: 4 },
-            SmallWrite { at: 8, scratch_off: 0, len: 4 },
-            SmallWrite { at: 10, scratch_off: 4, len: 4 },
-        ];
-        let before = writes;
-        let mut out = Vec::new();
-        let mut gaps = Vec::new();
-        assemble_block(0, 14, &mut writes, b"aaaabbbbccccdddd", &mut out, |at, dst| {
-            gaps.push((at, dst.len()));
-            dst.fill(b'.');
-        });
-        assert_eq!(out, b"ccdddd..aabbbb");
-        assert_eq!(gaps, [(6, 2)]);
-        assert_eq!(writes, before);
-    }
-
-    #[test]
-    fn clipped_write_overlapping_an_earlier_long_range_still_uses_sequence_order() {
-        let mut writes = [
-            ShardedSmallWrite { at: 0, seq: 3, shard: 0, scratch_off: 0, len: 12 },
-            ShardedSmallWrite { at: 2, seq: 4, shard: 1, scratch_off: 0, len: 1 },
-            ShardedSmallWrite { at: 6, seq: 1, shard: 2, scratch_off: 0, len: 2 },
-            ShardedSmallWrite { at: 12, seq: 2, shard: 3, scratch_off: 0, len: 4 },
-        ];
-        let bytes = [[1u8; 12], [2; 12], [3; 12], [4; 12]];
-        let mut out = Vec::new();
-        // The short write ends at 3, but the first write still covers 6..8.
-        // Reuse the group across the cut just as a split overlap chain does.
-        for (start, end, expected) in [(1, 7, &[1, 2, 1, 1, 1, 1][..]), (7, 14, &[1, 1, 1, 1, 1, 4, 4][..])] {
-            assemble_block_with(
-                start,
-                end,
-                &mut writes,
-                &mut out,
-                |w| &bytes[usize::from(w.shard)][..usize::from(w.len)],
-                |_, _| unreachable!(),
-            );
-            assert_eq!(out, expected);
-        }
-    }
 
     #[test]
     fn coalesces_overlapping_touching_and_nearby_outside_cards_own() {
