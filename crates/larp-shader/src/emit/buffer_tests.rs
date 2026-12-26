@@ -1999,6 +1999,8 @@ pub(super) mod gpu {
         Part,
         /// Nothing the program wrote, and nothing the hardware set up on entry.
         Nothing,
+        /// All lanes of the first quad meet behind a loop before the even lanes sample.
+        Rejoined,
         /// The thread's number in its group, which the hardware set up on entry: u is made in
         /// that register.
         Entry,
@@ -2068,6 +2070,7 @@ pub(super) mod gpu {
             Before::Branch => 16,
             Before::Twice => 22,
             Before::Part => 11,
+            Before::Rejoined => 20,
             _ => 0,
         };
         if rest > 0 {
@@ -2076,6 +2079,21 @@ pub(super) mod gpu {
                 0x7C00_0000 | 0xC2 << 17 | 7 << 9 | 128, // v_cmp_eq_u32 vcc_lo, 0, v7
                 s_and_saveexec_vcc(27),
                 s_cbranch_execz(rest),                   // (lanes 4..7: to the store)
+            ]);
+        }
+        if before == Before::Rejoined {
+            let s_and_exec_vcc = 0x8000_0000 | 0x0E << 23 | EXEC_LO << 16 | VCC_LO << 8 | EXEC_LO;
+            body.extend([
+                s_mov_b32(26, EXEC_LO as u8),
+                vop2(0x1B, 7, 0, 128 + 1),               // v7 = lane & 1
+                vop2(0x25, 7, 7, 128 + 1),               // one round for even lanes, two for odd
+                vop2(0x03, 5, 5, vgpr(2)),               // v5 += s1
+                vop2(0x25, 7, 7, 193),                   // v7 -= 1
+                0x7C00_0000 | 0xC5 << 17 | 7 << 9 | 128, // v_cmp_ne_u32 vcc_lo, 0, v7
+                s_and_exec_vcc,
+                0xBF80_0000 | 9 << 16 | 0xFFFB,          // s_cbranch_execnz -5
+                s_mov_b32(EXEC_LO as u8, 26),
+                vop2(0x03, 5, 5, vgpr(2)),               // all four write after the loop
             ]);
         }
         if before == Before::Part {
@@ -2141,7 +2159,7 @@ pub(super) mod gpu {
             0x7C00_0000 | 0xC2 << 17 | 7 << 9 | 128,     // v_cmp_eq_u32 vcc_lo, 0, v7
             s_and_saveexec_vcc(24),
             s_cbranch_execz(6),                          // (the other lanes: to the store)
-            vop2(0x03, 5, 5, vgpr(2)),                   // v_add_f32 v5, v2, v5 (lanes 0 and 2: s0 + s1)
+            vop2(0x03, 5, if before == Before::Rejoined { 1 } else { 5 }, vgpr(2)), // lanes 0 and 2: s0 + s1
             0x7C00_0000 | 0xC2 << 17 | 2,                // v_cmp_eq_u32 vcc_lo, s2, v0
             s_and_saveexec_vcc(25),
             s_cbranch_execz(2),                          // (the other lanes: to the store)
@@ -2204,6 +2222,20 @@ pub(super) mod gpu {
             ran.push(label);
         }
         (ran, wrong)
+    }
+
+    // Legend[FAC] (FiXaFAiL) - an older loop must not hide the register at its exit.
+    // The sample uses s0 + s1. Its odd neighbour has s0 + 3*s1 after two rounds
+    // and the exit write. The difference is eight texels and therefore mip 3.
+    #[test]
+    fn a_compute_sample_after_rejoined_lane_loop_reads_the_exit_value() {
+        lower::QUAD_STALE.set(0);
+        let (ran, wrong) = quad_sample_beside_levels(Before::Rejoined, 3);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        assert_ne!(lower::QUAD_STALE.get(), 0, "missing the post-loop value");
+        if ran.is_empty() {
+            eprintln!("no backend ran the program: only the register lookup was checked");
+        }
     }
 
     /// A compute program's sample with implicit derivatives whose quad has lanes that did not

@@ -1308,6 +1308,44 @@ fn wave_ways(p: &Program) -> WaveWays {
 }
 
 impl WaveWays {
+    // Legend[FAC] (FiXaFAiL) - Ignore an older loop value only if the
+    // loop has one exit block and the register is rewritten there. No
+    // iteration is selected as a source. Check the original wave edges
+    // and require every lane edge to follow one of them as well.
+    fn exits_at(&self, p: &Program, lanes: &[LaneExit], from: usize, join: usize) -> bool {
+        let back = self.before(from);
+        if !back[from] || back[join] {
+            return false;
+        }
+        let mut seen = vec![false; p.blocks.len()];
+        let mut stack = vec![from];
+        let mut found = false;
+        while let Some(b) = stack.pop() {
+            if b == join {
+                found = true;
+                continue;
+            }
+            if std::mem::replace(&mut seen[b], true) {
+                continue;
+            }
+            let next = p.blocks[b].exit.successors();
+            if !back[b] {
+                return false;
+            }
+            match lanes[b] {
+                LaneExit::Jump(t) if next.contains(&t) => {}
+                LaneExit::Branch { taken, not_taken, .. }
+                    if next.contains(&taken) && next.contains(&not_taken) => {}
+                _ => return false,
+            }
+            stack.extend(next);
+        }
+        // A separate IR copy might re-enter by a different path.
+        seen[join] = true;
+        found
+            && !self.code.iter().enumerate().any(|(b, &first)| b != first && (seen[b] || seen[first]))
+    }
+
     /// Writes that can affect other lanes at this sample. A clone shares the
     /// sample's instruction address even without a path between the IR blocks.
     /// A loop around any contributing value would require per-iteration history.
@@ -10566,7 +10604,7 @@ impl<'a> Lower<'a> {
     ///   holds the value that block has, which has that write in it). Where the last of those
     ///   blocks is one every lane runs, only a block the wave can come to after it counts:
     ///   what a block before it wrote is in that block's value;
-    /// - one of those blocks, `made` or this block lies in a loop of the wave (a lane then
+    /// - one of the retained blocks, `made` or this block lies in a loop of the wave (a lane then
     ///   holds what it wrote in its own last round), or the program has an indirect exit;
     /// - one of the values is not there where its block ends.
     fn quad_stale(&mut self, reg: Reg, v: Value, made: usize) -> Option<(Vec<(usize, V)>, (usize, V))> {
@@ -10625,7 +10663,26 @@ impl<'a> Lower<'a> {
             x.filter(|x| self.x.io.inputs.iter().any(|i| i.0 == *x))
         };
         let ways = self.quad_ways.get_or_insert_with(|| wave_ways(p));
-        let writers = ways.possible_writers(here, made, &chain)?;
+        let writers = ways.possible_writers(here, made, &chain).or_else(|| {
+            if chain.len() < 2 || ways.before(here)[here] || ways.before(made)[made] {
+                return None;
+            }
+            // Only a later, unguarded definition *before* the coordinate
+            // can subsume an earlier cycle. Keep the final root and all
+            // existing checks on paths, other writers and live values.
+            let mut near = made;
+            chain.retain(|&(b, _)| {
+                if near != made && !runs(b) && ways.exits_at(p, &self.x.st.exits, b, near) {
+                    let last = p.blocks[near].insts.iter().rposition(|inst| inst.write(reg).is_some());
+                    if last.is_some_and(|i| self.x.st.guards[near][i].is_none()) {
+                        return false;
+                    }
+                }
+                near = b;
+                true
+            });
+            ways.possible_writers(here, made, &chain)
+        })?;
         // whether some way from block `from` to the program's end comes by none of those
         // blocks, nor by `made`
         let strays = |from: usize| {
@@ -21952,6 +22009,40 @@ mod lane_loop_tests {
                 assert!(writers[0]);
             }
         }
+    }
+
+    #[test]
+    fn only_a_single_loop_exit_can_hide_the_previous_round() {
+        use crate::structure::{Bool, LaneExit};
+        let split = |a, b| Exit::Branch { taken: a, not_taken: b };
+        let mut p = program(&[
+            (0, Exit::Jump(1)),
+            (4, split(2, 3)),
+            (8, Exit::Jump(1)),
+            (12, Exit::Jump(4)),
+            (16, Exit::End),
+        ]);
+        let mut lanes = [
+            LaneExit::Jump(1),
+            LaneExit::Branch { when: Bool::TRUE, taken: 2, not_taken: 3 },
+            LaneExit::Jump(1),
+            LaneExit::Jump(4),
+            LaneExit::End,
+        ];
+        let ways = wave_ways(&p);
+        assert!(ways.exits_at(&p, &lanes, 1, 3));
+        assert!(!ways.exits_at(&p, &lanes, 1, 2)); // still in the cycle
+        assert!(!ways.exits_at(&p, &lanes, 0, 3)); // never repeated
+        lanes[2] = LaneExit::Jump(4); // a separate path in the per-lane graph
+        assert!(!ways.exits_at(&p, &lanes, 1, 3));
+        lanes[2] = LaneExit::Jump(1);
+        p.blocks[2].exit = split(1, 4); // the wave can bypass the write
+        assert!(!wave_ways(&p).exits_at(&p, &lanes, 1, 3));
+        p.blocks[2].exit = Exit::Jump(1);
+        p.blocks[0].offset = 8; // copy of the loop body
+        assert!(!wave_ways(&p).exits_at(&p, &lanes, 1, 3));
+        p.blocks[0].offset = 12; // copy of the exit block
+        assert!(!wave_ways(&p).exits_at(&p, &lanes, 1, 3));
     }
 
     #[test]
