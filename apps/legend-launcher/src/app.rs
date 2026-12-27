@@ -1996,7 +1996,7 @@ impl LegendApp {
                 ui.label(self.lang.original_small_card().1);
                 return;
             }
-            for preset in HardwarePreset::ALL {
+            for preset in HardwarePreset::QUICK {
                 if !preset.available(&self.hw) {
                     if preset == HardwarePreset::HighQualitySeriesX1440p && self.guard_may_judge()
                         && self.hw.vram_bytes != 0
@@ -2049,9 +2049,10 @@ impl LegendApp {
                                 }
                             });
                         });
-                        let subtitle = preset_subtitle(preset, self.lang);
+                        let console = preset.console(&self.hw).label();
+                        let subtitle = format!("{console} · {}", preset_subtitle(preset, self.lang));
                         ui.add(
-                            egui::Label::new(egui::RichText::new(subtitle).size(11.0).color(TEXT_SECONDARY)).truncate(),
+                            egui::Label::new(egui::RichText::new(&subtitle).size(11.0).color(TEXT_SECONDARY)).truncate(),
                         )
                         .on_hover_text(subtitle);
                     });
@@ -4901,7 +4902,8 @@ mod layout_tests {
                         .filter(|(t, _, _)| t == s.btn_apply || t == s.badge_active)
                         .map(|(_, r, _)| *r)
                         .collect();
-                    for preset in HardwarePreset::ALL {
+                    assert_eq!(buttons.len(), 3);
+                    for preset in HardwarePreset::QUICK {
                         // (The active preset's name also stands in the overview beside the tiles.)
                         let placed = texts.iter().filter(|(t, _, _)| t == preset.title()).any(|(_, name, _)| {
                             let own = buttons
@@ -5574,11 +5576,16 @@ mod layout_tests {
                 let mut app = LegendApp::for_layout_test(cfg, gfx, hw, lang);
                 let (_, out) = render_for_test(&mut app, Tab::Play, false, Vec2::new(DESIGN_WIDTH, DESIGN_HEIGHT), 1.0);
                 let texts = collect_text_rects(&out.shapes);
-                assert!(texts.iter().any(|(t, _, _)| t == "Legend Series S Auto"));
-                assert!(!texts.iter().any(|(t, _, _)| t.starts_with("Legend Series X")));
+                assert!(texts.iter().any(|(t, _, _)| t == "Legend Balanced"));
+                assert!(texts.iter().any(|(t, _, _)| t == "Legend Performance"));
+                assert!(!texts.iter().any(|(t, _, _)| t == "Legend Quality"));
+                for preset in [HardwarePreset::AutoRecommended, HardwarePreset::Performance] {
+                    let label = format!("Series S · {}", preset_subtitle(preset, lang));
+                    assert_eq!(texts.iter().filter(|(t, _, _)| *t == label).count(), 1, "{label}");
+                }
                 let labels = strings(lang);
                 let buttons = texts.iter().filter(|(t, _, _)| t == labels.btn_apply || t == labels.badge_active);
-                assert_eq!(buttons.count(), if gb == 6 { 3 } else { 4 });
+                assert_eq!(buttons.count(), 2);
                 assert_eq!(texts.iter().filter(|(t, _, _)| t == labels.badge_active).count(), 1);
             }
         }
@@ -5592,7 +5599,7 @@ mod layout_tests {
             assert_eq!(app.cfg.console, ConsoleProfile::SeriesS);
             assert_eq!(app.gfx.upscaler_mode, mode);
             assert_eq!(app.cfg.max_texture_dim.effective_dim(app.hw.vram_gib()), limit);
-            assert_eq!(app.cfg.active_preset.unwrap().title_for(&app.hw), "Legend Series S Auto");
+            assert_eq!(app.cfg.active_preset.unwrap().title_for(&app.hw), "Legend Balanced");
             for preset in HardwarePreset::ALL {
                 if preset.available(&app.hw) {
                     app.apply_selected_preset(preset);

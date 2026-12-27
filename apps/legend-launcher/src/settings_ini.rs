@@ -803,21 +803,28 @@ pub enum HardwarePreset {
     Vram8GbSafeSeriesS,
     LowLatency,
     MaxFps,
+    Performance,
 }
 
 impl HardwarePreset {
-    pub const ALL: [Self; 5] = [
+    // Legend[FAC] (FiXaFAiL): keep saved profiles and their DLSS upgrades intact.
+    // Only the three quick choices can be applied from a new launcher's play tab.
+    pub const QUICK: [Self; 3] = [Self::AutoRecommended, Self::Performance, Self::HighQualitySeriesX1440p];
+
+    #[cfg(test)]
+    pub const ALL: [Self; 6] = [
         Self::AutoRecommended,
         Self::HighQualitySeriesX1440p,
         Self::Vram8GbSafeSeriesS,
         Self::LowLatency,
         Self::MaxFps,
+        Self::Performance,
     ];
 
     // Auto and Boost adapt their console to the card. Keep their saved IDs stable.
     pub fn console(self, hw: &HardwareProbe) -> ConsoleProfile {
         match self {
-            Self::Vram8GbSafeSeriesS | Self::MaxFps => ConsoleProfile::SeriesS,
+            Self::Vram8GbSafeSeriesS | Self::MaxFps | Self::Performance => ConsoleProfile::SeriesS,
             Self::HighQualitySeriesX1440p => ConsoleProfile::SeriesX,
             _ if hw.is_low_vram_gpu() => ConsoleProfile::SeriesS,
             _ => ConsoleProfile::SeriesX,
@@ -840,7 +847,6 @@ impl HardwarePreset {
 
     pub fn title_for(self, hw: &HardwareProbe) -> &'static str {
         match self {
-            Self::AutoRecommended if hw.is_low_vram_gpu() => "Legend Series S Auto",
             Self::LowLatency if hw.is_low_vram_gpu() => "Series S Boost",
             Self::MaxFps if hw.is_low_vram_gpu() => "Series S Max FPS",
             _ => self.title(),
@@ -849,8 +855,9 @@ impl HardwarePreset {
 
     pub const fn title(self) -> &'static str {
         match self {
-            Self::AutoRecommended => "Legend Series X",
-            Self::HighQualitySeriesX1440p => "Legend Series X Pro",
+            Self::AutoRecommended => "Legend Balanced",
+            Self::HighQualitySeriesX1440p => "Legend Quality",
+            Self::Performance => "Legend Performance",
             Self::Vram8GbSafeSeriesS => "Legend Series S",
             Self::LowLatency => "Legend Boost",
             Self::MaxFps => "Legend Max FPS",
@@ -1585,7 +1592,7 @@ pub fn apply_preset(
                 "default".to_owned()
             };
         }
-        HardwarePreset::LowLatency | HardwarePreset::MaxFps => {
+        HardwarePreset::LowLatency | HardwarePreset::MaxFps | HardwarePreset::Performance => {
             let max_fps = preset == HardwarePreset::MaxFps;
             gfx.texture_detail = if hw.is_low_vram_gpu() {
                 "1 level down".to_owned()
@@ -2048,6 +2055,50 @@ mod tests {
         assert_eq!(gfx.texture_detail, "full");
         apply_preset(HardwarePreset::LowLatency, &hw_8gb_amd, &mut cfg, &mut gfx);
         assert_eq!(gfx.texture_detail, "1 level down");
+    }
+
+    #[test]
+    fn performance_selects_series_s_with_boost_controls_and_no_low_effect_overrides() {
+        let mut hw = nvidia("NVIDIA GeForce RTX 4080", 16, true);
+        hw.monitor_hz = 59;
+        let mut cfg = LauncherConfig::default();
+        let mut gfx = GraphicsSettings::default();
+        let mut ini = SettingsIniFile::parse("[untested]\nwater_quality = high\n");
+        apply_preset(HardwarePreset::LowLatency, &hw, &mut cfg, &mut gfx);
+        let boost = gfx.clone();
+        assert_eq!(cfg.console, ConsoleProfile::SeriesX);
+        apply_preset(HardwarePreset::Performance, &hw, &mut cfg, &mut gfx);
+        assert_eq!(cfg.console, ConsoleProfile::SeriesS);
+        assert_eq!(gfx, boost);
+        assert_eq!(gfx.resolution, "2560x1440");
+        assert_eq!(cfg.frame_rate_cap, "144");
+        assert_eq!((&*gfx.upscaler, &*gfx.upscaler_mode, &*gfx.reflex), ("dlss", "performance", "boost"));
+        assert_eq!((&*gfx.frame_generation, &*gfx.rt_local_shadows), ("off", "default"));
+        assert!(!cfg.engine_lowest);
+        gfx.apply_to_ini(&mut ini);
+        assert_eq!(ini.get("water_quality").as_deref(), Some("high"));
+        assert!(ini.get("particle_quality").is_none());
+        apply_preset(HardwarePreset::MaxFps, &hw, &mut cfg, &mut gfx);
+        gfx.apply_to_ini(&mut ini);
+        ini.set("particle_quality", "high", IniSection::Untested);
+        apply_preset(HardwarePreset::Performance, &hw, &mut cfg, &mut gfx);
+        gfx.apply_to_ini(&mut ini);
+        assert_eq!(ini.get("particle_quality").as_deref(), Some("high"));
+        assert_eq!(ini.get("water_quality").as_deref(), Some("default"));
+        assert!(!cfg.engine_lowest);
+    }
+
+    #[test]
+    fn quick_presets_leave_old_ids_readable_and_distinct() {
+        for (id, preset) in [
+            ("low-latency", HardwarePreset::LowLatency),
+            ("max-fps", HardwarePreset::MaxFps),
+            ("vram8-gb-safe-series-s", HardwarePreset::Vram8GbSafeSeriesS),
+        ] {
+            assert_eq!(serde_json::from_value::<HardwarePreset>(serde_json::json!(id)).unwrap(), preset);
+            assert!(!HardwarePreset::QUICK.contains(&preset));
+        }
+        assert_eq!(serde_json::to_value(HardwarePreset::Performance).unwrap(), "performance");
     }
 
     /// `Legend Max FPS` sets the engine's levels to `low` and the next preset gives back only

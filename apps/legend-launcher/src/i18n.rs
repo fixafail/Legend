@@ -250,21 +250,21 @@ pub const fn strings(lang: UiLang) -> &'static Strings {
     }
 }
 
-/// Explanation in the space of the unavailable Pro preset.
+/// Explanation in the space of the unavailable Quality preset.
 pub const fn series_limit(lang: UiLang, series_s_only: bool) -> &'static str {
     match (lang, series_s_only) {
-        (UiLang::En, true) => "Series X Original is available in Graphics. X Pro is unavailable.",
-        (UiLang::De, true) => "Series X Original ist unter Grafik verfügbar. X Pro ist gesperrt.",
-        (UiLang::Fr, true) => "Series X Original est dans Graphismes. X Pro est indisponible.",
-        (UiLang::Es, true) => "Series X Original está en Gráficos. X Pro no está disponible.",
-        (UiLang::Pt, true) => "Series X Original está em Gráficos. X Pro não está disponível.",
-        (UiLang::Pl, true) => "Series X Oryginał jest w Grafice. X Pro jest niedostępny.",
-        (UiLang::En, false) => "X Pro requires a 16 GB class graphics card.",
-        (UiLang::De, false) => "X Pro erfordert eine Grafikkarte der 16-GB-Klasse.",
-        (UiLang::Fr, false) => "X Pro nécessite une carte graphique de classe 16 Go.",
-        (UiLang::Es, false) => "X Pro requiere una tarjeta gráfica de la clase de 16 GB.",
-        (UiLang::Pt, false) => "X Pro exige uma placa de vídeo da classe de 16 GB.",
-        (UiLang::Pl, false) => "X Pro wymaga karty graficznej klasy 16 GB.",
+        (UiLang::En, true) => "Series X Original is available in Graphics. Legend Quality is unavailable.",
+        (UiLang::De, true) => "Series X Original ist unter Grafik verfügbar. Legend Quality ist gesperrt.",
+        (UiLang::Fr, true) => "Series X Original est dans Graphismes. Legend Quality est indisponible.",
+        (UiLang::Es, true) => "Series X Original está en Gráficos. Legend Quality no está disponible.",
+        (UiLang::Pt, true) => "Series X Original está em Gráficos. Legend Quality não está disponível.",
+        (UiLang::Pl, true) => "Series X Oryginał jest w Grafice. Legend Quality jest niedostępny.",
+        (UiLang::En, false) => "Legend Quality requires a 16 GB class graphics card.",
+        (UiLang::De, false) => "Legend Quality erfordert eine Grafikkarte der 16-GB-Klasse.",
+        (UiLang::Fr, false) => "Legend Quality nécessite une carte graphique de classe 16 Go.",
+        (UiLang::Es, false) => "Legend Quality requiere una tarjeta gráfica de la clase de 16 GB.",
+        (UiLang::Pt, false) => "Legend Quality exige uma placa de vídeo da classe de 16 GB.",
+        (UiLang::Pl, false) => "Legend Quality wymaga karty graficznej klasy 16 GB.",
     }
 }
 
@@ -291,6 +291,13 @@ pub const fn preset_subtitle(preset: HardwarePreset, lang: UiLang) -> &'static s
         (HardwarePreset::Vram8GbSafeSeriesS, UiLang::Fr) => "Marge VRAM supplémentaire · Series S · 1080p · 60 FPS max",
         (HardwarePreset::Vram8GbSafeSeriesS, UiLang::Pt) => "Folga extra de VRAM · Series S · 1080p · limite 60 FPS",
         (HardwarePreset::Vram8GbSafeSeriesS, UiLang::Pl) => "Dodatkowy zapas VRAM · Series S · 1080p · limit 60 FPS",
+
+        (HardwarePreset::Performance, UiLang::En) => "Performance scaling · Frame generation off",
+        (HardwarePreset::Performance, UiLang::De) => "Performance-Skalierung · FG aus",
+        (HardwarePreset::Performance, UiLang::Es) => "Escala Rendimiento · FG desactivado",
+        (HardwarePreset::Performance, UiLang::Fr) => "Mode Performance · FG désactivée",
+        (HardwarePreset::Performance, UiLang::Pt) => "Modo Desempenho · FG desativada",
+        (HardwarePreset::Performance, UiLang::Pl) => "Tryb Wydajność · FG wyłączone",
 
         (HardwarePreset::LowLatency, UiLang::En) => "Performance scale · Reflex Boost · FG Off · 144+ FPS cap",
         (HardwarePreset::LowLatency, UiLang::De) => "Performance-Skala · Reflex Boost · FG Aus · 144+-FPS-Limit",
@@ -458,6 +465,55 @@ pub const fn preset_benefits(preset: HardwarePreset, lang: UiLang) -> PresetBene
                 "Dodatkowy zapas utrzymuje równe tempo gry nawet w zatłoczonych dzielnicach.",
                 "Świetne dla średniej klasy PC, laptopów i wielogodzinnego grania bez niespodzianek.",
                 "Stawia na czysty dźwięk i pewną stabilność od startu do końca.",
+            ],
+        },
+
+        (HardwarePreset::Performance, UiLang::En) => PresetBenefits {
+            tagline: "Prioritise frame rate",
+            points: [
+                "Series S uses less detail than Series X, especially for distant objects.",
+                "Performance mode renders fewer pixels before upscaling. This can soften fine detail.",
+                "Frame generation and motion blur are off. NVIDIA cards use Reflex Boost.",
+            ],
+        },
+        (HardwarePreset::Performance, UiLang::De) => PresetBenefits {
+            tagline: "Mehr Bilder pro Sekunde",
+            points: [
+                "Series S zeigt weniger Details als Series X, vor allem in der Ferne.",
+                "Im Performance-Modus wird das Bild aus weniger Pixeln hochskaliert. Feine Details können weicher wirken.",
+                "Zwischenbilder und Bewegungsunschärfe sind aus. NVIDIA-Karten nutzen Reflex Boost.",
+            ],
+        },
+        (HardwarePreset::Performance, UiLang::Es) => PresetBenefits {
+            tagline: "Prioriza los FPS",
+            points: [
+                "Series S muestra menos detalle que Series X, sobre todo a distancia.",
+                "El modo Rendimiento reescala una imagen de menor resolución. Los detalles finos pueden perder nitidez.",
+                "Se desactivan la generación de fotogramas y el desenfoque de movimiento. Las tarjetas NVIDIA usan Reflex Boost.",
+            ],
+        },
+        (HardwarePreset::Performance, UiLang::Fr) => PresetBenefits {
+            tagline: "Priorité à la fluidité",
+            points: [
+                "La Series S affiche moins de détails que la Series X, surtout au loin.",
+                "Le mode Performance agrandit une image de plus faible résolution. Les détails fins peuvent perdre en netteté.",
+                "La génération d’images et le flou de mouvement sont désactivés. Les cartes NVIDIA utilisent Reflex Boost.",
+            ],
+        },
+        (HardwarePreset::Performance, UiLang::Pt) => PresetBenefits {
+            tagline: "Prioridade à taxa de quadros",
+            points: [
+                "O perfil Series S exibe menos detalhes que o Series X, principalmente à distância.",
+                "O modo Desempenho amplia uma imagem de resolução menor. Detalhes finos podem perder nitidez.",
+                "A geração de quadros e o desfoque de movimento ficam desativados. Placas NVIDIA usam Reflex Boost.",
+            ],
+        },
+        (HardwarePreset::Performance, UiLang::Pl) => PresetBenefits {
+            tagline: "Priorytet liczby klatek",
+            points: [
+                "Profil Series S wyświetla mniej szczegółów niż Series X, zwłaszcza w oddali.",
+                "Tryb Wydajność skaluje obraz z niższej rozdzielczości. Drobne szczegóły mogą stracić ostrość.",
+                "Generowanie klatek i rozmycie ruchu są wyłączone. Karty NVIDIA korzystają z Reflex Boost.",
             ],
         },
 

@@ -35,7 +35,7 @@ Performance and stability in Legend **never** come from turning off in-game deno
 ### 3. Built & Tested for Both 8 GB and 16+ GB GPUs
 Legend is designed and tested for both **8 GB VRAM / 16 GB RAM** systems (Series S profile) and **16+ GB VRAM / 32 GB RAM** systems (Series X profile), with dedicated live 8 GB hardware verification on major platform updates:
 - **Verified 8 GB endurance & visuals (`v0.4.0`):** On an RTX 3060 Ti (8 GB VRAM, i7-7700K, 16 GB RAM), an 11.5-minute 19.0 km endurance run completed with `0` crashes, `0` in-play shader compiles, peak VRAM `6,148 / 7,250 MB`, **`500-790 MB` more free system RAM**, `0/24` red night-water edge artifacts (`102-150 -> 0`), and fully resolved white lighting patches.
-- **Five clear auto-protected presets:** **Legend Series X Pro**, **Legend Series X**, **Legend Series S**, **Legend Boost**, and **Legend Max FPS** - automatically matching your detected GPU, VRAM, RAM, and monitor (plus Windows 11 HAGS detection and an optional experimental 1440p override for 8 GB cards).
+- **Quick presets:** **Legend Balanced** follows your hardware, **Legend Performance** uses Series S with Performance upscaling, and **Legend Quality** uses Series X with high local shadows on 16 GB class cards and above. The launcher shows the console profile on each card. Existing Boost, Max FPS and fixed 1080p profiles keep their saved settings until you change them.
 
 ### 4. Tear-Free by Default, Modern Display Features & Built-In HUD
 - **Tear-Free presentation out of the box** (with an explicit **Allow Tearing (Low Latency · VRR)** toggle for G-SYNC / FreeSync users; Frame Generation launches automatically preserve tearing as required).
