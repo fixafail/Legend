@@ -1,7 +1,7 @@
 blank_issues_enabled: false
 contact_links:
   - name: Setup Help & Community Chat (Fluxer)
-    url: https://fluxer.gg/AIsq2bg7
+    url: https://fluxer.fixafail.dev/
     about: Ask general installation, controls, or tuning questions on Fluxer before opening an issue.
   - name: Troubleshooting & Crash Guide
     url: https://github.com/larpcity/larp/blob/main/docs/troubleshooting-and-crashes.md
