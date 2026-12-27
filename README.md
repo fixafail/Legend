@@ -10,17 +10,17 @@
 
 ## Why Legend?
 
-Legend is built around one simple rule: **clean compatibility, steady frame pacing, and real engine fixes without ever cutting graphics, dropping shaders, or sneaking in visual shortcuts.**
+Legend aims to preserve console rendering and keep frame times steady. The launcher shows which console profile you are using. The changelog records measured gains and known trade-offs.
 
 ### 1. Steady Frame Pacing, Streaming Resilience & Low Overhead
-Open-world driving and city traversal stay smooth even when GPU-bound with full hardware ray tracing:
+These changes target frame times during driving and city traversal. In our latest 1440p comparison average FPS improved, but short stretches of gameplay can still feel less even.
 - **Faster & lighter in `v0.4.0`:** Checksummed dirty-page buffer uploads (skipping unchanged pages), AVX2 texture unpacking, `libdeflate` decompression, and post-startup shader-code unloading deliver **`+6.8%` higher city FPS**, **`+9.7%` higher 11.5-minute endurance FPS**, **`350-700 MB` less RAM**, and **`3-5 s` faster startup** with zero visual compromises.
 - **Eliminated 28-31 ms streaming buffer hitches:** Background `larp-mip-zero` priming cuts measured `28.7-31.1 ms` synchronous render-thread mip-buffer bursts down to `0.027 ms` within the existing 96 MiB cap.
 - **Dedicated Async Compute & low-stutter upload pipeline:** Lock-striped copy-queue batching, early DMA overlap, E-core worker quarantine, off-thread texture pre-creation, and streaming-pause synchronization keep frame pacing steady.
 - **Long-session stability & HDD safety:** Memory-leak fixes and self-healing OOM pool recovery for long sessions, plus automatic DirectStorage cache protection on seek-bound HDDs and a custom SSD Cache Folder Picker.
 
-### 2. Unstripped Graphics - Zero Draw Drops, Zero DXIL Validator Errors
-Performance and stability in Legend **never** come from turning off in-game denoisers, hiding Series S downgrades inside Series X presets, or dropping draw calls. Instead, Legend fixes real rendering and compiler bugs at the root:
+### 2. Shader accuracy and rendering fixes
+Legend works to preserve the game's rendering. One known exception on native Windows AMD drivers is the breakable-glass prepass, skipped because of reported driver compiler crashes. Glass may look different on these cards.
 - **Lighting, water & GI Ultra fixes (`v0.4.0`):** Eliminated white lighting patches on affected NVIDIA cards (confirmed on RTX 3060 Ti across 332 translation/replacement sites), fixed GI Ultra light probes (`2,370 -> 0` out-of-cell probes at 1440p), split oversized 4K/GI Ultra lighting dispatches over D3D12's 65,535-group limit, eliminated thin red night-water edges on 8 GB cards (`102-150 -> 0` red pixels/frame), and fixed flickering right-edge water dots at 1440p without upscaler.
 - **Zero DXIL validator errors (`152 -> 0` across the full game corpus):** Fixed DXIL signature declaration order (`78 -> 0`), unread packed water-shader input interpolation (`3 -> 0`), and added an in-game **native mesh-shader output linker** (`71 -> 0`, `241/241` Wave32 & Wave64 valid, `312/312` D3D12 debug-layer pipelines with `0` new errors; `25,765/25,765` offline validated modules).
 - **Windows AMD RDNA 2 / 3 / 4 crash fixes (`amdxc64.dll`):** Descriptor-heap scalarization (`LARP_HEAP_FIRST_LANE`), RDNA 2 non-uniform compute protection (`LARP_HEAP_NONUNIFORM`), native Wave64 fixes (`2,682/2,682` compute shaders validated offline), and sparse geometry tile-after-copy ordering (`LARP_TILES_AFTER_COPIES`).
@@ -30,7 +30,7 @@ Performance and stability in Legend **never** come from turning off in-game deno
 - **Sharper roads, signs and distant textures:** Legend restores the title's secondary mip bias (`MipLODBiasSecondary`, word 12 of `CreateSamplerX`) for DLSS, FSR and Series S TAA2U - selecting finer texture detail without adding a sharpening filter (`Cache: NONE`).
 - **Crisper texture filtering & reflections:** Fixed `ANISO_POINT` sampler blurring (8 real title samplers) and preserved explicit cube-map LOD clamps across **29 pixel shaders (248 sites)** - verified bit-for-bit on real GPU hardware.
 - **Intact 16-bit surface & lighting data:** Fixed 16-bit packed typed buffer loads across all channel widths.
-- **Complete ray-traced shadow & reflection fidelity (`v0.3.3`):** Eliminates vehicle/depth-edge dark shadow tiles (`8,302 -> 0` missing mappings across `1,185,571` live night checks) via an extended 64-lights/tile local shadow classifier, fixes Wave64->Wave32 register-retry synchronization, lamp shadow atlas bit packing, foliage sun-shadow cutout alpha tests, and GI Ultra full-resolution reflections & NaN safety.
+- **Ray-traced shadows and reflections (`v0.3.3`)** - The extended 64-lights/tile classifier reduced missing mappings from 8,302 to 0 across 1,185,571 night checks. Local lamp shadow filtering and Ultra GI reflection safeguards can still produce differences from the console.
 
 ### 3. Built & Tested for Both 8 GB and 16+ GB GPUs
 Legend is designed and tested for both **8 GB VRAM / 16 GB RAM** systems (Series S profile) and **16+ GB VRAM / 32 GB RAM** systems (Series X profile), with dedicated live 8 GB hardware verification on major platform updates:
@@ -56,6 +56,8 @@ Legend is designed and tested for both **8 GB VRAM / 16 GB RAM** systems (Series
 ---
 
 ## Quick Start (3 Steps)
+
+**Updating from v0.4.1 to v0.5.0?** This is a full shader cache rebuild. Keep your cache folder and allow extra time for the first start. The launcher can install the optional NVIDIA libraries after you accept their license.
 
 1. **Download & Extract** the latest `Legend-FAC-vX.Y.Z-win64.zip` from **[GitHub Releases](https://github.com/fixafail/Legend/releases/latest)** into its own folder (**outside** your original game folder).
 2. **Launch `Legend-FAC.exe`** and point it to your `game_scarlett_master.exe` (your game folder stays 100% read-only).
@@ -133,8 +135,18 @@ To keep upstream fixes from `larpcity/larp` cleanly cherry-pickable with minimal
 | **Upscaling & Display** | DLSS, FSR, DittoSR, Frame Generation (Streamline / MVFG / FSR), Reflex, HDR10, Ultrawide |
 | **Input & Audio** | Raw Input Mouse & Keyboard, native DualSense / DualShock 4 HID (USB & BT) + haptics, XMA2 & Opus audio |
 
-### `v0.4.2` — A Steadier Launcher & Leaner Frames
-`Cache: NONE` — no shader or pipeline is rebuilt: all 25,765 shader programs are the same as in v0.4.1. Keep your cache folder.
+### `v0.5.0` - Shader accuracy, faster 4K rendering and simpler presets
+
+`Cache: FULL` from v0.4.1. The first launch rebuilds the shader cache automatically. This release includes the work from the internal v0.4.2 builds.
+
+- **Shader compiler** - Legend recovers neighboring texture coordinates in more compute shaders when only part of a group takes a branch. It also corrects rounding and signed-zero cases, uses strict floating-point compilation for replacement shaders and reduces work in selected NVIDIA mesh and compute programs.
+- **Rendering** - Masked draws wait for their matching pipeline. Legend prepares more variants ahead of time, preserves the game's camera turn limit and leaves its watchdog to the game during normal play.
+- **Launcher** - Balanced, Performance and Quality replace overlapping quick choices. Performance explicitly uses Series S. Existing profiles remain readable. On cards below 10 GiB, choosing Series X - Original can exhaust video memory.
+- **VIrage** - When the module is already loaded, VIrage owns the camera. Legend leaves its depth-of-field control, benchmark flight and scout unavailable while the other picture controls remain active.
+- **Measured limits** - Four warm 60-second city runs per build and resolution on an RTX 4080 compared the v0.5.0 rendering code with an internal v0.4.2 baseline. With Series X, DLSS Quality, local RT shadows High, Reflex on, Frame Generation and Ray Reconstruction off, GPU-limited 4K averaged 31.93 vs 30.42 FPS. At 1440p the average rose from 39.58 to 40.79 FPS, but frame times varied more and the 0.1% low fell from 28.15 to 26.99 FPS. These figures do not measure the change from public v0.4.1.
+
+#### Additional changes since v0.4.1
+
 - **Launcher (`apps/legend-launcher`):** the hardware check runs on a thread of its own, so the window no longer freezes at the start, and the game only starts once a check has passed. What the game's own menu wrote, and values you set by hand that the launcher cannot show, stay at every save. A preset waiting for DLSS no longer overrides an imported settings file. OptiScaler's proxy files are parked all together or not at all. The log of the run before is never written over, and two launchers never share a temporary file.
 - **Stability (`crates/larp-gpu`, `apps/larp`):** the report of a lost graphics device never waits, a ray-reconstruction guide is never rewritten while the card may still read it, NVIDIA driver settings are opened one session at a time, and a mod's library path that cannot be made absolute is refused.
 - **Settings (`crates/larp-game`):** ray-traced sun shadows switched in the menu take effect at the next start, as the menu says.
